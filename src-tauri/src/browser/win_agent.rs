@@ -273,7 +273,15 @@ async fn install_and_prove(t: &dyn SftpTransport) -> Result<WinAgent, BrowserErr
             let sftp_dir = format!("/{}", folder.replace('\\', "/"));
             match t.mkdir(&sftp_dir, 0o700).await {
                 Ok(()) => (),
-                Err(e) => { if !t.stat(&sftp_dir).await?.is_some_and(|n| n.is_dir && !n.is_symlink) { return Err(e); } }
+                Err(e) => {
+                    if !t
+                        .lstat(&sftp_dir)
+                        .await?
+                        .is_some_and(|n| n.is_dir && !n.is_symlink)
+                    {
+                        return Err(e);
+                    }
+                }
             }
             let source_name = format!("agent-{SOURCE_HASH}.{}.cs", super::transfer::new_stage_tag());
             let src = format!("{sftp_dir}/{source_name}");

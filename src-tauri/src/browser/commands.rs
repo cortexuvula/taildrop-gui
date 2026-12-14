@@ -1472,6 +1472,12 @@ fn local_delete(paths: &[String]) -> Result<DeleteOutcome, BrowserError> {
     Err(transfer::local_unsupported())
 }
 
+/// Max age for cached remote-open downloads before best-effort sweep.
+const OPEN_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Hard cap on filesystem entries inspected per open-cache sweep so opening a
+/// file stays bounded even if a cache directory accumulated many entries.
+const OPEN_CACHE_SWEEP_LIMIT: usize = 1024;
+
 /// Open a file in the default app. Remote files download to the app cache
 /// first (fresh copy, no exec bits — invariant §4.14). Returns the local
 /// path opened.
@@ -1493,43 +1499,54 @@ pub async fn browser_open(
         open_with_default_app(&app, &path)?;
         return Ok(path);
     }
-    let name = listing_basename(&path)?;
+    // Validate the basename before opening an SSH session.
+    let _ = listing_basename(&path)?;
     let transport = open_remote_mut(&state, &target, as_user.as_deref()).await?;
-    let local = async {
-        let st = transport.lstat(&path).await?.ok_or_else(|| {
-            BrowserError::new(ErrorKind::Notfound, format!("{name} no longer exists"))
-        })?;
-        if st.is_dir {
-            return Err(BrowserError::new(
-                ErrorKind::Other,
-                "That's a folder — open it instead of downloading it",
-            ));
-        }
-        // Fresh copy into the app cache dir per open (never reuse a stale
-        // download), created 0600 — no exec bits ever (invariant §4.14).
-        let cache = open_cache_dir(&state.config_dir, &target)?;
-        let unique = format!(
-            "{}-{name}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let dest = cache.join(unique);
-        // Defense in depth: the composed download destination must stay
-        // inside the cache dir (a hostile remote basename like `..` fails
-        // here even though listing_basename already reduced it).
-        if !listing::path_within(&cache, &dest) {
-            return Err(BrowserError::other("download escaped the cache directory"));
-        }
-        download_to(&transport, &path, &dest, st.size).await?;
-        Ok(dest.to_string_lossy().to_string())
-    }
-    .await;
+    let local = stage_remote_open(&transport, &state.config_dir, &target, &path).await;
     let _ = Box::new(transport).close().await;
-    let local_path = local?;
+    let local_path = local?.to_string_lossy().to_string();
     open_with_default_app(&app, &local_path)?;
     Ok(local_path)
+}
+
+async fn stage_remote_open(
+    transport: &dyn SftpTransport,
+    config_dir: &Path,
+    target: &str,
+    path: &str,
+) -> Result<PathBuf, BrowserError> {
+    let name = listing_basename(path)?;
+    // Follow symlinks so symlink-to-file downloads the target's real size
+    // (instead of truncating to the symlink string length), symlink-to-dir is
+    // rejected as a folder, and broken symlinks fail cleanly as Notfound.
+    let st = transport.stat(path).await?.ok_or_else(|| {
+        BrowserError::new(ErrorKind::Notfound, format!("{name} no longer exists"))
+    })?;
+    if st.is_dir {
+        return Err(BrowserError::new(
+            ErrorKind::Other,
+            "That's a folder — open it instead of downloading it",
+        ));
+    }
+    // Fresh copy into the app cache dir per open (never reuse a stale
+    // download), created 0600 — no exec bits ever (invariant §4.14).
+    let cache = open_cache_dir(config_dir, target)?;
+    let unique = format!(
+        "{}-{name}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dest = cache.join(unique);
+    // Defense in depth: the composed download destination must stay
+    // inside the cache dir (a hostile remote basename like `..` fails
+    // here even though listing_basename already reduced it).
+    if !listing::path_within(&cache, &dest) {
+        return Err(BrowserError::other("download escaped the cache directory"));
+    }
+    download_to(transport, path, &dest, st.size).await?;
+    Ok(dest)
 }
 
 fn open_cache_dir(config_dir: &Path, host: &str) -> Result<PathBuf, BrowserError> {
@@ -1544,14 +1561,67 @@ fn open_cache_dir(config_dir: &Path, host: &str) -> Result<PathBuf, BrowserError
             }
         })
         .collect();
-    let dir = config_dir.join("browser-open").join(slug);
+    let root = config_dir.join("browser-open");
+    let dir = root.join(slug);
     std::fs::create_dir_all(&dir)
         .map_err(|e| BrowserError::other(format!("can't prepare the open cache: {e}")))?;
+    // Best-effort bounded sweep of stale cached opens (>24h old) across host
+    // subdirs so repeated remote opens don't grow the cache without bound.
+    sweep_open_cache(&root);
     Ok(dir)
 }
 
+fn sweep_open_cache(root: &Path) {
+    sweep_open_cache_with_ttl(root, OPEN_CACHE_TTL, OPEN_CACHE_SWEEP_LIMIT);
+}
+
+fn sweep_open_cache_with_ttl(root: &Path, ttl: Duration, max_entries: usize) {
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(ttl) else {
+        return;
+    };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut visited = 0usize;
+    for entry in rd.flatten() {
+        if visited >= max_entries {
+            break;
+        }
+        visited += 1;
+        let path = entry.path();
+        // Never follow symlinks inside the cache tree.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            if meta.modified().map(|m| m < cutoff).unwrap_or(false) {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if meta.file_type().is_dir() {
+            let Ok(sub) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            for child in sub.flatten() {
+                if visited >= max_entries {
+                    break;
+                }
+                visited += 1;
+                let cpath = child.path();
+                let Ok(cmeta) = std::fs::symlink_metadata(&cpath) else {
+                    continue;
+                };
+                if cmeta.file_type().is_file()
+                    && cmeta.modified().map(|m| m < cutoff).unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&cpath);
+                }
+            }
+        }
+    }
+}
+
 async fn download_to(
-    t: &RusshTransport,
+    t: &dyn SftpTransport,
     remote: &str,
     dest: &Path,
     size: u64,
@@ -2243,5 +2313,350 @@ mod tests {
         // Control chars are still refused (the injection-adjacent class that
         // IS invalid in names everywhere).
         assert!(listing_basename("/some/dir/a\nb").is_err());
+    }
+
+    fn cmd_tmp(tag: &str) -> PathBuf {
+        use rand::Rng as _;
+        let n: u64 = rand::rng().random();
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-browser-cmd-{tag}-{}-{n:016x}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_mtime(path: &Path, when: std::time::SystemTime) {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open file for mtime change");
+        let times = std::fs::FileTimes::new()
+            .set_accessed(when)
+            .set_modified(when);
+        f.set_times(times).expect("set mtime");
+    }
+
+    struct VecReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::browser::transport::RemoteReader for VecReader {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+        async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+            Ok(())
+        }
+    }
+
+    struct OpenTestTransport {
+        stats: HashMap<String, Option<crate::browser::transport::RemoteNode>>,
+        lstats: HashMap<String, Option<crate::browser::transport::RemoteNode>>,
+        files: HashMap<String, Vec<u8>>,
+        open_reads: AtomicU64,
+        exts: std::collections::BTreeMap<String, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl SftpTransport for OpenTestTransport {
+        async fn realpath(&self, path: &str) -> Result<String, BrowserError> {
+            Ok(path.to_string())
+        }
+        async fn read_dir(
+            &self,
+            _: &str,
+        ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+            unreachable!()
+        }
+        async fn stat(
+            &self,
+            path: &str,
+        ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+            Ok(self.stats.get(path).cloned().flatten())
+        }
+        async fn lstat(
+            &self,
+            path: &str,
+        ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+            Ok(self.lstats.get(path).cloned().flatten())
+        }
+        async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+            unreachable!()
+        }
+        async fn open_read(
+            &self,
+            path: &str,
+        ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError> {
+            self.open_reads.fetch_add(1, Ordering::SeqCst);
+            let data = self
+                .files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| BrowserError::new(ErrorKind::Notfound, "missing"))?;
+            Ok(Box::new(VecReader { data, pos: 0 }))
+        }
+        async fn create_exclusive(
+            &self,
+            _: &str,
+            _: u32,
+        ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError> {
+            unreachable!()
+        }
+        async fn set_attrs(
+            &self,
+            _: &str,
+            _: Option<u32>,
+            _: Option<i64>,
+        ) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        fn has_hardlink(&self) -> bool {
+            false
+        }
+        fn has_posix_rename(&self) -> bool {
+            false
+        }
+        fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+            &self.exts
+        }
+        async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_remote_open_handles_symlinks_to_file_dir_and_broken() {
+        use crate::browser::transport::RemoteNode;
+
+        let payload: Vec<u8> = (0..2048).map(|i| (i % 251) as u8).collect();
+        let link_node = |len: u64| RemoteNode {
+            name: String::new(),
+            is_dir: false,
+            is_symlink: true,
+            is_regular: false,
+            is_unknown: false,
+            size: len,
+            mtime: 0,
+            perm: 0o777,
+        };
+        let file_node = |len: u64| RemoteNode {
+            name: String::new(),
+            is_dir: false,
+            is_symlink: false,
+            is_regular: true,
+            is_unknown: false,
+            size: len,
+            mtime: 0,
+            perm: 0o755,
+        };
+        let dir_node = RemoteNode {
+            name: String::new(),
+            is_dir: true,
+            is_symlink: false,
+            is_regular: false,
+            is_unknown: false,
+            size: 0,
+            mtime: 0,
+            perm: 0o755,
+        };
+
+        let transport = OpenTestTransport {
+            // lstat reports short symlink target lengths and is_dir=false for all three.
+            lstats: HashMap::from([
+                ("/dir/file-link.bin".into(), Some(link_node(10))),
+                ("/dir/dir-link".into(), Some(link_node(8))),
+                ("/dir/broken-link".into(), Some(link_node(7))),
+            ]),
+            // stat resolves each symlink to its real target metadata.
+            stats: HashMap::from([
+                (
+                    "/dir/file-link.bin".into(),
+                    Some(file_node(payload.len() as u64)),
+                ),
+                ("/dir/dir-link".into(), Some(dir_node)),
+                ("/dir/broken-link".into(), None),
+            ]),
+            files: HashMap::from([("/dir/file-link.bin".into(), payload.clone())]),
+            open_reads: AtomicU64::new(0),
+            exts: Default::default(),
+        };
+
+        let cfg = cmd_tmp("open-symlink");
+
+        // 1. Symlink-to-file downloads the full target payload (not truncated to 10 bytes).
+        let downloaded = stage_remote_open(&transport, &cfg, "peer-a", "/dir/file-link.bin")
+            .await
+            .expect("symlink-to-file should download");
+        assert!(listing::path_within(
+            &cfg.join("browser-open").join("peer-a"),
+            &downloaded
+        ));
+        assert_eq!(std::fs::read(&downloaded).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&downloaded).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "cached open copy must be 0600 (no exec bits)");
+        }
+        assert_eq!(transport.open_reads.load(Ordering::SeqCst), 1);
+
+        // 2. Symlink-to-dir is rejected cleanly without attempting open_read.
+        let dir_err = stage_remote_open(&transport, &cfg, "peer-a", "/dir/dir-link")
+            .await
+            .expect_err("symlink-to-dir must be rejected");
+        assert_eq!(dir_err.kind, ErrorKind::Other);
+        assert!(dir_err.message.contains("folder"));
+        assert_eq!(transport.open_reads.load(Ordering::SeqCst), 1);
+
+        // 3. Broken symlink returns Notfound without attempting open_read.
+        let broken_err = stage_remote_open(&transport, &cfg, "peer-a", "/dir/broken-link")
+            .await
+            .expect_err("broken symlink must return Notfound");
+        assert_eq!(broken_err.kind, ErrorKind::Notfound);
+        assert_eq!(transport.open_reads.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_remote_open_over_real_sftp_resolves_symlinks() {
+        use crate::browser::fake::{temp_root, FakeConfig, FakeServer};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("open-sftp-symlink");
+        let payload: Vec<u8> = (0..4096).map(|i| ((i * 7) % 256) as u8).collect();
+        std::fs::write(root.join("real.dat"), &payload).unwrap();
+        std::fs::set_permissions(
+            root.join("real.dat"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.join("real.dat"), root.join("link.dat")).unwrap();
+        std::fs::create_dir_all(root.join("realdir")).unwrap();
+        std::os::unix::fs::symlink(root.join("realdir"), root.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), root.join("dangling")).unwrap();
+
+        let srv = FakeServer::start(FakeConfig::tailscale(root)).await;
+        let trust = cmd_tmp("open-sftp-trust");
+        let cfg = cmd_tmp("open-sftp-cfg");
+        let transport = srv.connect(&trust).await;
+
+        let downloaded = stage_remote_open(&transport, &cfg, "studio", "/link.dat")
+            .await
+            .expect("real SFTP symlink-to-file should download");
+        assert_eq!(std::fs::read(&downloaded).unwrap(), payload);
+        let mode = std::fs::metadata(&downloaded).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let dir_err = stage_remote_open(&transport, &cfg, "studio", "/dirlink")
+            .await
+            .expect_err("real SFTP symlink-to-dir must be rejected");
+        assert!(dir_err.message.contains("folder"));
+
+        let broken_err = stage_remote_open(&transport, &cfg, "studio", "/dangling")
+            .await
+            .expect_err("real SFTP dangling symlink must fail as Notfound");
+        assert_eq!(broken_err.kind, ErrorKind::Notfound);
+
+        let _ = Box::new(transport).close().await;
+        let _ = std::fs::remove_dir_all(&trust);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn open_cache_sweeps_stale_files_and_preserves_fresh_ones() {
+        let cfg = cmd_tmp("open-cache-sweep");
+        let root = cfg.join("browser-open");
+        let host_a = root.join("host-a");
+        let host_b = root.join("host-b");
+        std::fs::create_dir_all(&host_a).unwrap();
+        std::fs::create_dir_all(&host_b).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let stale_time = now - Duration::from_secs(25 * 60 * 60);
+        let recent_time = now - Duration::from_secs(60 * 60);
+
+        let stale_a = host_a.join("100-old.pdf");
+        let fresh_a = host_a.join("200-new.pdf");
+        let stale_b = host_b.join("300-other-old.txt");
+        let fresh_b = host_b.join("400-other-new.txt");
+
+        for f in [&stale_a, &fresh_a, &stale_b, &fresh_b] {
+            std::fs::write(f, b"cached").unwrap();
+        }
+        set_mtime(&stale_a, stale_time);
+        set_mtime(&stale_b, stale_time);
+        set_mtime(&fresh_b, recent_time);
+
+        #[cfg(unix)]
+        let external_dir = {
+            let ext = cmd_tmp("open-cache-ext");
+            let ext_file = ext.join("victim.txt");
+            std::fs::write(&ext_file, b"keep").unwrap();
+            set_mtime(&ext_file, stale_time);
+            std::os::unix::fs::symlink(&ext, root.join("escape-link")).unwrap();
+            ext
+        };
+
+        let dir = open_cache_dir(&cfg, "host-a").unwrap();
+        assert_eq!(dir, host_a);
+        assert!(!stale_a.exists(), "stale file in current host dir swept");
+        assert!(!stale_b.exists(), "stale file in other host dir swept");
+        assert!(fresh_a.exists(), "fresh file in current host dir survives");
+        assert!(fresh_b.exists(), "fresh file in other host dir survives");
+
+        #[cfg(unix)]
+        {
+            assert!(
+                external_dir.join("victim.txt").exists(),
+                "sweep must never follow symlinks outside browser-open"
+            );
+            let _ = std::fs::remove_dir_all(&external_dir);
+        }
+
+        // Verify the sweep respects its entry bound.
+        let bounded = cmd_tmp("open-cache-bound");
+        let bhost = bounded.join("browser-open").join("peer");
+        std::fs::create_dir_all(&bhost).unwrap();
+        for i in 0..5 {
+            let p = bhost.join(format!("{i}-old.txt"));
+            std::fs::write(&p, b"x").unwrap();
+            set_mtime(&p, stale_time);
+        }
+        // Budget of 3 visits the host dir (1) plus at most 2 children, leaving 3.
+        sweep_open_cache_with_ttl(&bounded.join("browser-open"), OPEN_CACHE_TTL, 3);
+        let remaining = std::fs::read_dir(&bhost).unwrap().count();
+        assert_eq!(remaining, 3, "sweep must stop at its per-open entry cap");
+
+        let _ = std::fs::remove_dir_all(&cfg);
+        let _ = std::fs::remove_dir_all(&bounded);
     }
 }

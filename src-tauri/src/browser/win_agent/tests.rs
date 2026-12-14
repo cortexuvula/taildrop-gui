@@ -95,6 +95,9 @@ struct TestTransport {
     wires: Mutex<Vec<Arc<Mutex<Wire>>>>,
     proof: Vec<u8>,
     installed: bool,
+    mkdir_exists: bool,
+    dir_stat: Option<RemoteNode>,
+    dir_lstat: Option<RemoteNode>,
     compile_failures: AtomicUsize,
     source_paths: Mutex<HashSet<String>>,
     broken_pipes: bool,
@@ -115,6 +118,9 @@ impl Default for TestTransport {
             wires: Mutex::new(Vec::new()),
             proof: b"1".to_vec(),
             installed: true,
+            mkdir_exists: false,
+            dir_stat: None,
+            dir_lstat: None,
             compile_failures: AtomicUsize::new(0),
             source_paths: Mutex::default(),
             broken_pipes: false,
@@ -157,15 +163,29 @@ impl SftpTransport for TestTransport {
     async fn read_dir(&self, _: &str) -> Result<Vec<RemoteNode>, BrowserError> {
         panic!("destination SFTP read_dir not expected")
     }
-    async fn stat(&self, _: &str) -> Result<Option<RemoteNode>, BrowserError> {
+    async fn stat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+        if let Some(node) = &self.dir_stat {
+            assert_eq!(p, "/C:/Users/alice/AppData/Local/TailFiles");
+            return Ok(Some(node.clone()));
+        }
         panic!("destination SFTP stat not expected")
     }
-    async fn lstat(&self, _: &str) -> Result<Option<RemoteNode>, BrowserError> {
+    async fn lstat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+        if let Some(node) = &self.dir_lstat {
+            assert_eq!(p, "/C:/Users/alice/AppData/Local/TailFiles");
+            return Ok(Some(node.clone()));
+        }
         panic!("destination SFTP lstat not expected")
     }
     async fn mkdir(&self, p: &str, _: u32) -> Result<(), BrowserError> {
         assert!(!self.installed);
         assert_eq!(p, "/C:/Users/alice/AppData/Local/TailFiles");
+        if self.mkdir_exists {
+            return Err(BrowserError::new(
+                ErrorKind::Exists,
+                "TailFiles already exists",
+            ));
+        }
         self.mutations.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -922,6 +942,62 @@ async fn failed_install_source_cannot_poison_next_attempt() {
     let paths = t.source_paths.lock().unwrap();
     assert_eq!(paths.len(), 2);
     assert!(prior.is_subset(&paths));
+}
+
+#[tokio::test]
+async fn installer_refuses_symlinked_tailfiles_dir_and_accepts_real_dir() {
+    let followed_real_dir = RemoteNode {
+        name: String::new(),
+        is_dir: true,
+        is_symlink: false,
+        is_regular: false,
+        is_unknown: false,
+        size: 0,
+        mtime: 0,
+        perm: 0o700,
+    };
+    // Both symlink shapes (standard POSIX symlink with is_dir=false, and a
+    // Windows-style directory symlink with is_dir=true + is_symlink=true)
+    // must be refused even when stat() would follow to a real directory.
+    for is_dir in [false, true] {
+        let symlink_node = RemoteNode {
+            name: String::new(),
+            is_dir,
+            is_symlink: true,
+            is_regular: false,
+            is_unknown: false,
+            size: 0,
+            mtime: 0,
+            perm: 0o777,
+        };
+        let t = TestTransport {
+            installed: false,
+            mkdir_exists: true,
+            dir_stat: Some(followed_real_dir.clone()),
+            dir_lstat: Some(symlink_node),
+            ..TestTransport::default()
+        };
+        let err = install_and_prove(&t)
+            .await
+            .expect_err("symlinked TailFiles dir must be refused");
+        assert_eq!(err.kind, ErrorKind::Exists);
+        assert!(
+            t.uploaded.lock().unwrap().is_empty(),
+            "installer must not upload source into a symlinked TailFiles dir"
+        );
+        assert_eq!(t.mutations.load(Ordering::SeqCst), 0);
+    }
+
+    // A genuine existing TailFiles directory (non-symlink) still succeeds.
+    let t = TestTransport {
+        installed: false,
+        mkdir_exists: true,
+        dir_lstat: Some(followed_real_dir),
+        ..TestTransport::default()
+    };
+    assert!(install_and_prove(&t).await.unwrap().proven());
+    assert_eq!(*t.uploaded.lock().unwrap(), AGENT_CS.as_bytes());
+    assert_eq!(t.mutations.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

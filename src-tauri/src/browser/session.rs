@@ -789,6 +789,19 @@ impl RemoteWriter for RusshWriter {
     }
 }
 
+/// Cap a directory listing iterator at `max_entries` without collecting an
+/// unbounded intermediate `Vec` first.
+fn collect_capped_nodes<I>(iter: I, max_entries: usize) -> Vec<RemoteNode>
+where
+    I: IntoIterator<Item = RemoteNode>,
+{
+    let iter = iter.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lower.min(max_entries));
+    out.extend(iter.take(max_entries));
+    out
+}
+
 #[async_trait]
 impl SftpTransport for RusshTransport {
     async fn realpath(&self, path: &str) -> Result<String, BrowserError> {
@@ -799,18 +812,18 @@ impl SftpTransport for RusshTransport {
     }
 
     async fn read_dir(&self, path: &str) -> Result<Vec<RemoteNode>, BrowserError> {
-        let entries: Vec<russh_sftp::client::fs::DirEntry> = self
+        let entries = self
             .sftp
             .read_dir(path)
             .await
-            .map_err(|e| sftp_err("list", e))?
-            .collect();
-        let mut out = Vec::with_capacity(entries.len().min(crate::browser::MAX_LISTING_ENTRIES));
-        for e in entries {
-            let m = e.metadata();
-            out.push(node_from(e.file_name(), &m));
-        }
-        Ok(out)
+            .map_err(|e| sftp_err("list", e))?;
+        Ok(collect_capped_nodes(
+            entries.map(|e| {
+                let m = e.metadata();
+                node_from(e.file_name(), &m)
+            }),
+            crate::browser::MAX_LISTING_ENTRIES,
+        ))
     }
 
     async fn stat(&self, path: &str) -> Result<Option<RemoteNode>, BrowserError> {
@@ -1461,6 +1474,30 @@ GTh6CwKBgFmJ0tIBN0a4sQe5H9qeYfSPbpeJ1sIL+olscXP0+q+YwsI9N8MrMGqM
 ZUL/jkhM15B4OWsgkIS9a2a6+670bW1uL5660HbtwSxvAt7VhCa6IsULxDyx0Jx4
 Wdlj8alBZoITtFBHPGIPvHqqAjV8fNbDomLxImXrVYxsgRa3DssZ
 -----END RSA PRIVATE KEY-----";
+
+    #[test]
+    fn read_dir_collect_enforces_max_listing_entries_cap() {
+        let make_node = |i: usize| RemoteNode {
+            name: format!("file-{i}"),
+            is_dir: false,
+            is_symlink: false,
+            is_regular: true,
+            is_unknown: false,
+            size: i as u64,
+            mtime: 0,
+            perm: 0o644,
+        };
+        let small = collect_capped_nodes((0..20).map(make_node), 5);
+        assert_eq!(small.len(), 5);
+        assert_eq!(small[0].name, "file-0");
+        assert_eq!(small[4].name, "file-4");
+
+        let cap = crate::browser::MAX_LISTING_ENTRIES;
+        let capped = collect_capped_nodes((0..cap + 7).map(make_node), cap);
+        assert_eq!(capped.len(), cap);
+        assert_eq!(capped.capacity(), cap);
+        assert_eq!(capped.last().unwrap().name, format!("file-{}", cap - 1));
+    }
 }
 
 /// Loopback exec-channel regression harness (M3-EXEC-STATUS-REPAIR-20261123).

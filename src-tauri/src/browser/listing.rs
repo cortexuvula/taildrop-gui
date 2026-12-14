@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 
 use crate::browser::guards;
 use crate::browser::transport::{RemoteNode, SftpTransport};
-use crate::browser::{BrowserError, Entry, EntryKind, Listing, MAX_LINK_PROBES};
+use crate::browser::{
+    BrowserError, Entry, EntryKind, Listing, MAX_LINK_PROBES, MAX_LISTING_ENTRIES,
+};
 
 /// True when a name is safe to show and act on: non-empty, not `.`/`..`,
 /// no `/`, no control characters. Mirrors the plugin's `safe_name`.
@@ -68,8 +70,12 @@ fn perm_of(meta: &std::fs::Metadata) -> u32 {
 
 /// Local listing. `path` empty or `~` means the user's home. Skips (and
 /// counts) names that can't be read safely; resolves directory symlinks
-/// within a bounded probe budget.
+/// within a bounded probe budget; enforces [`MAX_LISTING_ENTRIES`].
 pub fn list_local(path: &str) -> Result<Listing, BrowserError> {
+    list_local_with_cap(path, MAX_LISTING_ENTRIES)
+}
+
+fn list_local_with_cap(path: &str, max_entries: usize) -> Result<Listing, BrowserError> {
     let home = dirs::home_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -92,6 +98,9 @@ pub fn list_local(path: &str) -> Result<Listing, BrowserError> {
     let mut skipped = 0u32;
     let mut link_probes = 0usize;
     for item in rd {
+        if entries.len() >= max_entries {
+            break;
+        }
         let de = match item {
             Ok(de) => de,
             Err(_) => {
@@ -114,16 +123,10 @@ pub fn list_local(path: &str) -> Result<Listing, BrowserError> {
             }
             continue;
         }
-        let lm = match de.metadata() {
-            // read_dir's metadata follows symlinks on some platforms; take
-            // symlink_metadata for the link flag, then follow when needed.
-            Ok(_) => match std::fs::symlink_metadata(de.path()) {
-                Ok(m) => m,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
-            },
+        // Take symlink_metadata directly for the link flag, then follow
+        // directory symlinks below within the probe budget.
+        let lm = match std::fs::symlink_metadata(de.path()) {
+            Ok(m) => m,
             Err(_) => {
                 skipped += 1;
                 continue;
@@ -150,6 +153,9 @@ pub fn list_local(path: &str) -> Result<Listing, BrowserError> {
             mtime: mtime_of(&lm),
             perm: perm_of(&lm),
         });
+        if entries.len() >= max_entries {
+            break;
+        }
     }
 
     Ok(Listing {
@@ -178,12 +184,23 @@ pub fn expand_home(path: &str, home: &str) -> String {
 
 /// Remote listing over the transport. `path` empty means the session home
 /// (resolved via realpath("."), the plugin's Windows-safe home discovery).
-/// Directory symlinks resolve to `kind: dir` within a bounded probe budget.
+/// Directory symlinks resolve to `kind: dir` within a bounded probe budget;
+/// returned entries are capped at [`MAX_LISTING_ENTRIES`].
 pub async fn list_remote(
     t: &dyn SftpTransport,
     path: &str,
     home_hint: &str,
     user: &str,
+) -> Result<Listing, BrowserError> {
+    list_remote_with_cap(t, path, home_hint, user, MAX_LISTING_ENTRIES).await
+}
+
+async fn list_remote_with_cap(
+    t: &dyn SftpTransport,
+    path: &str,
+    home_hint: &str,
+    user: &str,
+    max_entries: usize,
 ) -> Result<Listing, BrowserError> {
     let resolved = if path.is_empty() {
         t.realpath(".")
@@ -196,11 +213,15 @@ pub async fn list_remote(
     };
 
     let nodes = t.read_dir(&resolved).await?;
-    let mut entries = Vec::new();
+    let cap = nodes.len().min(max_entries);
+    let mut entries = Vec::with_capacity(cap);
     let mut skipped = 0u32;
     let mut link_probes = 0usize;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::with_capacity(cap);
     for node in nodes {
+        if entries.len() >= max_entries {
+            break;
+        }
         if !safe_remote_name(&node.name) {
             if node.name != "." && node.name != ".." {
                 skipped += 1;
@@ -223,6 +244,9 @@ pub async fn list_remote(
             }
         }
         entries.push(entry_from_node(node, is_dir));
+        if entries.len() >= max_entries {
+            break;
+        }
     }
 
     let home = if home_hint.is_empty() {
@@ -382,6 +406,170 @@ mod tests {
         assert!(!safe_remote_name(".."));
         assert!(!safe_remote_name("a/b"));
         assert!(!safe_remote_name("a\nb"));
+    }
+
+    #[test]
+    fn local_listing_enforces_entry_cap_and_handles_broken_symlink() {
+        let dir = tempdir("listing-cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.join(format!("f-{i:02}.txt")), b"x").unwrap();
+        }
+        let path = dir.to_string_lossy().to_string();
+        let capped = list_local_with_cap(&path, 4).unwrap();
+        assert_eq!(capped.entries.len(), 4);
+        assert_eq!(list_local_with_cap(&path, 0).unwrap().entries.len(), 0);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("dangling")).unwrap();
+            let all = list_local(&path).unwrap();
+            let dangling = all
+                .entries
+                .iter()
+                .find(|e| e.name == "dangling")
+                .expect("dangling symlink listed via symlink_metadata without double-stat");
+            assert!(dangling.link);
+            assert_eq!(dangling.kind, EntryKind::File);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct StubListingTransport {
+        nodes: Vec<RemoteNode>,
+        stat_calls: std::sync::atomic::AtomicUsize,
+        exts: std::collections::BTreeMap<String, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl SftpTransport for StubListingTransport {
+        async fn realpath(&self, path: &str) -> Result<String, BrowserError> {
+            Ok(path.to_string())
+        }
+        async fn read_dir(&self, _: &str) -> Result<Vec<RemoteNode>, BrowserError> {
+            Ok(self.nodes.clone())
+        }
+        async fn stat(&self, _: &str) -> Result<Option<RemoteNode>, BrowserError> {
+            self.stat_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+        async fn lstat(&self, _: &str) -> Result<Option<RemoteNode>, BrowserError> {
+            Ok(None)
+        }
+        async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+            unreachable!()
+        }
+        async fn open_read(
+            &self,
+            _: &str,
+        ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError> {
+            unreachable!()
+        }
+        async fn create_exclusive(
+            &self,
+            _: &str,
+            _: u32,
+        ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError> {
+            unreachable!()
+        }
+        async fn set_attrs(
+            &self,
+            _: &str,
+            _: Option<u32>,
+            _: Option<i64>,
+        ) -> Result<(), BrowserError> {
+            unreachable!()
+        }
+        fn has_hardlink(&self) -> bool {
+            false
+        }
+        fn has_posix_rename(&self) -> bool {
+            false
+        }
+        fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+            &self.exts
+        }
+        async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+            Ok(())
+        }
+    }
+
+    fn stub_file_node(name: String, is_symlink: bool) -> RemoteNode {
+        RemoteNode {
+            name,
+            is_dir: false,
+            is_symlink,
+            is_regular: !is_symlink,
+            is_unknown: false,
+            size: 1,
+            mtime: 0,
+            perm: 0o644,
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_listing_enforces_entry_cap_and_stops_probing() {
+        let mut nodes = vec![
+            stub_file_node("bad\nname".into(), false),
+            stub_file_node("dup".into(), false),
+            stub_file_node("dup".into(), false),
+        ];
+        for i in 0..8 {
+            nodes.push(stub_file_node(format!("link-{i}"), true));
+        }
+        let t = StubListingTransport {
+            nodes,
+            stat_calls: std::sync::atomic::AtomicUsize::new(0),
+            exts: Default::default(),
+        };
+        let listing = list_remote_with_cap(&t, "/dir", "/home", "alice", 3)
+            .await
+            .unwrap();
+        assert_eq!(listing.entries.len(), 3);
+        assert_eq!(listing.skipped, 2, "unsafe + duplicate counted before cap");
+        // Only the 2 symlinks that fit within the cap of 3 (after "dup") are probed.
+        assert_eq!(
+            t.stat_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "must stop probing symlinks once entry cap is reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_listing_enforces_max_listing_entries() {
+        let nodes: Vec<RemoteNode> = (0..MAX_LISTING_ENTRIES + 5)
+            .map(|i| stub_file_node(format!("n-{i}"), false))
+            .collect();
+        let t = StubListingTransport {
+            nodes,
+            stat_calls: std::sync::atomic::AtomicUsize::new(0),
+            exts: Default::default(),
+        };
+        let listing = list_remote(&t, "/big", "/home", "alice").await.unwrap();
+        assert_eq!(listing.entries.len(), MAX_LISTING_ENTRIES);
     }
 
     fn tempdir(tag: &str) -> PathBuf {
