@@ -449,26 +449,15 @@ fn get_recent_receipts(since_seq: u64, limit: usize) -> receipts::ReceiptPage {
     receipts::page_public(since_seq, limit)
 }
 
-/// Recover preserved staging files into the current save dir (contract:
-/// recover_staging_files). Moves reuse move_file_into_dir guarantees —
-/// exclusive-create, never overwrites, collision-resolved names — and the
-/// staging dir is removed only once verifiably empty. Each landed file
-/// records a normal "saved" receipt with its actual landing path.
-#[tauri::command]
-async fn recover_staging_files(path: String) -> Result<Vec<String>, String> {
-    let staging = receipts::validate_staging_path(&path)?;
-    let save_dir = {
-        let app = APP_HANDLE
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .expect("recover_staging_files called before app setup");
-        let state = app.state::<SharedReceiveSettings>();
-        let settings = state.read().unwrap_or_else(|p| p.into_inner());
-        effective_save_dir(&settings.save_dir)
-    };
+/// Blocking filesystem core for [`recover_staging_files`]. Runs on a Tokio
+/// blocking worker so directory enumeration, cross-device fallback copies,
+/// metadata reads, and cleanup never stall async executor threads.
+fn recover_staging_files_blocking(
+    staging: &std::path::Path,
+    save_dir: &std::path::Path,
+) -> Result<Vec<String>, String> {
     let mut landed = Vec::new();
-    let entries: Vec<_> = std::fs::read_dir(&staging)
+    let entries: Vec<_> = std::fs::read_dir(staging)
         .map_err(|e| format!("Cannot read staging dir '{}': {}", staging.display(), e))?
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
@@ -480,7 +469,7 @@ async fn recover_staging_files(path: String) -> Result<Vec<String>, String> {
             .and_then(|n| n.to_str())
             .ok_or_else(|| "Invalid filename in staging".to_string())?
             .to_string();
-        let dest = tailscale::move_file_for_recovery(&file_path, &save_dir, &name)?;
+        let dest = tailscale::move_file_for_recovery(&file_path, save_dir, &name)?;
         let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
         // TD05-B: salvage is NOT a verified download. These bytes were
         // preserved from a FAILED batch — moving them to safety proves
@@ -495,9 +484,9 @@ async fn recover_staging_files(path: String) -> Result<Vec<String>, String> {
     // primitive. Any file that landed meanwhile, any nested/non-regular
     // entry, or an unreadable directory survives; the preserved dir keeps
     // being offered by the recovery scan.
-    match tailscale::staging_is_known_empty(&staging) {
+    match tailscale::staging_is_known_empty(staging) {
         Ok(true) => {
-            let _ = std::fs::remove_dir(&staging);
+            let _ = std::fs::remove_dir(staging);
         }
         _ => log::warn!(
             "recover_staging_files: preserving non-empty/unknown staging '{}'",
@@ -507,11 +496,34 @@ async fn recover_staging_files(path: String) -> Result<Vec<String>, String> {
     Ok(landed)
 }
 
-/// Explicitly discard a preserved staging directory (contract:
-/// discard_staging_dir — user action only, never automatic).
+/// Recover preserved staging files into the current save dir (contract:
+/// recover_staging_files). Moves reuse move_file_into_dir guarantees —
+/// exclusive-create, never overwrites, collision-resolved names — and the
+/// staging dir is removed only once verifiably empty. Each landed file
+/// records a "salvaged" receipt with its actual landing path.
 #[tauri::command]
-async fn discard_staging_dir(path: String) -> Result<(), String> {
-    let staging = receipts::validate_staging_path(&path)?;
+async fn recover_staging_files(path: String) -> Result<Vec<String>, String> {
+    let save_dir_setting = {
+        let app = APP_HANDLE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        app.map(|app| {
+            let state = app.state::<SharedReceiveSettings>();
+            let settings = state.read().unwrap_or_else(|p| p.into_inner());
+            settings.save_dir.clone()
+        })
+    };
+    tokio::task::spawn_blocking(move || {
+        let staging = receipts::validate_staging_path(&path)?;
+        let raw_save_dir = save_dir_setting.expect("recover_staging_files called before app setup");
+        let save_dir = effective_save_dir(&raw_save_dir);
+        recover_staging_files_blocking(&staging, &save_dir)
+    })
+    .await
+    .map_err(|e| format!("Failed to recover staging files: {}", e))?
+}
+
+/// Blocking filesystem core for [`discard_staging_dir`].
+fn discard_staging_dir_blocking(path: &str) -> Result<(), String> {
+    let staging = receipts::validate_staging_path(path)?;
     std::fs::remove_dir_all(&staging).map_err(|e| {
         format!(
             "Failed to discard staging dir '{}': {}",
@@ -519,6 +531,15 @@ async fn discard_staging_dir(path: String) -> Result<(), String> {
             e
         )
     })
+}
+
+/// Explicitly discard a preserved staging directory (contract:
+/// discard_staging_dir — user action only, never automatic).
+#[tauri::command]
+async fn discard_staging_dir(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || discard_staging_dir_blocking(&path))
+        .await
+        .map_err(|e| format!("Failed to discard staging dir: {}", e))?
 }
 
 /// Re-scan for preserved staging dirs on demand (contract:
@@ -730,45 +751,90 @@ fn get_env_info() -> String {
     format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// TD-05: Reveal a saved file in the system file manager (Finder/Explorer/Files).
-/// Platform-specific: macOS uses `open -R`, Windows uses `explorer /select`,
-/// Linux uses `xdg-open` on the parent directory (no universal "select" flag).
-#[tauri::command]
-async fn show_in_folder(path: String) -> Result<(), String> {
-    use std::process::Command;
-
-    let file_path = std::path::Path::new(&path);
-    if !file_path.exists() {
+/// Validate that `path` exists and canonicalize it before passing it to any
+/// OS file-manager launcher. Preserves the `"File not found: <path>"` error
+/// contract for missing, empty, or broken-symlink targets.
+fn resolve_show_in_folder_path(path: &str) -> Result<std::path::PathBuf, String> {
+    if path.is_empty() {
         return Err(format!("File not found: {}", path));
     }
+    std::fs::canonicalize(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            format!("File not found: {}", path)
+        }
+        _ => format!("Cannot resolve '{}': {}", path, e),
+    })
+}
+
+/// Build the argument vector for macOS `open` (`open -R -- <canonical>`).
+/// Kept `#[cfg]`-free so the `--` option-terminator contract is unit-tested on
+/// every platform in CI.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_show_in_folder_args(canonical: &std::path::Path) -> Vec<std::ffi::OsString> {
+    vec![
+        std::ffi::OsString::from("-R"),
+        std::ffi::OsString::from("--"),
+        canonical.as_os_str().to_os_string(),
+    ]
+}
+
+/// Resolve the directory passed to `xdg-open` on non-macOS Unix.
+/// Kept `#[cfg]`-free so the non-empty parent fallback is unit-tested on every
+/// platform in CI.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn unix_show_in_folder_dir(canonical: &std::path::Path) -> &std::path::Path {
+    canonical
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(canonical)
+}
+
+/// Blocking core for [`show_in_folder`].
+fn show_in_folder_blocking(path: &str) -> Result<(), String> {
+    let canonical = resolve_show_in_folder_path(path)?;
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .args(["-R", &path])
+        std::process::Command::new("open")
+            .args(macos_show_in_folder_args(&canonical))
             .spawn()
             .map_err(|e| format!("Failed to open Finder: {}", e))?;
     }
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("explorer")
-            .args(["/select,", &path])
-            .spawn()
+        // tauri-plugin-opener strips `\\?\` verbatim prefixes via `dunce` and
+        // invokes Win32 `SHOpenFolderAndSelectItems` (with `ShellExecuteExW`
+        // fallback), avoiding `explorer.exe`'s `/select,` argument-splitting
+        // and quoting pitfalls.
+        tauri_plugin_opener::reveal_item_in_dir(&canonical)
             .map_err(|e| format!("Failed to open Explorer: {}", e))?;
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        // Linux: no universal "select file" flag; open the parent directory.
-        let parent = file_path.parent().unwrap_or(file_path);
-        Command::new("xdg-open")
+        // Linux: `xdg-open` works across minimal Wayland/X11 WMs even when
+        // D-Bus `org.freedesktop.FileManager1` is unavailable; using the
+        // canonicalized parent guarantees a non-empty absolute path.
+        let parent = unix_show_in_folder_dir(&canonical);
+        std::process::Command::new("xdg-open")
             .arg(parent)
             .spawn()
             .map_err(|e| format!("Failed to open file manager: {}", e))?;
     }
 
     Ok(())
+}
+
+/// TD-05: Reveal a saved file in the system file manager (Finder/Explorer/Files).
+/// Platform-specific: macOS uses `open -R -- <canonical>`, Windows uses
+/// `tauri_plugin_opener::reveal_item_in_dir` (Win32 `SHOpenFolderAndSelectItems`),
+/// Linux uses `xdg-open` on the canonicalized parent directory.
+#[tauri::command]
+async fn show_in_folder(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || show_in_folder_blocking(&path))
+        .await
+        .map_err(|e| format!("Failed to reveal file in folder: {}", e))?
 }
 
 /// Self-heal the known WebKitGTK-on-Wayland crash in our AppImage builds
@@ -2311,5 +2377,278 @@ mod tests {
             *emitted.lock().unwrap() += 1;
         });
         assert_eq!(*emitted.lock().unwrap(), 0);
+    }
+
+    // ============================================================
+    // show_in_folder safety & cross-platform argument construction
+    // ============================================================
+
+    #[tokio::test]
+    async fn show_in_folder_rejects_missing_and_empty_paths() {
+        let missing = "/nonexistent/taildrop-show-in-folder-missing-path.txt";
+        assert_eq!(
+            resolve_show_in_folder_path(missing),
+            Err(format!("File not found: {}", missing))
+        );
+        assert_eq!(
+            show_in_folder(missing.to_string()).await,
+            Err(format!("File not found: {}", missing))
+        );
+        assert_eq!(
+            resolve_show_in_folder_path(""),
+            Err("File not found: ".to_string())
+        );
+        assert_eq!(
+            show_in_folder(String::new()).await,
+            Err("File not found: ".to_string())
+        );
+    }
+
+    #[test]
+    fn show_in_folder_canonicalizes_relative_traversal_and_dash_filename() {
+        let base = std::env::temp_dir().join(format!(
+            "taildrop_test_show_in_folder_{}",
+            timestamp_probe_tag()
+        ));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = base.join("-leading-dash.txt");
+        std::fs::write(&target, b"hello").unwrap();
+
+        let uncanonical = sub.join("..").join("-leading-dash.txt");
+        let resolved = resolve_show_in_folder_path(&uncanonical.to_string_lossy()).unwrap();
+        assert!(resolved.is_absolute(), "resolved path must be absolute");
+        assert_eq!(resolved, std::fs::canonicalize(&target).unwrap());
+        assert!(
+            !resolved.to_string_lossy().starts_with('-'),
+            "canonicalized path must never start with '-'"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_show_in_folder_args_always_include_double_dash_terminator() {
+        let leading_dash = std::path::Path::new("-a");
+        assert_eq!(
+            macos_show_in_folder_args(leading_dash),
+            vec![
+                std::ffi::OsString::from("-R"),
+                std::ffi::OsString::from("--"),
+                std::ffi::OsString::from("-a"),
+            ]
+        );
+        let canonical = std::path::Path::new("/Users/alice/Downloads/photo.jpg");
+        assert_eq!(
+            macos_show_in_folder_args(canonical),
+            vec![
+                std::ffi::OsString::from("-R"),
+                std::ffi::OsString::from("--"),
+                std::ffi::OsString::from("/Users/alice/Downloads/photo.jpg"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unix_show_in_folder_dir_returns_parent_and_never_empty() {
+        assert_eq!(
+            unix_show_in_folder_dir(std::path::Path::new("/tmp/downloads/file.txt")),
+            std::path::Path::new("/tmp/downloads")
+        );
+        assert_eq!(
+            unix_show_in_folder_dir(std::path::Path::new("/")),
+            std::path::Path::new("/")
+        );
+        assert_eq!(
+            unix_show_in_folder_dir(std::path::Path::new("bare-file.txt")),
+            std::path::Path::new("bare-file.txt")
+        );
+    }
+
+    // ============================================================
+    // Staging recovery & discard (blocking offload + invariants)
+    // ============================================================
+
+    #[test]
+    fn recover_staging_files_blocking_moves_records_salvaged_and_removes_empty_dir() {
+        let _store_guard = receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        receipts::ReceiptStore::reset_for_tests();
+
+        let base = std::env::temp_dir().join(format!(
+            "taildrop_test_recover_empty_{}",
+            timestamp_probe_tag()
+        ));
+        let staging = base.join("taildrop-accept-recover1");
+        let save_dir = base.join("downloads");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::write(staging.join("report.txt"), b"salvaged-bytes").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let staging_clone = staging.clone();
+        let save_dir_clone = save_dir.clone();
+        let landed = runtime
+            .block_on(async move {
+                tokio::task::spawn_blocking(move || {
+                    recover_staging_files_blocking(&staging_clone, &save_dir_clone)
+                })
+                .await
+                .unwrap()
+            })
+            .unwrap();
+
+        assert_eq!(landed.len(), 1);
+        assert_eq!(
+            std::fs::read(save_dir.join("report.txt")).unwrap(),
+            b"salvaged-bytes"
+        );
+        assert!(
+            !staging.exists(),
+            "provably empty staging dir must be removed after recovery"
+        );
+
+        let page = receipts::page_public(0, 10);
+        assert_eq!(page.receipts.len(), 1);
+        assert_eq!(page.receipts[0].filename, "report.txt");
+        assert_eq!(page.receipts[0].status, "salvaged");
+        assert_eq!(page.receipts[0].size, b"salvaged-bytes".len() as u64);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recover_staging_files_blocking_preserves_non_empty_staging_dir_a1() {
+        let _store_guard = receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        receipts::ReceiptStore::reset_for_tests();
+
+        let base = std::env::temp_dir().join(format!(
+            "taildrop_test_recover_nonempty_{}",
+            timestamp_probe_tag()
+        ));
+        let staging = base.join("taildrop-accept-recover2");
+        let nested = staging.join("nested-dir");
+        let save_dir = base.join("downloads");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::write(staging.join("doc.txt"), b"ok").unwrap();
+        std::fs::write(nested.join("keep.txt"), b"nested").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let staging_clone = staging.clone();
+        let save_dir_clone = save_dir.clone();
+        let landed = runtime
+            .block_on(async move {
+                tokio::task::spawn_blocking(move || {
+                    recover_staging_files_blocking(&staging_clone, &save_dir_clone)
+                })
+                .await
+                .unwrap()
+            })
+            .unwrap();
+
+        assert_eq!(landed.len(), 1);
+        assert!(save_dir.join("doc.txt").exists());
+        assert!(
+            staging.exists() && nested.join("keep.txt").exists(),
+            "A1 invariant: non-empty staging dir and nested entries must survive recovery"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn recover_staging_files_command_rejects_invalid_path_via_spawn_blocking() {
+        let err = recover_staging_files("/tmp/not-a-staging-dir".to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("is not a preserved staging directory"));
+    }
+
+    #[test]
+    fn recover_staging_files_blocking_preserves_missing_dir_error_message() {
+        let missing = std::env::temp_dir().join(format!(
+            "taildrop_test_recover_missing_{}",
+            timestamp_probe_tag()
+        ));
+        let err = recover_staging_files_blocking(&missing, &std::env::temp_dir()).unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "Cannot read staging dir '{}': ",
+                missing.display()
+            )),
+            "unexpected error message: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn discard_staging_dir_blocking_removes_valid_dir_and_rejects_invalid() {
+        let guard = tailscale::staging_guard::StagingRootGuard::new("discard_lib");
+        let valid_dir = guard.root().join("taildrop-accept-discard1");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::write(valid_dir.join("a.bin"), b"123").unwrap();
+
+        discard_staging_dir_blocking(&valid_dir.to_string_lossy()).unwrap();
+        assert!(!valid_dir.exists(), "valid staging dir should be removed");
+
+        // Missing valid-shaped dir preserves the exact error prefix.
+        let err = discard_staging_dir_blocking(&valid_dir.to_string_lossy()).unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "Failed to discard staging dir '{}': ",
+                valid_dir.display()
+            )),
+            "unexpected error message: {}",
+            err
+        );
+
+        // Non-staging path is rejected.
+        let invalid = guard.root().join("not-a-staging-dir");
+        std::fs::create_dir_all(&invalid).unwrap();
+        let err = discard_staging_dir_blocking(&invalid.to_string_lossy()).unwrap_err();
+        assert!(
+            err.contains("is not a preserved staging directory"),
+            "unexpected validation error: {}",
+            err
+        );
+        assert!(invalid.exists(), "non-staging dir must never be deleted");
+    }
+
+    #[tokio::test]
+    async fn discard_staging_dir_command_offloads_and_preserves_errors() {
+        // Escaping path rejected via the async Tauri command.
+        let err = discard_staging_dir("/tmp/not-a-staging-dir".to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("is not a preserved staging directory"));
+
+        // Non-existent valid-shaped staging dir under the real staging root
+        // fails with the exact remove_dir_all error message without creating
+        // anything in the shared temp dir.
+        let missing = std::env::temp_dir().join(format!(
+            "taildrop-accept-nonexistent-{}",
+            timestamp_probe_tag()
+        ));
+        let err = discard_staging_dir(missing.to_string_lossy().to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "Failed to discard staging dir '{}': ",
+                missing.display()
+            )),
+            "unexpected error message: {}",
+            err
+        );
     }
 }

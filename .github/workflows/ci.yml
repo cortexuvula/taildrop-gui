@@ -84,7 +84,6 @@ jobs:
         working-directory: src-tauri
 
       - name: Rust clippy
-        if: matrix.os == 'ubuntu-24.04'
         run: cargo clippy --all-targets -- -D warnings
         working-directory: src-tauri
 
