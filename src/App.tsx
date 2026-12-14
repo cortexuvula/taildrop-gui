@@ -110,8 +110,11 @@ function App() {
     : null;
 
   // Browser M1: "Send / Files" view switch in the main column. The Files
-  // view owns its own hooks (hosts/panes/transfers) and mounts lazily.
+  // view owns its own hooks (hosts/panes/transfers), mounts lazily on first
+  // visit, and stays mounted (hidden) across tab switches so pane state and
+  // SSH probes are preserved.
   const [view, setView] = useState<"send" | "files">("send");
+  const [hasOpenedFiles, setHasOpenedFiles] = useState(false);
 
   const [showSettings, setShowSettings] = useState(false);
   const [showDebug, setShowDebug] = useState(false);
@@ -151,14 +154,18 @@ function App() {
             role="tab"
             aria-selected={view === "files"}
             className={view === "files" ? "active" : ""}
-            onClick={() => setView("files")}
+            onClick={() => {
+              setHasOpenedFiles(true);
+              setView("files");
+            }}
           >
             Files
           </button>
         </div>
 
-        {view === "files" ? (
+        {hasOpenedFiles && (
           <TwoPaneView
+            hidden={view !== "files"}
             seedPeer={
               selectedPeer
                 ? {
@@ -170,7 +177,9 @@ function App() {
                 : null
             }
           />
-        ) : (
+        )}
+
+        {view === "send" && (
         <>
         {pollError && (
           <div className="poll-error-banner" role="alert">

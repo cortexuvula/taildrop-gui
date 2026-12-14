@@ -190,7 +190,13 @@ describe("dialog scope-lock (revalidation at confirm)", () => {
     view.rerender(<TwoPaneView seedPeer={seed} />);
     await screen.findByText("r.txt");
 
-    fireEvent.click(within(screen.getByRole("dialog")).getAllByText("Delete").pop()!);
+    // Dialog body must still reflect the captured local scope ("Trash"), not
+    // the pane's new remote target ("PERMANENTLY deleted on This computer").
+    const stillOpen = screen.getByRole("dialog");
+    expect(within(stillOpen).getByText(/Trash/i)).toBeTruthy();
+    expect(within(stillOpen).queryByText(/PERMANENTLY/i)).toBeNull();
+
+    fireEvent.click(within(stillOpen).getAllByText("Delete").pop()!);
     await waitFor(() => expect(screen.getByText(/no longer applies/i)).toBeTruthy());
     expect(calledWith("browser_delete")).toHaveLength(0);
     // The dialog element reference is stale after close — nothing crashed.

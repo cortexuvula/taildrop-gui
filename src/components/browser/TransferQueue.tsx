@@ -31,12 +31,26 @@ function stateGlyph(state: CopyJobSnapshot["state"]): string {
   }
 }
 
+function sourceSummary(job: CopyJobSnapshot): string | null {
+  const names = job.request.names;
+  if (names.length === 1) return names[0];
+  if (names.length > 1) return `${names.length} items`;
+  return null;
+}
+
 export function TransferQueue({ jobs, nameFor, onCancel, onReplace, onDismiss }: TransferQueueProps) {
   if (jobs.length === 0) return null;
   return (
     <div className="browser-queue" role="list" aria-label="Copy queue">
       {jobs.map((job) => {
         const dstName = nameFor(job.request.dstTarget);
+        const dstDisplay = `${dstName}:${job.request.dstDir}`;
+        const source = sourceSummary(job);
+        const labelAlreadyHasDest = source === null && job.label.includes(" → ");
+        const displaySource = source ?? job.label;
+        const fullTitle = labelAlreadyHasDest
+          ? job.label
+          : `${displaySource} → ${dstDisplay}`;
         return (
           <div
             key={job.id}
@@ -48,8 +62,14 @@ export function TransferQueue({ jobs, nameFor, onCancel, onReplace, onDismiss }:
             <span className={`queue-glyph ${job.state}`} aria-hidden="true">
               {stateGlyph(job.state)}
             </span>
-            <span className="queue-label" title={`${job.label} → ${dstName}:${job.request.dstDir}`}>
-              {job.label} <span className="queue-arrow">→</span> {dstName}:{job.request.dstDir}
+            <span className="queue-label" title={fullTitle}>
+              {labelAlreadyHasDest ? (
+                job.label
+              ) : (
+                <>
+                  {displaySource} <span className="queue-arrow">→</span> {dstDisplay}
+                </>
+              )}
             </span>
             {(job.state === "running" || job.state === "queued") && (
               <span className="queue-progress">

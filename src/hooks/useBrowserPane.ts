@@ -88,8 +88,11 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
   }, []);
 
   // Live refs for keyboard handlers that must not re-subscribe per state tick.
+  // Updated in an effect (not during render) to stay StrictMode/concurrent-safe.
   const stateRef = useRef({ target, path, loadedTarget, loadedPath, loadedUser, home });
-  stateRef.current = { target, path, loadedTarget, loadedPath, loadedUser, home };
+  useEffect(() => {
+    stateRef.current = { target, path, loadedTarget, loadedPath, loadedUser, home };
+  }, [target, path, loadedTarget, loadedPath, loadedUser, home]);
 
   const load = useCallback(
     async (nextTarget?: string, nextPath?: string) => {
@@ -140,7 +143,7 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
   // new load invalidates pending replies immediately (before effect cleanup).
   useEffect(() => {
     if (loading || error || !loadedTarget || target !== loadedTarget || target === LOCAL_TARGET) return;
-    const seq = reqSeq.current;
+    const seq = listingGeneration;
     let cancelled = false;
     void api.browserProbe(loadedTarget, loadedUser).then((info) => {
       if (cancelled || !mounted.current || seq !== reqSeq.current) return;
@@ -155,7 +158,7 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
 
   const probe = !loading && !error && capability?.target === target &&
     target === loadedTarget && capability.user === loadedUser &&
-    capability.generation === reqSeq.current ? capability.info : null;
+    capability.generation === listingGeneration ? capability.info : null;
   // Classification can stay fail-closed during a same-host reload/account
   // switch; unlike proof, a known Windows endpoint never grants write access.
   const probeFlavor = capability?.target === target ? capability.info.flavor : undefined;

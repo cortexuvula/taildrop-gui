@@ -5,6 +5,7 @@ import type { Peer } from "../types";
 import { useToast } from "./ToastProvider";
 import { useModalWithLabel } from "../hooks/useModal";
 import { logger } from "../lib/logger";
+import { toErrorMsg } from "../lib/toErrorMsg";
 
 interface DropZoneProps {
   selectedPeer: Peer | null;
@@ -94,14 +95,20 @@ export function DropZone({ selectedPeer, onSendFiles, peers }: DropZoneProps) {
 
   // File picker using Tauri dialog plugin — returns file paths
   const handleBrowse = useCallback(async () => {
-    const selected = await open({ multiple: true });
-    if (selected) {
-      const paths = Array.isArray(selected) ? selected : [selected];
-      if (paths.length > 0) {
-        processFiles(paths);
+    try {
+      const selected = await open({ multiple: true });
+      if (selected) {
+        const paths = Array.isArray(selected) ? selected : [selected];
+        if (paths.length > 0) {
+          processFiles(paths);
+        }
       }
+    } catch (e) {
+      const msg = toErrorMsg(e);
+      logger.warn("DropZone", "file picker failed:", msg);
+      toast.error("Couldn't open file picker", msg);
     }
-  }, [processFiles]);
+  }, [processFiles, toast]);
 
   const handlePeerSelect = useCallback(
     (peer: Peer) => {
@@ -121,7 +128,9 @@ export function DropZone({ selectedPeer, onSendFiles, peers }: DropZoneProps) {
         role="button"
         tabIndex={0}
         aria-label="Drop files here to send via Taildrop, or press Enter to browse"
-        onClick={handleBrowse}
+        onClick={() => {
+          void handleBrowse();
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();

@@ -50,6 +50,8 @@ type DialogState =
     };
 
 export interface TwoPaneViewProps {
+  /** Keep mounted but hidden when the Send tab is active so pane state persists. */
+  hidden?: boolean;
   /** Sidebar selection seeds the RIGHT pane (report §7.3). */
   seedPeer?: {
     id: string;
@@ -61,7 +63,7 @@ export interface TwoPaneViewProps {
 
 const STATUS_MS = 6000;
 
-export function TwoPaneView({ seedPeer }: TwoPaneViewProps) {
+export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
   const hosts = useBrowserHosts();
   const transfers = useBrowserTransfers();
   const [activePane, setActivePane] = useState<PaneId>("left");
@@ -73,9 +75,26 @@ export function TwoPaneView({ seedPeer }: TwoPaneViewProps) {
 
   const notice = useCallback((msg: string, isError = false) => {
     setStatus({ msg, isError });
-    if (statusTimer.current) window.clearTimeout(statusTimer.current);
-    statusTimer.current = window.setTimeout(() => setStatus(null), STATUS_MS);
+    if (statusTimer.current !== null) window.clearTimeout(statusTimer.current);
+    statusTimer.current = window.setTimeout(() => {
+      statusTimer.current = null;
+      setStatus(null);
+    }, STATUS_MS);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (statusTimer.current !== null) {
+        window.clearTimeout(statusTimer.current);
+        statusTimer.current = null;
+      }
+    };
+  }, []);
+
+  // Ensure no modal dialog stays open (holding inertness/Escape) when tabbed away.
+  useEffect(() => {
+    if (hidden) setDialog(null);
+  }, [hidden]);
 
   const userFor = useCallback((host: string) => hosts.userFor(host), [hosts]);
 
@@ -112,6 +131,7 @@ export function TwoPaneView({ seedPeer }: TwoPaneViewProps) {
   // Sidebar peer selection seeds the right pane (match by hostname/dns/ip).
   const lastSeedId = useRef<string | null>(null);
   useEffect(() => {
+    if (hidden) return;
     if (!seedPeer || seedPeer.id === lastSeedId.current) return;
     if (hosts.loading) return; // wait for peers, effect re-runs on load flip
     lastSeedId.current = seedPeer.id;
@@ -127,7 +147,87 @@ export function TwoPaneView({ seedPeer }: TwoPaneViewProps) {
       setActivePane("right");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seedPeer, hosts.loading, hosts.peers]);
+  }, [hidden, seedPeer, hosts.loading, hosts.peers]);
+
+  // Auto-refresh any pane showing a copy job's destination folder when that
+  // job finishes (transitions from active -> done / partial failure / cancel).
+  // Track previously seen job states so mount-time already-done jobs never
+  // trigger spurious reloads.
+  const prevJobStates = useRef<Map<number, CopyJobSnapshot["state"]>>(new Map());
+  const startedJobIds = useRef<Set<number>>(new Set());
+  const refreshedJobIds = useRef<Set<number>>(new Set());
+
+  const refreshMatchingPanes = useCallback(
+    (dstTarget: string, dstDir: string) => {
+      for (const id of ["left", "right"] as const) {
+        const p = paneById(id);
+        if (
+          p.target === p.loadedTarget &&
+          p.loadedTarget === dstTarget &&
+          p.loadedPath === dstDir
+        ) {
+          void p.refresh();
+        }
+      }
+    },
+    [paneById],
+  );
+  const refreshMatchingPanesRef = useRef(refreshMatchingPanes);
+  useEffect(() => {
+    refreshMatchingPanesRef.current = refreshMatchingPanes;
+  }, [refreshMatchingPanes]);
+
+  const trackStartedJob = useCallback((jobId: number, dstTarget: string, dstDir: string) => {
+    const stateNow = prevJobStates.current.get(jobId);
+    if (stateNow === "done") {
+      if (!refreshedJobIds.current.has(jobId)) {
+        refreshedJobIds.current.add(jobId);
+        refreshMatchingPanesRef.current(dstTarget, dstDir);
+      }
+    } else if (stateNow === undefined) {
+      startedJobIds.current.add(jobId);
+    }
+  }, []);
+
+  useEffect(() => {
+    const prev = prevJobStates.current;
+    const toRefresh = new Set<PaneId>();
+    for (const job of transfers.jobs) {
+      const prior = prev.get(job.id);
+      const wasActive = prior === "queued" || prior === "running";
+      const startedHere = prior === undefined && startedJobIds.current.has(job.id);
+      const finishedWithWrites =
+        job.state === "done" ||
+        (job.state === "failed" && job.kind !== "exists") ||
+        (job.state === "cancelled" && prior === "running");
+      if ((wasActive || startedHere) && finishedWithWrites && !refreshedJobIds.current.has(job.id)) {
+        refreshedJobIds.current.add(job.id);
+        startedJobIds.current.delete(job.id);
+        for (const id of ["left", "right"] as const) {
+          const p = paneById(id);
+          if (
+            p.target === p.loadedTarget &&
+            p.loadedTarget === job.request.dstTarget &&
+            p.loadedPath === job.request.dstDir
+          ) {
+            toRefresh.add(id);
+          }
+        }
+      } else if (wasActive) {
+        startedJobIds.current.delete(job.id);
+      }
+    }
+    const next = new Map<number, CopyJobSnapshot["state"]>();
+    for (const job of transfers.jobs) {
+      next.set(job.id, job.state);
+    }
+    prevJobStates.current = next;
+    for (const id of toRefresh) {
+      void paneById(id).refresh();
+    }
+    // Only react to transfer job updates; pane state is read at transition time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transfers.jobs]);
 
   const machines = useMemo(() => hosts.machines(), [hosts]);
   const nameFor = useCallback(
@@ -287,7 +387,8 @@ export function TwoPaneView({ seedPeer }: TwoPaneViewProps) {
       if (!requireWritable(paneById(d.dstPaneId))) return;
       void transfers
         .replaceJob(d.job)
-        .then(() => {
+        .then((jobId) => {
+          trackStartedJob(jobId, req.dstTarget, req.dstDir);
           src.clearMarks();
           notice("Replace queued");
         })
@@ -407,7 +508,8 @@ export function TwoPaneView({ seedPeer }: TwoPaneViewProps) {
       };
       void transfers
         .startCopy(req)
-        .then(() => {
+        .then((jobId) => {
+          trackStartedJob(jobId, req.dstTarget, req.dstDir);
           src.clearMarks();
           notice(
             `Queued ${req.names.length} ${req.names.length === 1 ? "item" : "items"} → ${nameFor(dstTarget)}`,
@@ -415,11 +517,12 @@ export function TwoPaneView({ seedPeer }: TwoPaneViewProps) {
         })
         .catch((e) => notice(toBrowserError(e).message, true));
     },
-    [paneById, requireWritable, nameFor, notice, transfers],
+    [paneById, requireWritable, nameFor, notice, transfers, trackStartedJob],
   );
 
   // ---- keyboard router (App.qml:435-490 port) ----
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (hidden) return; // inactive tab must never react to shortcuts
     if (dialog) return; // dialogs own their keys
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
@@ -611,7 +714,13 @@ export function TwoPaneView({ seedPeer }: TwoPaneViewProps) {
   };
 
   return (
-    <div className="browser-view" ref={rootRef} onKeyDown={handleKeyDown} data-testid="browser-view">
+    <div
+      className="browser-view"
+      hidden={hidden}
+      ref={rootRef}
+      onKeyDown={handleKeyDown}
+      data-testid="browser-view"
+    >
       <div className="browser-panes">
         <FilePane {...paneProps("left")} />
         <div className="browser-toolbar" role="toolbar" aria-label="Copy direction">
@@ -692,7 +801,7 @@ export function TwoPaneView({ seedPeer }: TwoPaneViewProps) {
         <ConfirmDialog
           title={`Delete ${dialog.names.length} ${dialog.names.length === 1 ? "item" : "items"}?`}
           body={
-            paneById(dialog.paneId).target === LOCAL_TARGET
+            dialog.scope.target === LOCAL_TARGET
               ? `${dialog.names.slice(0, 3).join(", ")}${dialog.names.length > 3 ? ` +${dialog.names.length - 3} more` : ""} will be moved to the Trash. You can restore them from there.`
               : `${dialog.names.slice(0, 3).join(", ")}${dialog.names.length > 3 ? ` +${dialog.names.length - 3} more` : ""} will be PERMANENTLY deleted on ${nameFor(dialog.scope.target)}. This cannot be undone.`
           }

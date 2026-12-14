@@ -7,6 +7,7 @@
  * The Tauri IPC layer is mocked at @tauri-apps/api/core so the api.ts
  * wrappers AND the guards sanitizers run for real.
  */
+import { StrictMode, type ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 
@@ -175,6 +176,39 @@ describe("useBrowserPane Windows proof account races", () => {
     await act(async () => bob.resolve(proof("bob")));
     await waitFor(() => expect(result.current.probe?.winAgent).toBe(true));
     expect(mockInvoke.mock.calls).toContainEqual(["browser_probe", { host: "win", asUser: "bob" }]);
+    unmount();
+  });
+
+  it("keeps stateRef and listingGeneration probe checks consistent under React StrictMode", async () => {
+    mockInvoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "browser_ls") {
+        const p = (args?.path as string) || "/home/u";
+        return listing(p, ["a.txt"], "alice");
+      }
+      if (cmd === "browser_probe") return proof("alice");
+      return null;
+    }) as typeof invoke);
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <StrictMode>{children}</StrictMode>
+    );
+    const { result, unmount } = renderHook(
+      () => useBrowserPane({ initialTarget: "win", initialPath: "/home/u", userFor: () => "alice" }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.probe?.winAgent).toBe(true));
+    expect(result.current.loadedPath).toBe("/home/u");
+
+    // goUp reads loadedPath/loadedTarget from stateRef (synced via useEffect).
+    act(() => result.current.goUp());
+    await waitFor(() => expect(result.current.loadedPath).toBe("/home"));
+    await waitFor(() => expect(result.current.probe?.winAgent).toBe(true));
+
+    // goHome reads target/home from stateRef.
+    act(() => result.current.goHome());
+    await waitFor(() => expect(result.current.loadedPath).toBe("/home/u"));
+    await waitFor(() => expect(result.current.probe?.winAgent).toBe(true));
     unmount();
   });
 });

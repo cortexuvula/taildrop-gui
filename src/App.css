@@ -1956,6 +1956,10 @@ body {
   padding: 6px 16px 12px;
 }
 
+.browser-view[hidden] {
+  display: none;
+}
+
 .browser-panes {
   display: grid;
   grid-template-columns: 1fr auto 1fr;
