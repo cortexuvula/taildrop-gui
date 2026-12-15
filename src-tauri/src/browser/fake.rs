@@ -3912,4 +3912,46 @@ mod tests {
         Box::new(t).close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dst);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn partial_folder_merge_reports_destination_changed_on_nested_conflict() {
+        let src = temp_root("oracle-merge-src");
+        let dst = temp_root("oracle-merge-dst");
+        std::fs::create_dir_all(src.join("folder")).unwrap();
+        std::fs::create_dir_all(dst.join("folder/blocked")).unwrap();
+        std::fs::write(src.join("folder/blocked"), b"file over directory").unwrap();
+        std::fs::write(src.join("folder/good.txt"), b"new").unwrap();
+        std::fs::write(dst.join("folder/good.txt"), b"old").unwrap();
+        let req = CopyRequest {
+            src_target: "local".into(),
+            src_user: None,
+            src_dir: src.to_str().unwrap().into(),
+            dst_target: "local".into(),
+            dst_user: None,
+            dst_dir: dst.to_str().unwrap().into(),
+            names: vec!["folder".into()],
+            replace: true,
+            replace_names: Some(vec!["folder".into()]),
+        };
+        let (emit, _) = collector();
+        let err = transfer::run_copy(
+            &req,
+            &Side::Local,
+            &Side::Local,
+            CancellationToken::new(),
+            emit,
+        )
+        .await
+        .expect_err("nested kind mismatch must fail the batch");
+        assert_eq!(std::fs::read(dst.join("folder/good.txt")).unwrap(), b"new");
+        assert_eq!(
+            err.destination_changed,
+            Some(true),
+            "a sibling file was replaced inside the failed top-level folder"
+        );
+        assert!(stage_leftovers(&dst).is_empty());
+        let _ = std::fs::remove_dir_all(src);
+        let _ = std::fs::remove_dir_all(dst);
+    }
 }

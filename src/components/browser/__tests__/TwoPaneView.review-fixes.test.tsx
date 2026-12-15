@@ -143,6 +143,31 @@ afterEach(() => {
 });
 
 describe("TwoPaneView Replace safety & selective replaceNames (#1, #2, #10)", () => {
+  it("retains earlier Replace consent when a later retry discovers another collision", async () => {
+    mockApi.browserCopy.mockResolvedValue(9);
+    let transfers!: ReturnType<typeof useBrowserTransfers>;
+    function RetryHarness() {
+      transfers = useBrowserTransfers();
+      return null;
+    }
+    render(<RetryHarness />);
+    const request = {
+      srcTarget: "local", srcUser: null, srcDir: "/src",
+      dstTarget: "studio-mac", dstUser: "alice", dstDir: "/dst",
+      names: ["a.txt", "b.txt", "c.txt"], replace: true,
+      replaceNames: ["a.txt"],
+    };
+    await act(async () => {
+      await transfers.replaceJob({
+        id: 8, state: "failed", label: "copy", pct: 0, rate: "", file: "",
+        skipped: 0, created: 1, kind: "exists", names: ["b.txt"], request,
+      });
+    });
+    expect(mockApi.browserCopy).toHaveBeenCalledWith({
+      ...request, replaceNames: ["a.txt", "b.txt"],
+    });
+  });
+
   it("declines Replace when destination account differs, shows account when matched, and sends replaceNames allowlist", async () => {
     let remoteUser = "bob";
     mockApi.browserConfig.mockResolvedValue({ hosts: { "studio-mac": { user: "bob" } }, last: "studio-mac" });
@@ -229,6 +254,51 @@ describe("TwoPaneView Replace safety & selective replaceNames (#1, #2, #10)", ()
 });
 
 describe("TwoPaneView pending-navigation mutation guard, source loading guard & background refresh (#8, #9, #11, #15, #32-#34)", () => {
+  it.each(["rename", "delete", "delete-error", "account"])(
+    "%s completion leaves a newer pending navigation in control",
+    async (operation) => {
+      const mutation = deferred<unknown>();
+      const navigation = deferred<BrowserListing>();
+      mockApi.browserConfig.mockResolvedValue({ hosts: { "studio-mac": { user: "alice" } }, last: "studio-mac" });
+      mockApi.browserLs.mockImplementation((target: string, path: string) => {
+        if (path === "/dst/sub") return navigation.promise;
+        return Promise.resolve({ ...listing(target === "local" ? "/local" : "/dst", [], target === "local" ? "" : "alice"),
+          entries: [entry("sub", "dir"), entry("file.txt")],
+        });
+      });
+      mockApi.browserRename.mockReturnValue(mutation.promise);
+      mockApi.browserDelete.mockReturnValue(mutation.promise);
+      mockApi.browserSetUser.mockReturnValue(mutation.promise);
+      render(<TwoPaneView />);
+      const right = screen.getByTestId("pane-right");
+      await within(right).findByText("file.txt");
+      fireEvent.click(within(right).getByText("file.txt"));
+      if (operation === "account") {
+        fireEvent.click(right.querySelector(".machine-picker-button")!);
+        fireEvent.click(screen.getByRole("button", { name: "Change user…" }));
+      } else {
+        fireEvent.click(within(right).getByRole("button", { name: operation === "rename" ? "Rename" : "Delete" }));
+      }
+      const dialog = await screen.findByRole("dialog");
+      if (operation === "account" || operation === "rename") {
+        fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: operation === "account" ? "bob" : "renamed.txt" } });
+      }
+      fireEvent.click(within(dialog).getByRole("button", { name: operation === "account" ? "Save" : operation === "rename" ? "Rename" : "Delete" }));
+      fireEvent.click(within(right).getByText("sub"), { detail: 2 });
+      await waitFor(() => expect(mockApi.browserLs).toHaveBeenCalledWith("studio-mac", "/dst/sub", "alice"));
+      const pendingCount = mockApi.browserLs.mock.calls.length;
+      await act(async () => {
+        if (operation === "delete-error") mutation.reject(new Error("partial delete"));
+        else mutation.resolve({ done: 1, trashed: false });
+        await Promise.resolve();
+      });
+      expect(mockApi.browserLs.mock.calls).toHaveLength(pendingCount);
+      await act(async () => { navigation.resolve(listing("/dst/sub", ["inside.txt"], "alice")); });
+      await within(right).findByText("inside.txt");
+      expect(within(right).queryByText("file.txt")).toBeNull();
+    },
+  );
+
   it("prevents mkdir settling during a pending navigation from reloading the old directory, and disables Copy while loading", async () => {
     const mkdirDef = deferred<void>();
     const pendingNavDef = deferred<BrowserListing>();

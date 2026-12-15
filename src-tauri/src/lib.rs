@@ -870,11 +870,19 @@ fn spawn_and_supervise(
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    // Dropping Child does not reap it on Unix. Keep the UI
+                    // wait bounded while a detached waiter collects its exit.
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
                     return Ok(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(e) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 return Err(format!("Failed to monitor {label}: {e}"));
             }
         }
@@ -2766,5 +2774,47 @@ mod tests {
         slow_cmd.args(["-c", "sleep 0.5"]);
         spawn_and_supervise(slow_cmd, "test-slow", grace)
             .expect("launcher still running past grace window detaches as Ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervised_detached_launcher_is_eventually_reaped() {
+        let root = std::env::temp_dir().join(format!("taildrop-reaper-{}", timestamp_probe_tag()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_path = root.join("pid");
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "echo $$ > \"$1\"; sleep 0.2", "test-launcher"])
+            .arg(&pid_path);
+        spawn_and_supervise(command, "test-reaper", std::time::Duration::from_millis(50)).unwrap();
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut reaped = false;
+        while std::time::Instant::now() < deadline {
+            // Signal 0 probes existence without competing with the waiter's
+            // waitpid call. A zombie still exists until its status is reaped.
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !reaped {
+            let mut status = 0;
+            unsafe {
+                libc::waitpid(pid, &mut status, libc::WNOHANG);
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            reaped,
+            "detaching a launcher must still arrange to reap its exit status"
+        );
     }
 }

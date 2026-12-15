@@ -250,7 +250,7 @@ fn accept_file_with_getter(
 }
 
 /// TD05-A: acknowledgement fast path. Checks whether this exact file was
-/// already received and recorded (within the duplicate-suppression window)
+/// already received and recorded at its actual collision-resolved landing
 /// BEFORE invoking the CLI — acknowledging must not re-drain the inbox
 /// (which would consume pending files the user hasn't acted on). Only when
 /// no recorded landing matches does the caller fall through to a real
@@ -264,18 +264,15 @@ fn acknowledge_already_received(
     let safe_name = std::path::Path::new(name)
         .file_name()
         .and_then(|n| n.to_str())?;
-    let existing = std::path::Path::new(save_dir).join(safe_name);
-    if !existing.is_file() {
-        return None;
+    let path_str = crate::receipts::ReceiptStore::saved_landing_to_ack(
+        safe_name,
+        std::path::Path::new(save_dir),
+        receive_id,
+    )?;
+    if let Some(rid) = receive_id {
+        crate::receipts::ReceiptStore::attach_receive_id_to_saved(safe_name, &path_str, rid);
     }
-    let path_str = existing.to_string_lossy().to_string();
-    if crate::receipts::ReceiptStore::saved_landing_recorded(safe_name, &path_str) {
-        if let Some(rid) = receive_id {
-            crate::receipts::ReceiptStore::attach_receive_id_to_saved(safe_name, &path_str, rid);
-        }
-        return Some(path_str);
-    }
-    None
+    Some(path_str)
 }
 
 #[allow(dead_code)] // Only used on macOS/Windows & tests
@@ -3836,6 +3833,57 @@ mod tests {
     }
 
     // --- TD05-A: idempotent acknowledgement and windowed suppression ---
+
+    #[test]
+    fn acknowledgement_correlates_collision_resolved_landing() {
+        let _iso = super::staging_guard::StagingRootGuard::new("oracle-ack-collision");
+        let _g = crate::receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::receipts::ReceiptStore::reset_for_tests();
+        let dir = temp_test_dir("oracle-ack-collision");
+        let original = dir.join("report.pdf");
+        let latest = dir.join("report (1).pdf");
+        std::fs::write(&original, b"old receive").unwrap();
+        std::fs::write(&latest, b"new receive").unwrap();
+        let old_receipt = crate::receipts::ReceiptStore::record_saved(
+            "report.pdf",
+            &original.to_string_lossy(),
+            11,
+            None,
+        );
+        let new_receipt = crate::receipts::ReceiptStore::record_saved(
+            "report.pdf",
+            &latest.to_string_lossy(),
+            11,
+            None,
+        );
+        let acknowledged =
+            acknowledge_already_received("report.pdf", dir.to_str().unwrap(), Some("new-attempt"));
+        let acknowledged_again =
+            acknowledge_already_received("report.pdf", dir.to_str().unwrap(), Some("new-attempt"));
+        let receipts = crate::receipts::ReceiptStore::snapshot_for_tests();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(acknowledged, Some(latest.to_string_lossy().into_owned()));
+        assert_eq!(acknowledged_again, acknowledged);
+        assert_eq!(
+            receipts
+                .iter()
+                .find(|r| r.id == old_receipt.id)
+                .unwrap()
+                .receive_id,
+            None
+        );
+        assert_eq!(
+            receipts
+                .iter()
+                .find(|r| r.id == new_receipt.id)
+                .unwrap()
+                .receive_id
+                .as_deref(),
+            Some("new-attempt")
+        );
+    }
 
     /// Acknowledging an already-recorded landing must not invoke the CLI at
     /// all (no inbox re-drain) — the fast path returns the recorded path.

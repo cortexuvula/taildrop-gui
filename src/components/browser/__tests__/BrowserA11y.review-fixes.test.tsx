@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { StrictMode, useState } from "react";
+import ReactDOM, { type Root } from "react-dom/client";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, act, cleanup, within } from "@testing-library/react";
 
@@ -204,6 +205,13 @@ describe("TwoPaneView list-scoped shortcuts, focusable listbox, ErrorPane retry,
       expect(lsCalls[lsCalls.length - 1]?.[1]).toEqual({ target: "studio-mac", path: "", asUser: null });
     });
 
+    fireEvent.click(within(rightPane).getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      const lsCalls = mockInvoke.mock.calls.filter(([c]) => c === "browser_ls");
+      expect(lsCalls[lsCalls.length - 1]?.[1]).toEqual({ target: "studio-mac", path: "", asUser: null });
+    });
+    expect(within(rightPane).getByRole("button", { name: "Return to previous folder" })).toBeTruthy();
+
     fireEvent.click(within(rightPane).getByRole("button", { name: "Return to previous folder" }));
     await within(rightPane).findByText("alpha.txt");
   });
@@ -379,6 +387,41 @@ describe("KnownHostsDialog per-pin busy & focus restore (#42) and Name/ConfirmDi
 });
 
 describe("App ARIA tablist keyboard navigation & tabpanel association (#17)", () => {
+  it("runs the production main entry point under StrictMode with failed discovery and an empty inbox", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_tailscale_status") return [];
+      if (cmd === "get_recent_receipts") return { receipts: [], nextSinceSeq: 0, hasMore: false, reset: false };
+      if (cmd === "staging_recovery_scan") return { dirs: [] };
+      if (cmd === "get_incoming_files") return [];
+      if (cmd === "get_default_download_dir") return "/downloads";
+      if (cmd === "browser_peers") throw new Error("discovery offline");
+      if (cmd === "browser_config") return { hosts: {}, last: "" };
+      if (cmd === "browser_copy_jobs") return [];
+      if (cmd === "browser_ls") return { path: "/", home: "/", entries: [], skipped: 0, user: "" };
+      return null;
+    });
+    const mount = document.createElement("div");
+    mount.id = "root";
+    document.body.append(mount);
+    const create = ReactDOM.createRoot;
+    let root: Root | undefined;
+    vi.spyOn(ReactDOM, "createRoot").mockImplementation((...args) => {
+      root = create(...args);
+      return root;
+    });
+    try {
+      await act(async () => { await import("../../../main"); });
+      const send = await screen.findByRole("tab", { name: "Send" });
+      fireEvent.keyDown(send, { key: "ArrowRight" });
+      await screen.findByText(/Couldn't refresh machines or accounts: discovery offline/);
+      expect(screen.getAllByRole("listbox")).toHaveLength(2);
+      expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "send_file" || cmd === "browser_copy")).toBe(false);
+    } finally {
+      await act(async () => root?.unmount());
+      mount.remove();
+    }
+  });
+
   it("supports roving tabIndex, ArrowRight/ArrowLeft/Home/End, and linked tabpanels", async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "get_tailscale_status") return [];

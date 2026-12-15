@@ -412,6 +412,47 @@ impl ReceiptStore {
             .any(|r| r.status == "saved" && r.filename == filename && r.saved_path == saved_path)
     }
 
+    /// Resolve an acknowledgement through its recorded landing path. A CLI
+    /// drain may have renamed the incoming file to avoid an existing name.
+    /// Keep repeated acknowledgements on the same attempt, then prefer a
+    /// landing not yet correlated with a frontend accept attempt.
+    #[allow(dead_code)] // CLI acknowledgement on macOS/Windows
+    pub fn saved_landing_to_ack(
+        filename: &str,
+        save_dir: &std::path::Path,
+        receive_id: Option<&str>,
+    ) -> Option<String> {
+        let mut candidates: Vec<_> = {
+            let inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner
+                .receipts
+                .iter()
+                .rev()
+                .filter(|r| {
+                    r.status == "saved"
+                        && r.filename == filename
+                        && std::path::Path::new(&r.saved_path).parent() == Some(save_dir)
+                })
+                .map(|r| {
+                    let priority = if receive_id.is_some() && r.receive_id.as_deref() == receive_id
+                    {
+                        0
+                    } else if r.receive_id.is_none() {
+                        1
+                    } else {
+                        2
+                    };
+                    (priority, r.saved_path.clone())
+                })
+                .collect()
+        };
+        candidates.sort_by_key(|(priority, _)| *priority);
+        candidates
+            .into_iter()
+            .find(|(_, path)| std::path::Path::new(path).is_file())
+            .map(|(_, path)| path)
+    }
+
     /// Classify a failed accept into its recovery kind. The TD-01/TD-04 fix
     /// messages embed the preserved staging path in quotes; when present the
     /// bytes may live ONLY there (retrying against the inbox could even

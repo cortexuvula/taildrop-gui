@@ -101,10 +101,10 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
 
   // Live refs for keyboard handlers that must not re-subscribe per state tick.
   // Updated in an effect (not during render) to stay StrictMode/concurrent-safe.
-  const stateRef = useRef({ target, path, loadedTarget, loadedPath, loadedUser, home, error, listingGeneration });
+  const stateRef = useRef({ target, path, loadedTarget, loadedPath, loadedUser, home, error, listingGeneration, failedRequest });
   useEffect(() => {
-    stateRef.current = { target, path, loadedTarget, loadedPath, loadedUser, home, error, listingGeneration };
-  }, [target, path, loadedTarget, loadedPath, loadedUser, home, error, listingGeneration]);
+    stateRef.current = { target, path, loadedTarget, loadedPath, loadedUser, home, error, listingGeneration, failedRequest };
+  }, [target, path, loadedTarget, loadedPath, loadedUser, home, error, listingGeneration, failedRequest]);
 
   const currentListing = useCallback(() => {
     const s = stateRef.current;
@@ -191,7 +191,8 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
   const probeFlavor = capability?.target === target ? capability.info.flavor : undefined;
 
   const refresh = useCallback(() => {
-    const { loadedTarget, loadedPath } = stateRef.current;
+    const { loadedTarget, loadedPath, failedRequest } = stateRef.current;
+    if (failedRequest) return load(failedRequest.target, failedRequest.path, failedRequest.user);
     return load(loadedTarget || target, loadedPath || path);
   }, [load, target, path]);
 

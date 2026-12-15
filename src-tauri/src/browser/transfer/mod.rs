@@ -603,10 +603,15 @@ async fn stream_place_aggregate(
     // ---- 4. Placement ----
     let (conflicts, errors) = sink
         .place_selective(&req.names, req.replace, req.replace_names.as_deref())
-        .await?;
+        .await
+        .map_err(|err| err.with_destination_changed(true))?;
     prog.flush();
 
     let placed_any = conflicts.len() + errors.len() < req.names.len();
+    // Conflicts/errors can name nested children, and a replacing SFTP sink
+    // can remove a destination before reporting a placement failure. Counts
+    // cannot prove that nothing changed once placement has begun. Only the
+    // commands-layer preflight refusal may suppress a completion refresh.
 
     // ---- 5. Failure aggregation (run_copy, bin/tailfiles:2430-2441) ----
     if !errors.is_empty() {
@@ -625,7 +630,7 @@ async fn stream_place_aggregate(
                 }
             ),
         )
-        .with_destination_changed(placed_any));
+        .with_destination_changed(true));
     }
     if !conflicts.is_empty() {
         let (replace_mismatches, unallowed_conflicts): (Vec<String>, Vec<String>) = conflicts
@@ -635,7 +640,7 @@ async fn stream_place_aggregate(
             let partial = placed_any || unallowed_conflicts.len() < req.names.len();
             return Err(
                 BrowserError::exists(unallowed_conflicts, &req.dst_dir, partial)
-                    .with_destination_changed(placed_any),
+                    .with_destination_changed(true),
             );
         }
         return Err(BrowserError::new(
@@ -646,7 +651,7 @@ async fn stream_place_aggregate(
                 replace_mismatches[..replace_mismatches.len().min(3)].join(", ")
             ),
         )
-        .with_destination_changed(placed_any));
+        .with_destination_changed(true));
     }
     Ok(CopyOutcome {
         skipped: skipped + prog_skipped_adjust(),

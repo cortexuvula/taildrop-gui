@@ -166,7 +166,11 @@ export function useBrowserTransfers() {
    */
   const replaceJob = useCallback(
     async (job: CopyJobSnapshot, onEnqueued?: (jobId: number) => void) => {
-      return startCopy({ ...job.request, replace: true, replaceNames: job.names }, onEnqueued);
+      const replaceNames = job.names === undefined ? job.request.replaceNames : [...new Set([
+        ...(job.request.replaceNames ?? []),
+        ...(job.names ?? []),
+      ])];
+      return startCopy({ ...job.request, replace: true, replaceNames }, onEnqueued);
     },
     [startCopy],
   );
