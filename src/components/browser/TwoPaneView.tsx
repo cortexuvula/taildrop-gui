@@ -34,6 +34,18 @@ interface DialogScope {
   user: string | null;
 }
 
+/** The same exact endpoint check applies to both ends of Replace. */
+function endpointMatches(p: BrowserPane, { target, path, user }: DialogScope): boolean {
+  return p.loadedTarget === target && p.loadedPath === path &&
+    (p.loadedUser ?? null) === (user ?? null);
+}
+
+function listingReady(p: BrowserPane): boolean {
+  return !p.loading && !p.error && !p.blocked && !!p.loadedTarget &&
+    p.target === p.loadedTarget && p.path === p.loadedPath &&
+    p.currentNavGen() === p.listingGeneration;
+}
+
 type DialogState =
   | { kind: "mkdir"; paneId: PaneId; scope: DialogScope }
   | { kind: "rename"; paneId: PaneId; scope: DialogScope; name: string }
@@ -53,6 +65,7 @@ export interface TwoPaneViewProps {
   /** Keep mounted but hidden when the Send tab is active so pane state persists. */
   hidden?: boolean;
   /** Sidebar selection seeds the RIGHT pane (report §7.3). */
+  seedSelectionRevision?: number;
   seedPeer?: {
     id: string;
     hostname: string;
@@ -63,7 +76,7 @@ export interface TwoPaneViewProps {
 
 const STATUS_MS = 6000;
 
-export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
+export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }: TwoPaneViewProps) {
   const hosts = useBrowserHosts();
   const transfers = useBrowserTransfers();
   const [activePane, setActivePane] = useState<PaneId>("left");
@@ -96,7 +109,8 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
     if (hidden) setDialog(null);
   }, [hidden]);
 
-  const userFor = useCallback((host: string) => hosts.userFor(host), [hosts]);
+  const userFor = hosts.userFor;
+  const machines = useMemo(() => hosts.machines(), [hosts.machines]);
 
   const left = useBrowserPane({
     initialTarget: LOCAL_TARGET,
@@ -113,6 +127,8 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
     (id: PaneId): BrowserPane => (id === "left" ? left : right),
     [left, right],
   );
+  const panesRef = useRef({ left, right });
+  useEffect(() => { panesRef.current = { left, right }; }, [left, right]);
   const otherId = (id: PaneId): PaneId => (id === "left" ? "right" : "left");
 
   // Seed the right pane from the persisted last-remote (once, on config load).
@@ -129,107 +145,64 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
   }, [hosts.loading, hosts.config.last]);
 
   // Sidebar peer selection seeds the right pane (match by hostname/dns/ip).
-  const lastSeedId = useRef<string | null>(null);
+  const lastSeedSelection = useRef<string | number | null>(null);
   useEffect(() => {
     if (hidden) return;
-    if (!seedPeer || seedPeer.id === lastSeedId.current) return;
+    const selection = seedSelectionRevision ?? seedPeer?.id;
+    if (!seedPeer || selection === lastSeedSelection.current) return;
     if (hosts.loading) return; // wait for peers, effect re-runs on load flip
-    lastSeedId.current = seedPeer.id;
-    const match = hosts.peers.find(
+    const match = machines.find(
       (p) =>
-        p.name === seedPeer.hostname ||
-        p.dns === seedPeer.dns_name ||
-        (p.ip !== "" && seedPeer.ips.includes(p.ip)),
+        !p.isSelf && p.browsable && (p.name === seedPeer.hostname ||
+        (p.dns !== "" && p.dns.replace(/\.$/, "") === seedPeer.dns_name.replace(/\.$/, "")) ||
+        (p.ip !== "" && seedPeer.ips.includes(p.ip))),
     );
     if (match) {
+      lastSeedSelection.current = selection ?? null;
       right.setPaneTarget(match.host);
       void hosts.setLast(match.host);
       setActivePane("right");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hidden, seedPeer, hosts.loading, hosts.peers]);
+  }, [hidden, seedPeer, seedSelectionRevision, hosts.loading, machines]);
 
-  // Auto-refresh any pane showing a copy job's destination folder when that
-  // job finishes (transitions from active -> done / partial failure / cancel).
-  // Track previously seen job states so mount-time already-done jobs never
-  // trigger spurious reloads.
-  const prevJobStates = useRef<Map<number, CopyJobSnapshot["state"]>>(new Map());
-  const startedJobIds = useRef<Set<number>>(new Set());
-  const refreshedJobIds = useRef<Set<number>>(new Set());
+  // One classifier handles both fast-settling local jobs and later transitions.
+  const observedJobs = useRef(new Map<number, CopyJobSnapshot>());
+  const startedJobIds = useRef(new Set<number>());
+  const finishedJobIds = useRef(new Set<number>());
+  const runningJobIds = useRef(new Set<number>());
 
-  const refreshMatchingPanes = useCallback(
-    (dstTarget: string, dstDir: string) => {
-      for (const id of ["left", "right"] as const) {
-        const p = paneById(id);
-        if (
-          p.target === p.loadedTarget &&
-          p.loadedTarget === dstTarget &&
-          p.loadedPath === dstDir
-        ) {
-          void p.refresh();
-        }
-      }
-    },
-    [paneById],
-  );
-  const refreshMatchingPanesRef = useRef(refreshMatchingPanes);
-  useEffect(() => {
-    refreshMatchingPanesRef.current = refreshMatchingPanes;
-  }, [refreshMatchingPanes]);
-
-  const trackStartedJob = useCallback((jobId: number, dstTarget: string, dstDir: string) => {
-    const stateNow = prevJobStates.current.get(jobId);
-    if (stateNow === "done") {
-      if (!refreshedJobIds.current.has(jobId)) {
-        refreshedJobIds.current.add(jobId);
-        refreshMatchingPanesRef.current(dstTarget, dstDir);
-      }
-    } else if (stateNow === undefined) {
-      startedJobIds.current.add(jobId);
-    }
+  const finishObservedJob = useCallback((job: CopyJobSnapshot) => {
+    if (job.state === "queued" || job.state === "running" || finishedJobIds.current.has(job.id)) return;
+    finishedJobIds.current.add(job.id);
+    startedJobIds.current.delete(job.id);
+    const changed = job.destinationChanged ?? (
+      job.state === "done" || (job.state === "failed" && job.kind !== "exists") ||
+      (job.state === "cancelled" && runningJobIds.current.has(job.id))
+    );
+    runningJobIds.current.delete(job.id);
+    if (!changed) return;
+    const endpoint = { target: job.request.dstTarget, path: job.request.dstDir, user: job.request.dstUser ?? null };
+    for (const pane of Object.values(panesRef.current)) pane.refreshBackground(endpoint);
   }, []);
 
-  useEffect(() => {
-    const prev = prevJobStates.current;
-    const toRefresh = new Set<PaneId>();
-    for (const job of transfers.jobs) {
-      const prior = prev.get(job.id);
-      const wasActive = prior === "queued" || prior === "running";
-      const startedHere = prior === undefined && startedJobIds.current.has(job.id);
-      const finishedWithWrites =
-        job.state === "done" ||
-        (job.state === "failed" && job.kind !== "exists") ||
-        (job.state === "cancelled" && prior === "running");
-      if ((wasActive || startedHere) && finishedWithWrites && !refreshedJobIds.current.has(job.id)) {
-        refreshedJobIds.current.add(job.id);
-        startedJobIds.current.delete(job.id);
-        for (const id of ["left", "right"] as const) {
-          const p = paneById(id);
-          if (
-            p.target === p.loadedTarget &&
-            p.loadedTarget === job.request.dstTarget &&
-            p.loadedPath === job.request.dstDir
-          ) {
-            toRefresh.add(id);
-          }
-        }
-      } else if (wasActive) {
-        startedJobIds.current.delete(job.id);
-      }
-    }
-    const next = new Map<number, CopyJobSnapshot["state"]>();
-    for (const job of transfers.jobs) {
-      next.set(job.id, job.state);
-    }
-    prevJobStates.current = next;
-    for (const id of toRefresh) {
-      void paneById(id).refresh();
-    }
-    // Only react to transfer job updates; pane state is read at transition time.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transfers.jobs]);
+  const trackStartedJob = useCallback((jobId: number) => {
+    startedJobIds.current.add(jobId);
+    const observed = observedJobs.current.get(jobId);
+    if (observed) finishObservedJob(observed);
+  }, [finishObservedJob]);
 
-  const machines = useMemo(() => hosts.machines(), [hosts]);
+  useEffect(() => {
+    for (const job of transfers.jobs) {
+      const prior = observedJobs.current.get(job.id);
+      if (job.state === "running") runningJobIds.current.add(job.id);
+      if (startedJobIds.current.has(job.id) || prior?.state === "queued" || prior?.state === "running") {
+        finishObservedJob(job);
+      }
+      observedJobs.current.set(job.id, job);
+    }
+  }, [transfers.jobs, finishObservedJob]);
+
   const nameFor = useCallback(
     (target: string): string => {
       if (target === LOCAL_TARGET) return "This computer";
@@ -240,7 +213,7 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
   );
 
   const writableFor = useCallback((p: BrowserPane): boolean => {
-    if (p.loading || p.error || p.blocked || !p.loadedTarget || p.target !== p.loadedTarget) return false;
+    if (!listingReady(p)) return false;
     const peer = machines.find((m) => m.host === p.loadedTarget);
     // Unknown peer OS must not briefly enable Windows writes before probing.
     if (p.loadedTarget !== LOCAL_TARGET && !peer?.os && !p.probe) return false;
@@ -313,17 +286,18 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
       // The replace dialog acts through the panes it was opened over:
       // dst pane must still show the destination folder; the SOURCE pane
       // must still sit on the job's source (App.qml replace staleness).
-      const dstIdx = (["left", "right"] as PaneId[]).find((id) => {
+      const req = job.request;
+      const dstScope = { target: req.dstTarget, path: req.dstDir, user: req.dstUser ?? null };
+      const srcScope = { target: req.srcTarget, path: req.srcDir, user: req.srcUser ?? null };
+      const dstIdx = (["left", "right"] as const).find((id) => {
         const p = paneById(id);
-        return (
-          p.loadedTarget === job.request.dstTarget && p.loadedPath === job.request.dstDir
-        );
+        return listingReady(p) && endpointMatches(p, dstScope);
       });
-      const srcIdx = (["left", "right"] as PaneId[]).find((id) => {
+      const srcIdx = (["left", "right"] as const).find((id) => {
         const p = paneById(id);
-        return p.loadedTarget === job.request.srcTarget;
+        return listingReady(p) && endpointMatches(p, srcScope);
       });
-      if (!dstIdx || !srcIdx) {
+      if (!dstIdx || !srcIdx || !job.names?.length) {
         notice("That dialog no longer applies — its folder isn't open anymore", true);
         return;
       }
@@ -331,7 +305,7 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
         kind: "replace",
         job,
         dstPaneId: dstIdx,
-        dstScope: scopeOf(paneById(dstIdx)),
+        dstScope,
         srcPaneId: srcIdx,
       });
     },
@@ -341,11 +315,7 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
   // ---- scope revalidation (the blocker-level invariant) ----
   const scopeStale = (paneId: PaneId, scope: DialogScope): boolean => {
     const p = paneById(paneId);
-    return (
-      p.loadedTarget !== scope.target ||
-      p.loadedPath !== scope.path ||
-      p.loadedUser !== scope.user
-    );
+    return !listingReady(p) || !endpointMatches(p, scope);
   };
 
   const closeDialog = useCallback(() => setDialog(null), []);
@@ -357,6 +327,8 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
     setDialog(null);
     if (d.kind === "user") {
       const user = (value ?? "").trim();
+      const original = paneById(d.paneId);
+      const startNavGen = original.currentNavGen();
       void hosts
         .setUser(d.host, user === "" ? null : user)
         .then(() => {
@@ -365,8 +337,16 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
               ? `Using the default account for ${d.host}`
               : `Account for ${d.host} set to ${user}`,
           );
-          const p = paneById(d.paneId);
-          if (p.target === d.host) void p.load(d.host, p.loadedPath || "");
+          const p = panesRef.current[d.paneId];
+          if (p.currentNavGen() === startNavGen && p.target === d.host) {
+            const nextPath =
+              p.loadedTarget === d.host && !p.error
+                ? p.loadedPath || ""
+                : p.failedRequest?.target === d.host
+                  ? p.failedRequest.path
+                  : "";
+            void p.load(d.host, nextPath, user === "" ? null : user);
+          }
         })
         .catch((e) => notice(toBrowserError(e).message, true));
       return;
@@ -375,20 +355,18 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
       // Revalidate BOTH ends against the job request (App.qml replace path).
       const src = paneById(d.srcPaneId);
       const req = d.job.request;
-      const stale =
-        scopeStale(d.dstPaneId, d.dstScope) ||
-        src.loadedTarget !== req.srcTarget ||
-        src.loadedPath !== req.srcDir ||
-        (src.loadedUser ?? null) !== (req.srcUser ?? null);
+      const dst = paneById(d.dstPaneId);
+      const stale = !listingReady(src) || !listingReady(dst) ||
+        !endpointMatches(src, { target: req.srcTarget, path: req.srcDir, user: req.srcUser ?? null }) ||
+        !endpointMatches(dst, { target: req.dstTarget, path: req.dstDir, user: req.dstUser ?? null });
       if (stale) {
         notice("That dialog no longer applies — a folder moved", true);
         return;
       }
       if (!requireWritable(paneById(d.dstPaneId))) return;
       void transfers
-        .replaceJob(d.job)
-        .then((jobId) => {
-          trackStartedJob(jobId, req.dstTarget, req.dstDir);
+        .replaceJob(d.job, trackStartedJob)
+        .then(() => {
           src.clearMarks();
           notice("Replace queued");
         })
@@ -406,13 +384,19 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
     const p = paneById(d.paneId);
     if (!requireWritable(p)) return;
     const asUser = d.scope.user;
+    const startNavGen = p.currentNavGen();
+    const stillCurrent = () => {
+      const current = panesRef.current[d.paneId];
+      return current.currentNavGen() === startNavGen && listingReady(current) && endpointMatches(current, d.scope);
+    };
     if (d.kind === "mkdir") {
       const name = (value ?? "").trim();
       void api
         .browserMkdir(d.scope.target, joinPath(d.scope.path, name), asUser)
         .then(() => {
+          if (!stillCurrent()) return;
           p.setSelectAfterLoad(name);
-          return p.load(d.scope.target, d.scope.path);
+          return p.load(d.scope.target, d.scope.path, asUser);
         })
         .catch((e) => notice(toBrowserError(e).message, true));
     } else if (d.kind === "rename") {
@@ -425,8 +409,9 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
           asUser,
         )
         .then(() => {
+          if (!stillCurrent()) return;
           p.setSelectAfterLoad(next);
-          return p.load(d.scope.target, d.scope.path);
+          return p.load(d.scope.target, d.scope.path, asUser);
         })
         .catch((e) => notice(toBrowserError(e).message, true));
     } else if (d.kind === "delete") {
@@ -434,19 +419,19 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
       void api
         .browserDelete(d.scope.target, full, asUser)
         .then((out) => {
-          p.clearMarks();
+          if (stillCurrent()) p.clearMarks();
           notice(
             out.trashed
               ? `Moved ${out.done} ${out.done === 1 ? "item" : "items"} to Trash`
               : `Deleted ${out.done} ${out.done === 1 ? "item" : "items"}`,
           );
-          return p.load(d.scope.target, d.scope.path);
+          if (stillCurrent()) return p.load(d.scope.target, d.scope.path, asUser);
         })
         .catch((e) => {
           const err = toBrowserError(e);
           notice(err.message, true);
           // Partial progress: still refresh so the pane shows the truth.
-          void p.load(d.scope.target, d.scope.path);
+          if (stillCurrent()) void p.load(d.scope.target, d.scope.path, asUser);
         });
     }
   };
@@ -456,8 +441,8 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
     (srcId: PaneId) => {
       const src = paneById(srcId);
       const dst = paneById(otherId(srcId));
-      if (src.blocked || src.error) {
-        notice("Fix the source pane's error first", true);
+      if (!listingReady(src)) {
+        notice("Wait for a current, error-free source listing", true);
         return;
       }
       if (dst.blocked || dst.error) {
@@ -507,9 +492,8 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
         replace: false,
       };
       void transfers
-        .startCopy(req)
-        .then((jobId) => {
-          trackStartedJob(jobId, req.dstTarget, req.dstDir);
+        .startCopy(req, trackStartedJob)
+        .then(() => {
           src.clearMarks();
           notice(
             `Queued ${req.names.length} ${req.names.length === 1 ? "item" : "items"} → ${nameFor(dstTarget)}`,
@@ -524,27 +508,33 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (hidden) return; // inactive tab must never react to shortcuts
     if (dialog) return; // dialogs own their keys
-    const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
-      return; // editing — the router stays out
-    }
-    const v = paneById(activePane);
+    const t = e.target as HTMLElement;
+    if (e.defaultPrevented || t.closest('.machine-picker, .machine-popover, .browser-overlay')) return;
+    if (t.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+    const focusedId = t.closest<HTMLElement>('.file-pane')?.dataset.paneId as PaneId | undefined;
+    const paneId = focusedId ?? activePane;
+    const v = paneById(paneId);
     const key = e.key;
 
-    if (key === "Tab") {
-      // Tab switches panes unless focus is on an interactive widget (those
-      // keep native tab order for accessibility).
-      if (t && (t.tagName === "BUTTON" || t.tagName === "A" || t.tagName === "SELECT")) return;
+    if (key === "Tab") return; // lists participate in the native control order
+    if (key === "F6" && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
-      setActivePane(otherId(activePane));
+      const next = otherId(paneId);
+      setActivePane(next);
+      const pane = rootRef.current?.querySelector<HTMLElement>(`.file-pane[data-pane-id="${next}"]`);
+      (pane?.querySelector<HTMLElement>('.pane-list') ?? pane)?.focus();
       return;
     }
+    // File actions must never replace native button/link activation. A plain
+    // pane container also accepts shortcuts for programmatic focus recovery.
+    if (t.closest('button, a, summary, [role="button"], [role="combobox"], [role="menuitem"]')) return;
+    if (!t.closest('.pane-list') && !t.matches('.file-pane')) return;
     if (key === "Escape") {
       // Cascade: marks → filter → status (App.qml:455-460).
       if (v.marks.size > 0) v.clearMarks();
-      else if (filterPane) {
-        paneById(filterPane).setFilterText("");
-        setFilterPane(null);
+      else if (v.filterText !== "" || filterPane === paneId) {
+        v.setFilterText("");
+        setFilterPane((current) => current === paneId ? null : current);
       } else if (status) setStatus(null);
       return;
     }
@@ -617,23 +607,23 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
       case "c":
       case "y":
         e.preventDefault();
-        copyFrom(activePane);
+        copyFrom(paneId);
         break;
       case "F7":
       case "n":
         e.preventDefault();
-        openMkdir(activePane);
+        openMkdir(paneId);
         break;
       case "F2":
       case "R":
         e.preventDefault();
-        openRename(activePane);
+        openRename(paneId);
         break;
       case "Delete":
       case "F8":
       case "D":
         e.preventDefault();
-        openDelete(activePane);
+        openDelete(paneId);
         break;
       case "r":
         e.preventDefault();
@@ -642,7 +632,7 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
       case "o": {
         e.preventDefault();
         const row = v.cursorRow;
-        if (row && row.rowKind === "entry" && row.entry.type === "file") {
+        if (listingReady(v) && row && row.rowKind === "entry" && row.entry.type === "file") {
           void api
             .browserOpen(v.loadedTarget, v.fullPath(row.entry.name), v.loadedUser)
             .catch((err) => notice(toBrowserError(err).message, true));
@@ -660,9 +650,10 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
       case "m": {
         e.preventDefault();
         const btn = rootRef.current?.querySelector<HTMLButtonElement>(
-          `.file-pane[data-active="true"] .machine-picker-button`,
+          `.file-pane[data-pane-id="${paneId}"] .machine-picker-button`,
         );
         btn?.focus();
+        btn?.click();
         break;
       }
       case "~":
@@ -671,11 +662,11 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
         break;
       case "/":
         e.preventDefault();
-        setFilterPane(activePane);
+        setFilterPane(paneId);
         break;
       case "=": {
         e.preventDefault();
-        const other = paneById(otherId(activePane));
+        const other = paneById(otherId(paneId));
         other.setPaneTarget(v.loadedTarget || v.target, v.loadedPath || v.path);
         break;
       }
@@ -694,6 +685,7 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
     const p = paneById(id);
     return {
       paneId: id,
+      viewHidden: hidden,
       pane: p,
       machines,
       active: activePane === id,
@@ -721,6 +713,12 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
       onKeyDown={handleKeyDown}
       data-testid="browser-view"
     >
+      {hosts.error && (
+        <div className="status-error" role="alert">
+          Couldn't refresh machines or accounts: {hosts.error}{" "}
+          <button type="button" onClick={() => void hosts.refresh()}>Retry discovery</button>
+        </div>
+      )}
       <div className="browser-panes">
         <FilePane {...paneProps("left")} />
         <div className="browser-toolbar" role="toolbar" aria-label="Copy direction">
@@ -728,7 +726,7 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
             type="button"
             className="toolbar-btn"
             title="Copy from left to right (c with left active)"
-            disabled={!writableFor(right)}
+            disabled={!listingReady(left) || !writableFor(right)}
             onClick={() => copyFrom("left")}
           >
             Copy →
@@ -737,7 +735,7 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
             type="button"
             className="toolbar-btn"
             title="Copy from right to left"
-            disabled={!writableFor(left)}
+            disabled={!listingReady(right) || !writableFor(left)}
             onClick={() => copyFrom("right")}
           >
             ← Copy
@@ -761,6 +759,9 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
 
       <TransferQueue
         jobs={transfers.jobs}
+        pendingCancels={transfers.pendingCancels}
+        cancelErrors={transfers.cancelErrors}
+        liveError={transfers.liveError}
         nameFor={nameFor}
         onCancel={(id) => void transfers.cancel(id)}
         onReplace={openReplace}
@@ -821,7 +822,7 @@ export function TwoPaneView({ hidden = false, seedPeer }: TwoPaneViewProps) {
               ? dialog.job.names.slice(0, 3).join(", ") +
                 (dialog.job.names.length > 3 ? ` +${dialog.job.names.length - 3} more` : "")
               : dialog.job.label
-          } already exist in ${nameFor(dialog.job.request.dstTarget)}:${
+          } already exist in ${dialog.job.request.dstUser ? `${dialog.job.request.dstUser}@` : ""}${nameFor(dialog.job.request.dstTarget)}:${
             dialog.job.request.dstDir
           }. Replacing overwrites them — for folders, matching files inside are replaced and the rest merged.`}
           confirmLabel="Replace"

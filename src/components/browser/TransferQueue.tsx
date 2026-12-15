@@ -16,6 +16,9 @@ export interface TransferQueueProps {
   onCancel: (jobId: number) => void;
   onReplace: (job: CopyJobSnapshot) => void;
   onDismiss: (jobId: number) => void;
+  pendingCancels?: ReadonlySet<number>;
+  cancelErrors?: Readonly<Record<number, string>>;
+  liveError?: string | null;
 }
 
 function stateGlyph(state: CopyJobSnapshot["state"]): string {
@@ -38,9 +41,12 @@ function sourceSummary(job: CopyJobSnapshot): string | null {
   return null;
 }
 
-export function TransferQueue({ jobs, nameFor, onCancel, onReplace, onDismiss }: TransferQueueProps) {
-  if (jobs.length === 0) return null;
+export function TransferQueue({ jobs, nameFor, onCancel, onReplace, onDismiss,
+  pendingCancels, cancelErrors, liveError }: TransferQueueProps) {
+  if (jobs.length === 0 && !liveError) return null;
   return (
+    <>
+    {liveError && <div className="status-error" role="status">{liveError}</div>}
     <div className="browser-queue" role="list" aria-label="Copy queue">
       {jobs.map((job) => {
         const dstName = nameFor(job.request.dstTarget);
@@ -89,8 +95,9 @@ export function TransferQueue({ jobs, nameFor, onCancel, onReplace, onDismiss }:
                 {job.state === "running" && job.file !== "" && (
                   <span className="queue-file">{job.file}</span>
                 )}
-                <button type="button" className="queue-btn" onClick={() => onCancel(job.id)}>
-                  Cancel
+                {cancelErrors?.[job.id] && <span className="queue-error" role="alert">Couldn't cancel: {cancelErrors[job.id]}</span>}
+                <button type="button" className="queue-btn" disabled={pendingCancels?.has(job.id)} onClick={() => onCancel(job.id)}>
+                  {pendingCancels?.has(job.id) ? "Cancelling…" : cancelErrors?.[job.id] ? "Retry cancel" : "Cancel"}
                 </button>
               </span>
             )}
@@ -134,5 +141,6 @@ export function TransferQueue({ jobs, nameFor, onCancel, onReplace, onDismiss }:
         );
       })}
     </div>
+    </>
   );
 }

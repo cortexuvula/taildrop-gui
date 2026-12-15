@@ -714,6 +714,7 @@ impl LocalSink {
         dfd: RawFd,
         rel: &str,
         replace: bool,
+        replace_allow: Option<&[String]>,
         conflicts: &mut Vec<String>,
         errors: &mut Vec<(String, String)>,
         depth: usize,
@@ -722,6 +723,11 @@ impl LocalSink {
             let name = match &entry.text {
                 Some(t) => t.clone(),
                 None => continue, // cannot happen (we created these names)
+            };
+            let item_replace = if depth == 0 {
+                replace && replace_allow.is_none_or(|allow| allow.iter().any(|a| a == &name))
+            } else {
+                replace
             };
             let r = if rel.is_empty() {
                 name.clone()
@@ -751,7 +757,7 @@ impl LocalSink {
             } else {
                 ItemKind::FileOrLink
             };
-            match place_action(outcome, replace, mine_kind, theirs, depth < MAX_DEPTH) {
+            match place_action(outcome, item_replace, mine_kind, theirs, depth < MAX_DEPTH) {
                 PlaceAction::Placed => {}
                 PlaceAction::Conflict => conflicts.push(r),
                 PlaceAction::FailNonAtomic => {
@@ -770,6 +776,7 @@ impl LocalSink {
                                 cd.as_raw_fd(),
                                 &r,
                                 true,
+                                None,
                                 conflicts,
                                 errors,
                                 depth + 1,
@@ -975,8 +982,17 @@ impl CopySink for LocalSink {
 
     async fn place(
         &mut self,
+        top_names: &[String],
+        replace: bool,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+        self.place_selective(top_names, replace, None).await
+    }
+
+    async fn place_selective(
+        &mut self,
         _top_names: &[String],
         replace: bool,
+        replace_allow: Option<&[String]>,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
@@ -985,6 +1001,7 @@ impl CopySink for LocalSink {
             self.dfd.as_raw_fd(),
             "",
             replace,
+            replace_allow,
             &mut conflicts,
             &mut errors,
             0,
@@ -1264,6 +1281,7 @@ mod tests {
             dst_dir: dst.to_string(),
             names: names.iter().map(|s| s.to_string()).collect(),
             replace,
+            replace_names: None,
         }
     }
 

@@ -57,6 +57,11 @@ pub struct TransferReceipt {
     pub timestamp: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Recovery>,
+    /// Optional client-supplied receive correlation ID (Finding #5) passed to
+    /// `accept_file` so TransferHistory reconciles temporary receive rows 1:1
+    /// with durable receipts instead of concatenating duplicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receive_id: Option<String>,
 }
 
 /// Response shape for `get_recent_receipts` (contract: ReceiptPage).
@@ -159,6 +164,7 @@ impl ReceiptStore {
         error: Option<String>,
         recovery: Option<Recovery>,
         timestamp: u64,
+        receive_id: Option<String>,
     ) -> TransferReceipt {
         let seq = inner.next_seq;
         inner.next_seq += 1;
@@ -180,6 +186,7 @@ impl ReceiptStore {
             error,
             timestamp,
             recovery,
+            receive_id,
         };
         inner.receipts.push_back(receipt.clone());
         Self::prune_locked(inner);
@@ -194,6 +201,17 @@ impl ReceiptStore {
         size: u64,
         peer_name: Option<String>,
     ) -> TransferReceipt {
+        Self::record_saved_with_receive_id(filename, saved_path, size, peer_name, None)
+    }
+
+    /// Record a successful receive with an optional client receive correlation ID.
+    pub fn record_saved_with_receive_id(
+        filename: &str,
+        saved_path: &str,
+        size: u64,
+        peer_name: Option<String>,
+        receive_id: Option<String>,
+    ) -> TransferReceipt {
         let receipt = Self::record_with_timestamp(
             filename,
             saved_path,
@@ -203,6 +221,7 @@ impl ReceiptStore {
             None,
             None,
             now_ms(),
+            receive_id,
         );
         let _ = STORE.events.send(receipt.clone());
         receipt
@@ -220,6 +239,7 @@ impl ReceiptStore {
         error: Option<String>,
         recovery: Option<Recovery>,
         timestamp: u64,
+        receive_id: Option<String>,
     ) -> TransferReceipt {
         let saved_name = std::path::Path::new(saved_path)
             .file_name()
@@ -238,11 +258,23 @@ impl ReceiptStore {
             error,
             recovery,
             timestamp,
+            receive_id,
         )
     }
 
     /// Record a terminally-failed receive with its recovery discriminator.
+    #[allow(dead_code)] // used on platform backends & tests
     pub fn record_failed(filename: &str, error: &str, recovery: Recovery) -> TransferReceipt {
+        Self::record_failed_with_receive_id(filename, error, recovery, None)
+    }
+
+    /// Record a terminally-failed receive with an optional client correlation ID.
+    pub fn record_failed_with_receive_id(
+        filename: &str,
+        error: &str,
+        recovery: Recovery,
+        receive_id: Option<String>,
+    ) -> TransferReceipt {
         let receipt = Self::record_with_timestamp(
             filename,
             "",
@@ -252,9 +284,50 @@ impl ReceiptStore {
             Some(error.to_string()),
             Some(recovery),
             now_ms(),
+            receive_id,
         );
         let _ = STORE.events.send(receipt.clone());
         receipt
+    }
+
+    /// Attach `receive_id` to the most recent recorded `"saved"` receipt for
+    /// `(filename, saved_path)` (used by the CLI ack fast-path when background
+    /// drain recorded the receipt before the user clicked Accept) and emit an
+    /// updated receipt event with a fresh `seq` so the frontend reconciles it.
+    #[allow(dead_code)] // used on macOS/Windows CLI ack fast path
+    pub fn attach_receive_id_to_saved(filename: &str, saved_path: &str, receive_id: &str) {
+        let updated = {
+            let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let mut found_idx = None;
+            for (idx, r) in inner.receipts.iter().enumerate().rev() {
+                if r.status == "saved"
+                    && r.filename == filename
+                    && r.saved_path == saved_path
+                    && r.receive_id.is_none()
+                {
+                    found_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = found_idx {
+                let seq = inner.next_seq;
+                inner.next_seq += 1;
+                if seq > inner.highest_seq_ever {
+                    inner.highest_seq_ever = seq;
+                }
+                let mut cloned = inner.receipts[idx].clone();
+                cloned.seq = seq;
+                cloned.receive_id = Some(receive_id.to_string());
+                inner.receipts.remove(idx);
+                inner.receipts.push_back(cloned.clone());
+                Some(cloned)
+            } else {
+                None
+            }
+        };
+        if let Some(receipt) = updated {
+            let _ = STORE.events.send(receipt);
+        }
     }
 
     /// Fetch receipts with `seq > since_seq`, ascending, up to `limit`.
@@ -310,6 +383,7 @@ impl ReceiptStore {
             None,
             None,
             now_ms(),
+            None,
         );
         let _ = STORE.events.send(receipt.clone());
         receipt
@@ -379,7 +453,7 @@ impl ReceiptStore {
     #[cfg(test)]
     pub fn record_saved_at(filename: &str, saved_path: &str, timestamp: u64) -> TransferReceipt {
         Self::record_with_timestamp(
-            filename, saved_path, 1, None, "saved", None, None, timestamp,
+            filename, saved_path, 1, None, "saved", None, None, timestamp, None,
         )
     }
 }
@@ -877,5 +951,56 @@ mod tests {
             "nested-only contents are not listed as an empty-file group"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Finding #5: receipts carry optional `receiveId` for 1-to-1 correlation
+    /// with frontend receive attempts, omit it when unset, and support
+    /// attaching `receiveId` on the CLI ack fast path.
+    #[test]
+    fn receive_id_serialization_and_fast_path_attachment() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        ReceiptStore::reset_for_tests();
+
+        let plain = ReceiptStore::record_saved("plain.txt", "/tmp/plain.txt", 10, None);
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(
+            plain_json.get("receiveId").is_none(),
+            "receiveId must be omitted when unset"
+        );
+
+        let correlated = ReceiptStore::record_saved_with_receive_id(
+            "corr.txt",
+            "/tmp/corr.txt",
+            20,
+            None,
+            Some("recv-42".into()),
+        );
+        let corr_json = serde_json::to_value(&correlated).unwrap();
+        assert_eq!(
+            corr_json.get("receiveId").and_then(|v| v.as_str()),
+            Some("recv-42")
+        );
+
+        let failed = ReceiptStore::record_failed_with_receive_id(
+            "bad.txt",
+            "boom",
+            Recovery::Inbox,
+            Some("recv-err-7".into()),
+        );
+        assert_eq!(failed.receive_id.as_deref(), Some("recv-err-7"));
+
+        // Attach receive_id to `plain` via the ack fast path: seq must advance.
+        ReceiptStore::attach_receive_id_to_saved("plain.txt", "/tmp/plain.txt", "recv-ack-9");
+        let page = STORE.page(0, 50);
+        let updated = page
+            .receipts
+            .iter()
+            .find(|r| r.id == plain.id)
+            .expect("plain receipt still present");
+        assert_eq!(updated.receive_id.as_deref(), Some("recv-ack-9"));
+        assert!(
+            updated.seq > plain.seq,
+            "attaching receive_id must advance seq so incremental cursors observe it"
+        );
     }
 }

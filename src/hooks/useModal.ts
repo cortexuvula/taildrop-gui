@@ -1,4 +1,4 @@
-import { useEffect, useRef, type HTMLAttributes } from "react";
+import { useEffect, useRef, type HTMLAttributes, type RefObject } from "react";
 
 /**
  * All potentially focusable elements inside a modal. Includes <summary>
@@ -30,7 +30,7 @@ function getFocusable(root: HTMLElement): HTMLElement[] {
  *   const { overlayRef, overlayProps } = useModal(onClose);
  *   return <div ref={overlayRef} {...overlayProps} onClick={onClose}>...</div>;
  */
-export function useModal(onClose: () => void, enabled: boolean = true) {
+export function useModal(onClose: () => void, enabled: boolean = true, restoreFocusFallbackRef?: RefObject<HTMLElement | null>) {
   const overlayRef = useRef<HTMLDivElement>(null);
   const previouslyFocused = useRef<HTMLElement | null>(null);
 
@@ -82,9 +82,12 @@ export function useModal(onClose: () => void, enabled: boolean = true) {
       (focusable[0] || overlay).focus();
     }
     return () => {
-      previouslyFocused.current?.focus();
+      const previous = previouslyFocused.current;
+      const target = previous?.isConnected && !previous.closest('[inert]')
+        ? previous : restoreFocusFallbackRef?.current;
+      if (target?.isConnected && !target.closest('[inert]')) target.focus();
     };
-  }, [enabled]);
+  }, [enabled, restoreFocusFallbackRef]);
 
   // Focus trap: cycle Tab within the overlay, skipping disabled controls.
   useEffect(() => {
@@ -130,8 +133,9 @@ export function useModalWithLabel(
   onClose: () => void,
   enabled: boolean = true,
   labelledBy?: string,
+  restoreFocusFallbackRef?: RefObject<HTMLElement | null>,
 ) {
-  const base = useModal(onClose, enabled);
+  const base = useModal(onClose, enabled, restoreFocusFallbackRef);
   if (labelledBy) {
     base.overlayProps["aria-labelledby"] = labelledBy;
   }

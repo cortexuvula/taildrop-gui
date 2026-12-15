@@ -271,6 +271,21 @@ impl Default for PeerMetaCache {
 struct JobSlot {
     snap: CopyJobSnapshot,
     cancel: CancellationToken,
+    cancel_emitted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginResult {
+    /// Already cancelled before pump picked it up; `emit` indicates whether
+    /// `done_cancelled` still needs to be emitted.
+    Cancelled { emit: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelOutcome {
+    pub found: bool,
+    /// True when the job was `Queued` and immediately flipped to `Cancelled`.
+    pub cancelled_queued: bool,
 }
 
 pub struct JobRegistry {
@@ -309,6 +324,7 @@ impl JobRegistry {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0),
+            destination_changed: false,
         };
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         map.insert(
@@ -316,6 +332,7 @@ impl JobRegistry {
             JobSlot {
                 snap,
                 cancel: cancel.clone(),
+                cancel_emitted: false,
             },
         );
         // Prune oldest finished jobs beyond the cap.
@@ -339,31 +356,69 @@ impl JobRegistry {
         (id, cancel)
     }
 
-    /// Queued → Running. Returns None when the job was cancelled while
-    /// queued (then it never starts — plugin: queued jobs are cancelled
-    /// without starting).
-    pub fn begin(&self, id: u64) -> Option<(CopyRequest, CancellationToken)> {
+    /// Queued → Running. Returns `Err(BeginResult::Cancelled { emit })` when
+    /// the job was cancelled while queued (then it never starts — plugin:
+    /// queued jobs are cancelled without starting).
+    pub fn begin_or_cancelled(
+        &self,
+        id: u64,
+    ) -> Result<(CopyRequest, CancellationToken), Option<BeginResult>> {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let slot = map.get_mut(&id)?;
+        let Some(slot) = map.get_mut(&id) else {
+            return Err(None);
+        };
         if slot.cancel.is_cancelled() {
             slot.snap.state = JobState::Cancelled;
-            return None;
+            if slot.snap.error.is_none() {
+                slot.snap.error = Some("Cancelled".to_string());
+            }
+            let emit = !slot.cancel_emitted;
+            slot.cancel_emitted = true;
+            return Err(Some(BeginResult::Cancelled { emit }));
         }
         slot.snap.state = JobState::Running;
-        Some((slot.snap.request.clone(), slot.cancel.clone()))
+        Ok((slot.snap.request.clone(), slot.cancel.clone()))
+    }
+
+    #[cfg(test)]
+    pub fn begin(&self, id: u64) -> Option<(CopyRequest, CancellationToken)> {
+        self.begin_or_cancelled(id).ok()
     }
 
     /// Cancel a queued or running job. Queued jobs flip straight to
-    /// Cancelled; running jobs see the token at the next chunk boundary.
-    pub fn cancel(&self, id: u64) -> bool {
+    /// Cancelled immediately (Finding #36); running jobs see the token at the
+    /// next chunk boundary.
+    pub fn cancel_with_outcome(&self, id: u64) -> CancelOutcome {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         match map.get_mut(&id) {
             Some(slot) => {
                 slot.cancel.cancel();
-                true
+                let mut cancelled_queued = false;
+                if slot.snap.state == JobState::Queued {
+                    slot.snap.state = JobState::Cancelled;
+                    slot.snap.error = Some("Cancelled".to_string());
+                    slot.snap.destination_changed = false;
+                    slot.snap.file.clear();
+                    if !slot.cancel_emitted {
+                        slot.cancel_emitted = true;
+                        cancelled_queued = true;
+                    }
+                }
+                CancelOutcome {
+                    found: true,
+                    cancelled_queued,
+                }
             }
-            None => false,
+            None => CancelOutcome {
+                found: false,
+                cancelled_queued: false,
+            },
         }
+    }
+
+    #[cfg(test)]
+    pub fn cancel(&self, id: u64) -> bool {
+        self.cancel_with_outcome(id).found
     }
 
     pub fn update_progress(&self, id: u64, pct: u8, rate: String, file: String) {
@@ -381,6 +436,7 @@ impl JobRegistry {
             slot.snap.state = JobState::Done;
             slot.snap.pct = 100;
             slot.snap.skipped = skipped;
+            slot.snap.destination_changed = true;
             slot.snap.file.clear();
         }
     }
@@ -396,6 +452,7 @@ impl JobRegistry {
             slot.snap.error = Some(err.message.clone());
             slot.snap.kind = Some(err.kind);
             slot.snap.names = err.names.clone();
+            slot.snap.destination_changed = err.destination_changed.unwrap_or(false);
             slot.snap.file.clear();
         }
     }
@@ -612,10 +669,15 @@ async fn open_side(
 }
 
 async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
-    let Some((req, cancel)) = state.jobs.begin(id) else {
-        // Cancelled while queued — surface it so the row updates.
-        let _ = app.emit(COPY_EVENT, CopyEvent::done_cancelled(id));
-        return;
+    let (req, cancel) = match state.jobs.begin_or_cancelled(id) {
+        Ok(pair) => pair,
+        Err(Some(BeginResult::Cancelled { emit })) => {
+            if emit {
+                let _ = app.emit(COPY_EVENT, CopyEvent::done_cancelled(id));
+            }
+            return;
+        }
+        Err(None) => return,
     };
     let _ = app.emit(COPY_EVENT, CopyEvent::start(id, req.names.len() as u32));
 
@@ -631,7 +693,7 @@ async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
             let cancelled = transfer::is_cancelled(&e) || cancel.is_cancelled();
             state.jobs.finish_failed(id, &e, cancelled);
             let event = if cancelled {
-                CopyEvent::done_cancelled(id)
+                CopyEvent::done_cancelled_with_changed(id, e.destination_changed.unwrap_or(false))
             } else {
                 CopyEvent::done_err(id, &e)
             };
@@ -760,12 +822,21 @@ async fn run_with_sides(
     };
     transfer::preflight_with_cap(req, dst_windows, proven)?;
 
-    // Existence pre-check unless replace consent — ask the filesystem, not
-    // the listing (case-insensitive volumes answer correctly).
-    if !req.replace {
-        let clash = transfer::existing_names(&dst_ref, &req.dst_dir, &req.names).await?;
+    // Existence pre-check for every item NOT explicitly authorized for replace
+    // (Finding #2: selective replace allowlist still refuses collisions on
+    // unconfirmed sibling names before any writes occur).
+    let check_names: Vec<String> = req
+        .names
+        .iter()
+        .filter(|n| !req.replace_allowed_for(n, dst_windows))
+        .cloned()
+        .collect();
+    if !check_names.is_empty() {
+        let clash = transfer::existing_names(&dst_ref, &req.dst_dir, &check_names).await?;
         if !clash.is_empty() {
-            return Err(BrowserError::exists(clash, &req.dst_dir, false));
+            return Err(
+                BrowserError::exists(clash, &req.dst_dir, false).with_destination_changed(false)
+            );
         }
     }
 
@@ -943,14 +1014,19 @@ pub async fn browser_copy(
     Ok(id)
 }
 
-/// Cancel a queued or running job. Cleanup is awaited by the pump (the done
-/// event arrives after staging is removed).
+/// Cancel a queued or running job. Queued jobs transition to Cancelled
+/// immediately and emit `done`; running jobs await staging cleanup in the pump.
 #[tauri::command]
 pub async fn browser_cancel_copy(
+    app: AppHandle,
     state: State<'_, Arc<BrowserState>>,
     job_id: u64,
 ) -> Result<(), String> {
-    if state.jobs.cancel(job_id) {
+    let outcome = state.jobs.cancel_with_outcome(job_id);
+    if outcome.found {
+        if outcome.cancelled_queued {
+            let _ = app.emit(COPY_EVENT, CopyEvent::done_cancelled(job_id));
+        }
         Ok(())
     } else {
         Err(format!("no such job: {job_id}"))
@@ -1911,6 +1987,7 @@ mod tests {
             dst_dir: "/b".into(),
             names: names.iter().map(|s| s.to_string()).collect(),
             replace: false,
+            replace_names: None,
         }
     }
 
@@ -2658,5 +2735,60 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&cfg);
         let _ = std::fs::remove_dir_all(&bounded);
+    }
+
+    /// Finding #32 + #36: cancel on a queued job transitions immediately to
+    /// `Cancelled` with `destination_changed == false`, while `finish_failed`
+    /// preserves the caller's `destination_changed` flag (preflight false vs
+    /// partial placement true).
+    #[test]
+    fn job_registry_immediate_queued_cancel_and_destination_changed_flags() {
+        let reg = JobRegistry::new();
+        let (q_id, _) = reg.create(req("local", "h", &["a.txt"]));
+        let outcome = reg.cancel_with_outcome(q_id);
+        assert!(outcome.found);
+        assert!(outcome.cancelled_queued);
+        let snap = reg.snapshot(q_id).unwrap();
+        assert_eq!(snap.state, JobState::Cancelled);
+        assert!(!snap.destination_changed);
+        assert_eq!(
+            reg.begin_or_cancelled(q_id).unwrap_err(),
+            Some(BeginResult::Cancelled { emit: false }),
+            "already-emitted queued cancel must never start or double-emit"
+        );
+
+        let (j_preflight, _) = reg.create(req("local", "h", &["b.txt"]));
+        let _tok1 = reg.begin(j_preflight).unwrap();
+        let err_preflight = BrowserError::exists(vec!["b.txt".into()], "/dst", false)
+            .with_destination_changed(false);
+        reg.finish_failed(j_preflight, &err_preflight, false);
+        let snap_pre = reg.snapshot(j_preflight).unwrap();
+        assert_eq!(snap_pre.state, JobState::Failed);
+        assert!(!snap_pre.destination_changed);
+
+        let (j_partial, _) = reg.create(req("local", "h", &["a.txt", "b.txt"]));
+        let _tok2 = reg.begin(j_partial).unwrap();
+        let err_partial =
+            BrowserError::exists(vec!["b.txt".into()], "/dst", true).with_destination_changed(true);
+        reg.finish_failed(j_partial, &err_partial, false);
+        let snap_part = reg.snapshot(j_partial).unwrap();
+        assert_eq!(snap_part.state, JobState::Failed);
+        assert!(snap_part.destination_changed);
+
+        let (j_cancelled_partial, _) = reg.create(req("local", "h", &["a.txt", "b.txt"]));
+        let _tok_c = reg.begin(j_cancelled_partial).unwrap();
+        let err_cancel =
+            BrowserError::new(ErrorKind::Other, "Cancelled").with_destination_changed(true);
+        reg.finish_failed(j_cancelled_partial, &err_cancel, true);
+        let snap_cancel = reg.snapshot(j_cancelled_partial).unwrap();
+        assert_eq!(snap_cancel.state, JobState::Cancelled);
+        assert!(snap_cancel.destination_changed);
+
+        let (j_done, _) = reg.create(req("local", "h", &["c.txt"]));
+        let _tok3 = reg.begin(j_done).unwrap();
+        reg.finish_done(j_done, 0);
+        let snap_done = reg.snapshot(j_done).unwrap();
+        assert_eq!(snap_done.state, JobState::Done);
+        assert!(snap_done.destination_changed);
     }
 }

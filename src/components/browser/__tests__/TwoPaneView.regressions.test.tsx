@@ -241,9 +241,10 @@ describe("TwoPaneView copy-finish auto-refresh", () => {
       }
     }) as unknown as typeof invoke);
 
+    const leftList = screen.getByTestId("pane-left").querySelector(".pane-list") as HTMLElement;
     fireEvent.mouseDown(screen.getByTestId("pane-left"));
     fireEvent.click(within(screen.getByTestId("pane-left")).getByText("a.txt"));
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "c" });
+    fireEvent.keyDown(leftList, { key: "c" });
 
     await within(screen.getByTestId("pane-right")).findByText("a.txt");
     expect(lsCallsFor("peer1").length).toBe(peerLsBefore + 1);
@@ -257,8 +258,10 @@ describe("TwoPaneView timer cleanup & hidden keyboard guard", () => {
     await screen.findAllByText("a.txt");
 
     // Copying same folder triggers a status notice with a 6s auto-clear timeout.
+    const leftList = screen.getByTestId("pane-left").querySelector(".pane-list") as HTMLElement;
     fireEvent.mouseDown(screen.getByTestId("pane-left"));
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "c" });
+    leftList.focus();
+    fireEvent.keyDown(leftList, { key: "c" });
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toMatch(/same folder/i),
     );

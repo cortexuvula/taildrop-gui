@@ -46,8 +46,8 @@ async function assertWorkspaceComposition(page: Page, vp: { width: number; heigh
   expect(appChildren[0]).toContain('sidebar');
   expect(appChildren[1]).toContain('main');
 
-  // The notice lives INSIDE .main, above the send area.
-  expect(await page.evaluate(() => !!document.querySelector('.main > .recovery-notice'))).toBe(true);
+  // The notice lives INSIDE .main (within the Send tabpanel), above the send area.
+  expect(await page.evaluate(() => !!document.querySelector('.main [role="tabpanel"] > .recovery-notice'))).toBe(true);
 
   // No horizontal overflow anywhere in the workspace.
   const overflow = await page.evaluate(() => {

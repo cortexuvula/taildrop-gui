@@ -256,7 +256,11 @@ fn accept_file_with_getter(
 /// no recorded landing matches does the caller fall through to a real
 /// accept.
 #[allow(dead_code)] // Only used on macOS/Windows
-fn acknowledge_already_received(name: &str, save_dir: &str) -> Option<String> {
+fn acknowledge_already_received(
+    name: &str,
+    save_dir: &str,
+    receive_id: Option<&str>,
+) -> Option<String> {
     let safe_name = std::path::Path::new(name)
         .file_name()
         .and_then(|n| n.to_str())?;
@@ -266,17 +270,31 @@ fn acknowledge_already_received(name: &str, save_dir: &str) -> Option<String> {
     }
     let path_str = existing.to_string_lossy().to_string();
     if crate::receipts::ReceiptStore::saved_landing_recorded(safe_name, &path_str) {
+        if let Some(rid) = receive_id {
+            crate::receipts::ReceiptStore::attach_receive_id_to_saved(safe_name, &path_str, rid);
+        }
         return Some(path_str);
     }
     None
 }
 
-#[allow(dead_code)] // Only used on macOS/Windows
+#[allow(dead_code)] // Only used on macOS/Windows & tests
 fn accept_file_inner(
     name: &str,
     save_dir: &str,
     run_get: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    retain_staging_for_salvage: bool,
+) -> Result<String, String> {
+    accept_file_inner_with_id(name, save_dir, run_get, retain_staging_for_salvage, None)
+}
+
+#[allow(dead_code)] // Only used on macOS/Windows & tests
+fn accept_file_inner_with_id(
+    name: &str,
+    save_dir: &str,
+    run_get: impl FnOnce(&std::path::Path) -> Result<(), String>,
     _retain_staging_for_salvage: bool,
+    receive_id: Option<&str>,
 ) -> Result<String, String> {
     // Sanitize filename to prevent path traversal
     let safe_name = std::path::Path::new(name)
@@ -385,11 +403,17 @@ fn accept_file_inner(
                     // the same name/path exists (receive → delete → receive
                     // again must produce two receipts). Identity is the
                     // landing event, not the filesystem path.
-                    crate::receipts::ReceiptStore::record_saved(
+                    let item_receive_id = if file_name == safe_name {
+                        receive_id.map(str::to_string)
+                    } else {
+                        None
+                    };
+                    crate::receipts::ReceiptStore::record_saved_with_receive_id(
                         &file_name,
                         &dest.to_string_lossy(),
                         size,
                         None,
+                        item_receive_id,
                     );
                     if file_name == safe_name {
                         requested_path = Some(dest);
@@ -1732,9 +1756,14 @@ mod platform {
     /// Accept an incoming file. Streams response directly to disk instead of
     /// buffering in memory (fixes OOM for large incoming files).
     /// Sanitizes filename to prevent path traversal.
-    pub async fn accept_file(name: &str, save_dir: &str) -> Result<String, String> {
+    pub async fn accept_file(
+        name: &str,
+        save_dir: &str,
+        receive_id: Option<&str>,
+    ) -> Result<String, String> {
         let name = name.to_string();
         let save_dir = save_dir.to_string();
+        let receive_id = receive_id.map(str::to_string);
         // Single outer timeout bounds the whole operation (matches the upload
         // path's adaptive timeout and macOS/Windows' 120s wrapper).
         tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -1759,10 +1788,11 @@ mod platform {
                 // TD-05: failed accept must leave a durable receipt — the
                 // socket path never drained the inbox (DELETE only happens
                 // after success), so an inbox retry is valid recovery.
-                crate::receipts::ReceiptStore::record_failed(
+                crate::receipts::ReceiptStore::record_failed_with_receive_id(
                     safe_name,
                     &e,
                     crate::receipts::ReceiptStore::classify_recovery(&e),
+                    receive_id.clone(),
                 );
                 return Err(e);
             }
@@ -1784,11 +1814,12 @@ mod platform {
                 .map(|m| m.len())
                 .unwrap_or(0);
             // TD-05: durable receipt with the actual landing path.
-            crate::receipts::ReceiptStore::record_saved(
+            crate::receipts::ReceiptStore::record_saved_with_receive_id(
                 safe_name,
                 &save_path.to_string_lossy(),
                 size,
                 None,
+                receive_id,
             );
             Ok(save_path.to_string_lossy().to_string())
         })
@@ -2135,9 +2166,14 @@ mod platform {
     /// masked by the CLI, which would otherwise download *every* pending
     /// file into `save_dir`. Uses the shared helpers with path traversal
     /// sanitization and staging-directory semantics for the CLI path.
-    pub async fn accept_file(name: &str, save_dir: &str) -> Result<String, String> {
+    pub async fn accept_file(
+        name: &str,
+        save_dir: &str,
+        receive_id: Option<&str>,
+    ) -> Result<String, String> {
         let name = name.to_string();
         let save_dir = save_dir.to_string();
+        let receive_id = receive_id.map(str::to_string);
         tokio::time::timeout(
             std::time::Duration::from_secs(120),
             tokio::task::spawn_blocking(move || {
@@ -2174,11 +2210,12 @@ mod platform {
                         // receipt was missing, so most macOS users never saw
                         // "Saved / Show in folder").
                         let size = std::fs::metadata(&save_path).map(|m| m.len()).unwrap_or(0);
-                        crate::receipts::ReceiptStore::record_saved(
+                        crate::receipts::ReceiptStore::record_saved_with_receive_id(
                             safe_name,
                             &save_path.to_string_lossy(),
                             size,
                             None,
+                            receive_id.clone(),
                         );
                         Ok(save_path.to_string_lossy().to_string())
                     }
@@ -2196,15 +2233,17 @@ mod platform {
                         // landing is already recorded (the auto-receive poll
                         // drained it), return it WITHOUT invoking the CLI:
                         // acknowledging must not re-drain the inbox.
-                        if let Some(recorded) =
-                            super::acknowledge_already_received(&name, &save_dir)
-                        {
+                        if let Some(recorded) = super::acknowledge_already_received(
+                            &name,
+                            &save_dir,
+                            receive_id.as_deref(),
+                        ) {
                             return Ok(recorded);
                         }
                         // accept_file_inner records exactly one receipt for
                         // the requested file AND every landed collateral file
                         // (single authoritative recording point — TD05-A).
-                        super::accept_file_inner(
+                        super::accept_file_inner_with_id(
                             &name,
                             &save_dir,
                             |staging| {
@@ -2224,14 +2263,16 @@ mod platform {
                                 Ok(())
                             },
                             false,
+                            receive_id.as_deref(),
                         )
                         .inspect_err(|e| {
                             // Failure receipts stay here (one recording point
                             // per outcome; the helper records successes).
-                            crate::receipts::ReceiptStore::record_failed(
+                            crate::receipts::ReceiptStore::record_failed_with_receive_id(
                                 safe_name,
                                 e,
                                 crate::receipts::ReceiptStore::classify_recovery(e),
+                                receive_id.clone(),
                             );
                         })
                     }
@@ -2252,10 +2293,11 @@ mod platform {
                         // TD-05: failed accept leaves a durable receipt; the
                         // inbox entry survives (no DELETE ran), so retry from
                         // inbox is valid recovery.
-                        crate::receipts::ReceiptStore::record_failed(
+                        crate::receipts::ReceiptStore::record_failed_with_receive_id(
                             safe_name,
                             &http_err,
                             crate::receipts::ReceiptStore::classify_recovery(&http_err),
+                            receive_id,
                         );
                         Err(http_err)
                     }
@@ -2476,9 +2518,14 @@ mod platform {
     /// sanitization and staging-directory semantics (downloads drain the
     /// whole inbox into a private staging dir, then move each file into the
     /// save dir without ever overwriting).
-    pub async fn accept_file(name: &str, save_dir: &str) -> Result<String, String> {
+    pub async fn accept_file(
+        name: &str,
+        save_dir: &str,
+        receive_id: Option<&str>,
+    ) -> Result<String, String> {
         let name = name.to_string();
         let save_dir = save_dir.to_string();
+        let receive_id = receive_id.map(str::to_string);
         tokio::time::timeout(
             std::time::Duration::from_secs(120),
             tokio::task::spawn_blocking(move || {
@@ -2488,12 +2535,14 @@ mod platform {
                     .ok_or_else(|| "Invalid filename".to_string())?;
                 // TD05-A: acknowledgement fast path — a recorded landing is
                 // returned without invoking the CLI (no inbox re-drain).
-                if let Some(recorded) = super::acknowledge_already_received(&name, &save_dir) {
+                if let Some(recorded) =
+                    super::acknowledge_already_received(&name, &save_dir, receive_id.as_deref())
+                {
                     return Ok(recorded);
                 }
                 // Single authoritative recording point: the helper records
                 // successes (requested + collateral); failures recorded here.
-                super::accept_file_inner(
+                super::accept_file_inner_with_id(
                     &name,
                     &save_dir,
                     |staging| {
@@ -2511,12 +2560,14 @@ mod platform {
                         Ok(())
                     },
                     false,
+                    receive_id.as_deref(),
                 )
                 .inspect_err(|e| {
-                    crate::receipts::ReceiptStore::record_failed(
+                    crate::receipts::ReceiptStore::record_failed_with_receive_id(
                         safe_name,
                         e,
                         crate::receipts::ReceiptStore::classify_recovery(e),
+                        receive_id,
                     );
                 })
             }),
@@ -2665,8 +2716,17 @@ pub async fn fetch_incoming_files(save_dir: &str) -> Result<Vec<IncomingFile>, S
     Ok(files)
 }
 
+#[allow(dead_code)] // kept for legacy callers/tests
 pub async fn accept_incoming_file(name: &str, save_dir: &str) -> Result<String, String> {
-    platform::accept_file(name, save_dir).await
+    accept_incoming_file_with_id(name, save_dir, None).await
+}
+
+pub async fn accept_incoming_file_with_id(
+    name: &str,
+    save_dir: &str,
+    receive_id: Option<&str>,
+) -> Result<String, String> {
+    platform::accept_file(name, save_dir, receive_id).await
 }
 
 // ============================================================
@@ -3796,7 +3856,7 @@ mod tests {
         );
 
         // The fast path alone finds it:
-        let acked = acknowledge_already_received("photo.jpg", dir.to_str().unwrap())
+        let acked = acknowledge_already_received("photo.jpg", dir.to_str().unwrap(), None)
             .expect("recorded landing must be acknowledged");
         assert_eq!(acked, dir.join("photo.jpg").to_string_lossy());
 
@@ -3804,7 +3864,7 @@ mod tests {
         // run): fast path first, accept_file_inner only on a miss. run_get
         // must NOT be invoked.
         let drained = std::sync::atomic::AtomicBool::new(false);
-        let result = match acknowledge_already_received("photo.jpg", dir.to_str().unwrap()) {
+        let result = match acknowledge_already_received("photo.jpg", dir.to_str().unwrap(), None) {
             Some(recorded) => recorded,
             None => accept_file_inner(
                 "photo.jpg",
@@ -3895,7 +3955,7 @@ mod tests {
         );
 
         let drained = std::sync::atomic::AtomicBool::new(false);
-        let result = match acknowledge_already_received("notes.txt", dir.to_str().unwrap()) {
+        let result = match acknowledge_already_received("notes.txt", dir.to_str().unwrap(), None) {
             Some(recorded) => recorded,
             None => accept_file_inner(
                 "notes.txt",

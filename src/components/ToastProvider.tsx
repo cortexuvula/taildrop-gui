@@ -10,8 +10,8 @@ import {
 } from "react";
 import { logger } from "../lib/logger";
 
-// Maximum number of toasts shown at once. When a new toast would exceed this,
-// the oldest is dropped. Prevents flooding during a multi-file batch failure.
+// Overflow removes the oldest transient toast. Persistent actions stay visible,
+// even if persistent toasts alone exceed this limit.
 const MAX_VISIBLE = 3;
 const DEFAULT_DURATION_MS = 5000;
 
@@ -34,6 +34,7 @@ export interface Toast {
 export interface ToastPushOptions {
   durationMs?: number;
   action?: ToastAction;
+  onDismiss?: () => void;
 }
 
 export interface ToastPatch {
@@ -115,6 +116,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   // Track each toast's auto-dismiss timer so we can clear it on manual dismiss.
   const timersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const dismissCallbacksRef = useRef(new Map<string, () => void>());
 
   const clearTimer = useCallback((id: string) => {
     const timer = timersRef.current.get(id);
@@ -128,6 +130,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     (id: string) => {
       clearTimer(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
+      const callback = dismissCallbacksRef.current.get(id);
+      dismissCallbacksRef.current.delete(id);
+      callback?.();
     },
     [clearTimer],
   );
@@ -144,6 +149,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           ? crypto.randomUUID()
           : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const durationMs = opts?.durationMs ?? DEFAULT_DURATION_MS;
+      if (opts?.onDismiss) dismissCallbacksRef.current.set(id, opts.onDismiss);
       const toast: Toast = {
         id,
         title,
@@ -153,13 +159,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         action: opts?.action,
       };
       setToasts((prev) => {
-        // Cap visible toasts: drop the oldest if we'd exceed MAX_VISIBLE.
         const next = [...prev, toast];
         if (next.length > MAX_VISIBLE) {
-          const dropped = next.shift()!;
-          // The dropped toast's timer is stale; clear it. The timer map is a
-          // ref, safe to mutate outside React's render via queueMicrotask.
-          queueMicrotask(() => clearTimer(dropped.id));
+          const index = next.findIndex((t) => t.durationMs !== 0);
+          if (index !== -1) {
+            const [dropped] = next.splice(index, 1);
+            queueMicrotask(() => {
+              clearTimer(dropped.id);
+              dismissCallbacksRef.current.delete(dropped.id);
+            });
+          }
         }
         logger.debug("ToastProvider", "push:", variant, title);
         return next;

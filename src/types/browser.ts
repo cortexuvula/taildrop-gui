@@ -51,6 +51,8 @@ export interface BrowserListing {
   entries: BrowserEntry[];
   /** Names omitted because they can't be read safely (shown in the footer). */
   skipped: number;
+  /** True when valid entries existed past the UI display cap. */
+  truncated?: boolean;
   /** Account the listing was made under — panes pin later actions to it. */
   user: string;
   home: string;
@@ -95,6 +97,8 @@ export interface CopyRequest {
   dstDir: string;
   names: string[];
   replace: boolean;
+  /** Optional allowlist of confirmed top-level names permitted to overwrite. */
+  replaceNames?: string[];
 }
 
 export type JobState = "queued" | "running" | "done" | "failed" | "cancelled";
@@ -111,6 +115,8 @@ export interface CopyJobSnapshot {
   kind?: BrowserErrorKind;
   /** Colliding names when kind === "exists" — drives the row Replace button. */
   names?: string[];
+  /** Structured flag: true if destination writes occurred or may have occurred. */
+  destinationChanged?: boolean;
   request: CopyRequest;
   created: number;
 }
@@ -129,6 +135,8 @@ export interface CopyEvent {
   names?: string[];
   error?: string;
   cancelled?: boolean;
+  /** Structured flag on terminal events: true if destination writes may have occurred. */
+  destinationChanged?: boolean;
 }
 
 export interface DeleteOutcome {

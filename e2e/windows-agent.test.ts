@@ -6,7 +6,7 @@ async function openWindows(page: Page, query: string) {
   await page.getByRole('tab', { name: 'Files' }).click();
   const right = page.getByTestId('pane-right');
   await right.locator('.machine-picker-button').click();
-  await right.getByRole('listbox', { name: 'Choose machine' }).getByText('winbox', { exact: true }).click();
+  await page.locator('.machine-menu[data-pane-id="right"]').getByText('winbox', { exact: true }).click();
   await expect(right.getByRole('option', { name: /stuff/ })).toBeVisible();
   return right;
 }

@@ -122,6 +122,16 @@ pub struct BrowserError {
     /// `kind` only.
     #[serde(default, rename = "agentRc", skip_serializing_if = "Option::is_none")]
     pub agent_rc: Option<u32>,
+    /// Whether the destination may have been modified before this error occurred
+    /// (e.g., partial placement or Pass 1 of a two-pass selective replace).
+    /// `Some(false)` marks a proven preflight-only refusal; `Some(true)` tells
+    /// the UI to refresh the destination pane even though the job failed.
+    #[serde(
+        default,
+        rename = "destinationChanged",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub destination_changed: Option<bool>,
 }
 
 impl BrowserError {
@@ -131,6 +141,7 @@ impl BrowserError {
             kind,
             sftp_status: None,
             agent_rc: None,
+            destination_changed: None,
             names: None,
         }
     }
@@ -142,6 +153,7 @@ impl BrowserError {
             names: Some(names),
             sftp_status: None,
             agent_rc: None,
+            destination_changed: Some(partial),
         }
     }
 
@@ -155,6 +167,12 @@ impl BrowserError {
     /// for the capability-cache self-heal).
     pub fn with_agent_rc(mut self, rc: u32) -> Self {
         self.agent_rc = Some(rc);
+        self
+    }
+
+    /// Mark whether destination writes occurred before this error (Finding #32).
+    pub fn with_destination_changed(mut self, changed: bool) -> Self {
+        self.destination_changed = Some(changed);
         self
     }
 
@@ -218,6 +236,10 @@ pub struct Listing {
     /// actions to it (`loadedUser`, FilePane.qml:132-134).
     pub user: String,
     pub home: String,
+    /// True when more valid entries existed beyond `MAX_LISTING_ENTRIES`
+    /// (Finding #44: distinguish capped display from complete listings).
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// SSH server flavor. Trust pins are stored per flavor (M0: capability
@@ -317,6 +339,32 @@ pub struct CopyRequest {
     pub names: Vec<String>,
     /// Explicit user consent to replace colliding items (Replace click).
     pub replace: bool,
+    /// Optional allowlist of confirmed colliding top-level basenames (Finding #2).
+    /// When `replace` is true and `Some(allow)` is present, ONLY names in `allow`
+    /// may overwrite; every other item keeps strict no-replace semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_names: Option<Vec<String>>,
+}
+
+impl CopyRequest {
+    /// Whether `name` is authorized for overwrite under this request.
+    pub fn replace_allowed_for(&self, name: &str, case_insensitive: bool) -> bool {
+        if !self.replace {
+            return false;
+        }
+        match &self.replace_names {
+            None => true,
+            Some(allow) => {
+                let top = name.split('/').next().unwrap_or(name);
+                if case_insensitive {
+                    let needle = guards::guard_key(top, true);
+                    allow.iter().any(|a| guards::guard_key(a, true) == needle)
+                } else {
+                    allow.iter().any(|a| a == top)
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +401,11 @@ pub struct CopyJobSnapshot {
     /// identical job with `replace: true` (App.qml:227-242 port).
     pub request: CopyRequest,
     pub created: u64,
+    /// Structured indicator of whether this job may have modified the
+    /// destination folder (Finding #32: distinguishes preflight refusals from
+    /// completed or partially placed jobs).
+    #[serde(default)]
+    pub destination_changed: bool,
 }
 
 /// `browser-copy-event` payload — mirrors the plugin's event stream shapes
@@ -383,6 +436,8 @@ pub struct CopyEvent {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancelled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_changed: Option<bool>,
 }
 
 impl CopyEvent {
@@ -400,6 +455,7 @@ impl CopyEvent {
             names: None,
             error: None,
             cancelled: None,
+            destination_changed: None,
         }
     }
 
@@ -421,6 +477,7 @@ impl CopyEvent {
         let mut e = Self::base(job_id, "done");
         e.ok = Some(true);
         e.skipped = Some(skipped);
+        e.destination_changed = Some(true);
         e
     }
 
@@ -430,14 +487,20 @@ impl CopyEvent {
         e.error = Some(err.message.clone());
         e.kind = Some(err.kind);
         e.names = err.names.clone();
+        e.destination_changed = Some(err.destination_changed.unwrap_or(false));
         e
     }
 
     pub fn done_cancelled(job_id: u64) -> Self {
+        Self::done_cancelled_with_changed(job_id, false)
+    }
+
+    pub fn done_cancelled_with_changed(job_id: u64, destination_changed: bool) -> Self {
         let mut e = Self::base(job_id, "done");
         e.ok = Some(false);
         e.cancelled = Some(true);
         e.error = Some("Cancelled".to_string());
+        e.destination_changed = Some(destination_changed);
         e
     }
 }

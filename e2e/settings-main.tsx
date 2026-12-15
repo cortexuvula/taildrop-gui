@@ -111,7 +111,9 @@ function SettingsHarnessApp() {
     version: updaterStatus === "available" ? "9.9.9" : undefined,
     check: async () => {
       updaterCheckCalls.current += 1;
-      return updaterStatus === "error" ? "error" : "idle";
+      return updaterStatus === "error"
+        ? { status: "error", error: "Update check failed" }
+        : { status: "idle" };
     },
     download: async () => {},
     install: async () => {},

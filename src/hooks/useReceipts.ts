@@ -72,10 +72,18 @@ export function useReceipts({ settings }: UseReceiptsOptions): UseReceiptsResult
   // callers — double-clicks, Review close/reopen, TransferHistory — JOIN the
   // existing operation instead of dispatching a second backend request.
   const stagingInFlightRef = useRef(new Map<string, Promise<void>>());
+  const stagingScanGenRef = useRef(0);
+  // Retain operated paths even after removal: unversioned startup events
+  // cannot revive them. Only a fresh authoritative scan may do that.
+  const stagingOpEpochRef = useRef(new Map<string, number>());
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    return () => {
+      mountedRef.current = false;
+      ++stagingScanGenRef.current;
+      ++replayGenerationRef.current;
+    };
   }, []);
 
   /** Page through the receipt store until hasMore is false. */
@@ -138,24 +146,24 @@ export function useReceipts({ settings }: UseReceiptsOptions): UseReceiptsResult
     }
   }, []);
 
-  /**
-   * A3: re-run the staging recovery scan and, when it finds preserved
-   * groups, REPLACE the current recovery list with the fresh result. Runs at
-   * mount and on refocus/visibility so a group preserved while minimized or
-   * during a failure appears without a restart; the backend also emits
-   * `staging-recovery-found` immediately on receive failures. An EMPTY scan
-   * result never clears the list: groups are removed only by their own
-   * recover/discard handlers, and a scan that started before a group was
-   * preserved must not wipe the just-published event payload (event/scan
-   * ordering race).
-   */
+  /** Mount/focus scans never overwrite newer events or operated paths. */
   const refreshStagingScan = useCallback(async () => {
+    const generation = ++stagingScanGenRef.current;
+    const epochs = new Map(stagingOpEpochRef.current);
+    const busyPaths = new Set(stagingInFlightRef.current.keys());
     try {
       const result = await invoke<StagingRecoveryFoundEvent>("staging_recovery_scan");
-      if (!mountedRef.current) return;
-      if (result.dirs.length > 0) {
-        setStagingDirs(result);
-      }
+      if (!isStagingRecoveryEvent(result)) throw new Error("Invalid staging recovery scan result");
+      if (!mountedRef.current || generation !== stagingScanGenRef.current) return;
+      const protectedPath = (path: string) => busyPaths.has(path) || stagingInFlightRef.current.has(path) ||
+        epochs.get(path) !== stagingOpEpochRef.current.get(path);
+      setStagingDirs((prev) => {
+        const dirs = [
+          ...result.dirs.filter((dir) => !protectedPath(dir.path)),
+          ...(prev?.dirs ?? []).filter((dir) => protectedPath(dir.path)),
+        ];
+        return dirs.length > 0 ? { dirs } : null;
+      });
     } catch (e) {
       logger.debug("useReceipts", "staging scan failed:", toErrorMsg(e));
     }
@@ -180,7 +188,15 @@ export function useReceipts({ settings }: UseReceiptsOptions): UseReceiptsResult
     const unlistenStaging = listen<unknown>("staging-recovery-found", (event) => {
       if (!mountedRef.current) return;
       if (isStagingRecoveryEvent(event.payload)) {
-        setStagingDirs(event.payload);
+        ++stagingScanGenRef.current;
+        const payload = event.payload;
+        setStagingDirs((prev) => {
+          const dirs = [
+            ...payload.dirs.filter((dir) => !stagingOpEpochRef.current.has(dir.path)),
+            ...(prev?.dirs ?? []).filter((dir) => stagingOpEpochRef.current.has(dir.path)),
+          ];
+          return dirs.length > 0 ? { dirs } : null;
+        });
       }
     });
 
@@ -207,18 +223,23 @@ export function useReceipts({ settings }: UseReceiptsOptions): UseReceiptsResult
     };
     document.addEventListener("visibilitychange", handleVisible);
 
+    let disposed = false;
     let unlistenFocus: (() => void) | undefined;
     getCurrentWindow()
       .onFocusChanged(({ payload: focused }: { payload: boolean }) => {
-        if (focused) {
+        if (focused && !disposed) {
           void replayReceipts();
           void refreshStagingScan();
         }
       })
-      .then((fn: () => void) => { unlistenFocus = fn; })
+      .then((fn: () => void) => {
+        if (disposed) fn();
+        else unlistenFocus = fn;
+      })
       .catch(() => {});
 
     return () => {
+      disposed = true;
       document.removeEventListener("visibilitychange", handleVisible);
       unlistenFocus?.();
     };
@@ -248,65 +269,79 @@ export function useReceipts({ settings }: UseReceiptsOptions): UseReceiptsResult
       const existing = stagingInFlightRef.current.get(path);
       if (existing) return existing; // synchronous guard: one op per path
 
+      const epoch = (stagingOpEpochRef.current.get(path) ?? 0) + 1;
+      stagingOpEpochRef.current.set(path, epoch);
+      ++stagingScanGenRef.current;
+
       clearStagingOpError(path);
       setStagingOps((prev) => ({ ...prev, [path]: kind }));
 
-      const op = (async () => {
+      // Queue execution after installing the synchronous dispatch guard.
+      const op = Promise.resolve().then(async () => {
+        let failure: string | undefined;
         try {
           await run();
         } catch (e) {
-          const msg = toErrorMsg(e);
-          logger.error("useReceipts", `${kind} staging failed for ${path}:`, msg);
-          setStagingOpErrors((prev) => ({ ...prev, [path]: msg }));
+          failure = toErrorMsg(e);
         } finally {
-          // Promise-scoped cleanup: ALWAYS drop the in-flight mark when the
-          // operation settles, so a mid-flight staging-recovery-found event
-          // that re-inserts the path (setStagingDirs replaces `dirs`
-          // wholesale) cannot leave the row permanently disabled with no
-          // in-flight request. This runs even while the Review dialog is
-          // closed — op state outlives the dialog (TD-UI-06).
+          // Recovery can salvage some files before rejecting, or succeed
+          // while leaving a nonempty group. Replay and reconcile either way.
+          try {
+            if (kind === "recovering") await replayReceipts();
+            ++stagingScanGenRef.current;
+            const result = await invoke<StagingRecoveryFoundEvent>("staging_recovery_scan");
+            if (!isStagingRecoveryEvent(result)) throw new Error("Invalid staging recovery scan result");
+            if (mountedRef.current && stagingOpEpochRef.current.get(path) === epoch) {
+              ++stagingScanGenRef.current;
+              const remainingGroup = result.dirs.find((dir) => dir.path === path);
+              setStagingDirs((prev) => {
+                const dirs = (prev?.dirs ?? []).flatMap((dir) =>
+                  dir.path === path ? remainingGroup ? [remainingGroup] : [] : [dir],
+                );
+                if (remainingGroup && !dirs.some((dir) => dir.path === path)) dirs.push(remainingGroup);
+                return dirs.length > 0 ? { dirs } : null;
+              });
+            }
+          } catch (e) {
+            const scanError = toErrorMsg(e);
+            logger.warn("useReceipts", "staging reconciliation failed:", scanError);
+            failure ??= `Couldn't refresh remaining files: ${scanError}`;
+          }
           stagingInFlightRef.current.delete(path);
-          setStagingOps((prev) => {
-            if (!(path in prev)) return prev;
-            const next = { ...prev };
-            delete next[path];
-            return next;
-          });
+          if (mountedRef.current) {
+            if (failure) {
+              const message = failure;
+              logger.error("useReceipts", `${kind} staging failed for ${path}:`, message);
+              setStagingOpErrors((prev) => ({ ...prev, [path]: message }));
+            }
+            setStagingOps((prev) => {
+              if (!(path in prev)) return prev;
+              const next = { ...prev };
+              delete next[path];
+              return next;
+            });
+          }
         }
-      })();
+      });
 
       stagingInFlightRef.current.set(path, op);
       return op;
     },
-    [clearStagingOpError],
+    [clearStagingOpError, replayReceipts],
   );
 
   const recoverStaging = useCallback(
     (path: string) =>
       runStagingOp(path, "recovering", async () => {
         await invoke("recover_staging_files", { path });
-        // Backend emits receipts for each recovered file; replay to catch them.
-        await replayReceipts();
-        // Remove only the handled directory, not all staging dirs
-        setStagingDirs((prev) => {
-          if (!prev) return prev;
-          const remaining = prev.dirs.filter((d) => d.path !== path);
-          return remaining.length > 0 ? { ...prev, dirs: remaining } : null;
-        });
       }),
-    [runStagingOp, replayReceipts],
+    [runStagingOp],
   );
 
   const discardStaging = useCallback(
     (path: string) =>
       runStagingOp(path, "discarding", async () => {
         await invoke("discard_staging_dir", { path });
-        // Remove only the handled directory, not all staging dirs
-        setStagingDirs((prev) => {
-          if (!prev) return prev;
-          const remaining = prev.dirs.filter((d) => d.path !== path);
-          return remaining.length > 0 ? { ...prev, dirs: remaining } : null;
-        });
       }),
     [runStagingOp],
   );

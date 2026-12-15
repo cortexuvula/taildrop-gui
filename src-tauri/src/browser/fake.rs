@@ -1229,6 +1229,7 @@ mod tests {
             dst_dir: dst_dir.to_string(),
             names: names.iter().map(|s| s.to_string()).collect(),
             replace,
+            replace_names: None,
         }
     }
 
@@ -1711,6 +1712,7 @@ mod tests {
                 dst_dir: dst.to_str().unwrap().to_string(),
                 names: vec!["sub".into()],
                 replace: false,
+                replace_names: None,
             },
             &Side::Remote {
                 transport: &t,
@@ -1974,6 +1976,7 @@ mod tests {
                 dst_dir: dst.to_str().unwrap().to_string(),
                 names: vec!["real".into(), "junction-escape".into(), "dirlink".into()],
                 replace: false,
+                replace_names: None,
             },
             &Side::Remote {
                 transport: &t,
@@ -2328,6 +2331,7 @@ mod tests {
             dst_dir: dst_dir.into(),
             names: names.iter().map(|n| n.to_string()).collect(),
             replace: false,
+            replace_names: None,
         }
     }
 
@@ -2502,6 +2506,7 @@ mod tests {
             dst_dir: dst_dir.into(),
             names: names.iter().map(|s| s.to_string()).collect(),
             replace,
+            replace_names: None,
         }
     }
 
@@ -2924,6 +2929,7 @@ mod tests {
             dst_dir: "/b".into(),
             names: vec!["big.bin".into(), "folder".into()],
             replace: false,
+            replace_names: None,
         };
         let (emit, _pcts) = collector();
         // BOTH sides borrow the same transport value — the engine must read
@@ -3693,5 +3699,217 @@ mod tests {
             csrc.contains("agent::agent_delete(&transport, &resolved)"),
             "remote delete goes through the physical re-check"
         );
+    }
+
+    /// Finding #2 (P0) + #32 (P2): LocalSink enforces `replace_names` per
+    /// top-level item. Confirmed `a.txt` is replaced, unconfirmed `b.txt` is
+    /// untouched, and the returned `Exists` error carries `destination_changed
+    /// == Some(true)` because `a.txt` landed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn selective_replace_local_sink_protects_unconfirmed_siblings() {
+        let src = temp_root("sel-local-src");
+        let dst = temp_root("sel-local-dst");
+        std::fs::write(src.join("a.txt"), b"new-a").unwrap();
+        std::fs::write(src.join("b.txt"), b"new-b").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old-a").unwrap();
+        std::fs::write(dst.join("b.txt"), b"old-b").unwrap();
+
+        let req = CopyRequest {
+            src_target: "local".into(),
+            src_user: None,
+            src_dir: src.to_str().unwrap().into(),
+            dst_target: "local".into(),
+            dst_user: None,
+            dst_dir: dst.to_str().unwrap().into(),
+            names: vec!["a.txt".into(), "b.txt".into()],
+            replace: true,
+            replace_names: Some(vec!["a.txt".into()]),
+        };
+        let (emit, _p) = collector();
+        let err = transfer::run_copy(
+            &req,
+            &Side::Local,
+            &Side::Local,
+            CancellationToken::new(),
+            emit,
+        )
+        .await
+        .expect_err("unconfirmed sibling b.txt must collide");
+        assert_eq!(err.kind, ErrorKind::Exists);
+        assert_eq!(err.names.as_deref(), Some(&["b.txt".to_string()][..]));
+        assert_eq!(
+            err.destination_changed,
+            Some(true),
+            "a.txt was placed so destination_changed must be true"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("a.txt")).unwrap(),
+            b"new-a",
+            "confirmed collision a.txt replaced"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("b.txt")).unwrap(),
+            b"old-b",
+            "unconfirmed collision b.txt must remain intact"
+        );
+        assert!(stage_leftovers(&dst).is_empty());
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    /// Finding #2 (P0) + #32 (P2): SFTP RemoteSink enforces `replace_names`
+    /// per top-level item and reports `destination_changed = Some(true)` when
+    /// an earlier allowed item landed before an unconfirmed sibling collided.
+    #[tokio::test]
+    async fn selective_replace_remote_sftp_sink_protects_unconfirmed_siblings() {
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("sel-sftp"))).await;
+        std::fs::create_dir_all(srv.root.join("src")).unwrap();
+        std::fs::create_dir_all(srv.root.join("dst")).unwrap();
+        std::fs::write(srv.root.join("src/a.txt"), b"new-a").unwrap();
+        std::fs::write(srv.root.join("src/b.txt"), b"new-b").unwrap();
+        std::fs::write(srv.root.join("dst/a.txt"), b"old-a").unwrap();
+        std::fs::write(srv.root.join("dst/b.txt"), b"old-b").unwrap();
+
+        let t = srv.connect(&temp_root("trustSELSFTP")).await;
+        let req = CopyRequest {
+            src_target: "host-a".into(),
+            src_user: Some("fakeuser".into()),
+            src_dir: "/src".into(),
+            dst_target: "host-a".into(),
+            dst_user: Some("fakeuser".into()),
+            dst_dir: "/dst".into(),
+            names: vec!["a.txt".into(), "b.txt".into()],
+            replace: true,
+            replace_names: Some(vec!["a.txt".into()]),
+        };
+        let side = Side::Remote {
+            transport: &t,
+            windows: false,
+        };
+        let (emit, _p) = collector();
+        let err = transfer::run_copy(&req, &side, &side, CancellationToken::new(), emit)
+            .await
+            .expect_err("unconfirmed sibling b.txt must collide");
+        assert_eq!(err.kind, ErrorKind::Exists);
+        assert_eq!(err.names.as_deref(), Some(&["b.txt".to_string()][..]));
+        assert_eq!(err.destination_changed, Some(true));
+        assert_eq!(std::fs::read(srv.root.join("dst/a.txt")).unwrap(), b"new-a");
+        assert_eq!(std::fs::read(srv.root.join("dst/b.txt")).unwrap(), b"old-b");
+        assert!(stage_leftovers(&srv.root.join("dst")).is_empty());
+        Box::new(t).close().await.unwrap();
+    }
+
+    /// Finding #2 (P0, Option 1A) + #32 (P2): Two-pass exec-agent selective
+    /// replace runs confirmed `replace_names` in Pass 1 (`replace = true`) and
+    /// remaining names in Pass 2 (`replace = false`). When Pass 2 collides on
+    /// an unconfirmed sibling, Pass 1's replacement stays, the unconfirmed
+    /// sibling is untouched, and `destination_changed` is `Some(true)`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn selective_replace_agent_two_pass_protects_siblings_and_retains_changed_flag() {
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("sel-agent-src"))).await;
+        std::fs::write(srv.root.join("a.txt"), b"new-a").unwrap();
+        std::fs::write(srv.root.join("b.txt"), b"new-b").unwrap();
+        std::fs::write(srv.root.join("c.txt"), b"new-c").unwrap();
+        let dst = temp_root("sel-agent-dst");
+        std::fs::write(dst.join("a.txt"), b"old-a").unwrap();
+        std::fs::write(dst.join("b.txt"), b"old-b").unwrap();
+
+        let t = srv.connect(&temp_root("trustSELAGENT")).await;
+        let exec_opens = Arc::new(AtomicU64::new(0));
+        let wrapper = ExecCapable {
+            inner: &t,
+            cap: crate::browser::agent::AgentCap::PerlExec,
+            exec_opens: Arc::clone(&exec_opens),
+            cancel: None,
+            shim: None,
+        };
+
+        // Case 1: Mixed batch where Pass 1 replaces `a.txt` and Pass 2
+        // collides on unconfirmed `b.txt` while placing `c.txt`.
+        let req = CopyRequest {
+            src_target: "host-a".into(),
+            src_user: Some("fakeuser".into()),
+            src_dir: "/".into(),
+            dst_target: "host-b".into(),
+            dst_user: Some("fakeuser".into()),
+            dst_dir: dst.to_str().unwrap().into(),
+            names: vec!["a.txt".into(), "b.txt".into(), "c.txt".into()],
+            replace: true,
+            replace_names: Some(vec!["a.txt".into()]),
+        };
+        let (emit, _p) = collector();
+        let err = transfer::run_copy(
+            &req,
+            &Side::Remote {
+                transport: &t,
+                windows: false,
+            },
+            &Side::Remote {
+                transport: &wrapper,
+                windows: false,
+            },
+            CancellationToken::new(),
+            emit,
+        )
+        .await
+        .expect_err("Pass 2 must refuse unconfirmed sibling b.txt");
+        assert_eq!(err.kind, ErrorKind::Exists);
+        assert_eq!(err.names.as_deref(), Some(&["b.txt".to_string()][..]));
+        assert_eq!(
+            err.destination_changed,
+            Some(true),
+            "Pass 1 placed a.txt so destination_changed must stay true even when Pass 2 fails"
+        );
+        assert!(
+            exec_opens.load(Ordering::SeqCst) >= 2,
+            "two-pass selective agent copy must execute Pass 1 and Pass 2 separately"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("a.txt")).unwrap(),
+            b"new-a",
+            "Pass 1 replaced confirmed a.txt"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("b.txt")).unwrap(),
+            b"old-b",
+            "Pass 2 kept unconfirmed b.txt untouched"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("c.txt")).unwrap(),
+            b"new-c",
+            "Pass 2 placed non-colliding c.txt"
+        );
+        assert!(stage_leftovers(&dst).is_empty());
+
+        // Case 2: Mixed batch where Pass 2 has no collisions succeeds cleanly.
+        std::fs::remove_file(dst.join("c.txt")).unwrap();
+        let ok_req = CopyRequest {
+            names: vec!["a.txt".into(), "c.txt".into()],
+            replace: true,
+            replace_names: Some(vec!["a.txt".into()]),
+            ..req
+        };
+        let (emit2, _p2) = collector();
+        transfer::run_copy(
+            &ok_req,
+            &Side::Remote {
+                transport: &t,
+                windows: false,
+            },
+            &Side::Remote {
+                transport: &wrapper,
+                windows: false,
+            },
+            CancellationToken::new(),
+            emit2,
+        )
+        .await
+        .expect("mixed two-pass selective agent copy without Pass 2 collisions succeeds");
+        assert_eq!(std::fs::read(dst.join("c.txt")).unwrap(), b"new-c");
+
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dst);
     }
 }

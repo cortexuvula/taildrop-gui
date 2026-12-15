@@ -141,13 +141,22 @@ async function expectPanesLoaded() {
 async function pickMachine(paneId: "left" | "right", machineName: string) {
   const pane = screen.getByTestId(`pane-${paneId}`);
   fireEvent.mouseDown(pane);
-  fireEvent.click(within(pane).getByRole("button", { name: /This computer|peer-/i }));
-  const menu = await within(pane).findByRole("listbox", { name: /Choose machine/i });
+  const trigger = within(pane).getByRole("button", { name: /This computer|peer-/i });
+  fireEvent.click(trigger);
+  const menu = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>(`.machine-menu[data-pane-id="${paneId}"]`);
+    expect(el).toBeTruthy();
+    return el!;
+  });
   fireEvent.click(within(menu).getByText(machineName));
 }
 
-function focusPane(paneId: "left" | "right") {
-  fireEvent.mouseDown(screen.getByTestId(`pane-${paneId}`));
+function focusPane(paneId: "left" | "right"): HTMLElement {
+  const pane = screen.getByTestId(`pane-${paneId}`);
+  const list = pane.querySelector<HTMLElement>(".pane-list") ?? pane;
+  fireEvent.mouseDown(pane);
+  list.focus();
+  return list;
 }
 
 function optionsIn(paneId: "left" | "right"): HTMLElement[] {
@@ -169,9 +178,9 @@ describe("M2a: remote→remote copy", () => {
     await within(screen.getByTestId("pane-right")).findByText("dest.txt");
 
     // Select r.txt in the source pane and copy.
-    focusPane("left");
+    const leftList = focusPane("left");
     fireEvent.click(within(screen.getByTestId("pane-left")).getByText("r.txt"));
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "c" });
+    fireEvent.keyDown(leftList, { key: "c" });
 
     await waitFor(() => expect(calledWith("browser_copy").length).toBe(1));
     expect(calledWith("browser_copy")[0]).toEqual({
@@ -203,8 +212,8 @@ describe("M2a: = mirror key", () => {
     await pickMachine("left", "peer-one");
     await within(screen.getByTestId("pane-left")).findByText("r.txt");
 
-    focusPane("left"); // active = left (peer1:/home/u); right is still local
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "=" });
+    const leftList = focusPane("left"); // active = left (peer1:/home/u); right is still local
+    fireEvent.keyDown(leftList, { key: "=" });
 
     // The right pane now loads peer1:/home/u — r.txt appears in BOTH panes.
     await waitFor(() => expect(screen.getAllByText("r.txt").length).toBe(2));
@@ -224,30 +233,29 @@ describe("M2a: vim navigation g/G/h/l", () => {
   it("G jumps to the bottom row, g back to the top; j/k still step", async () => {
     render(<TwoPaneView seedPeer={null} />);
     await expectPanesLoaded();
-    focusPane("left");
-    const view = screen.getByTestId("browser-view");
+    const list = focusPane("left");
 
     // Rows sort folders-first: sub, a.txt, b.txt, c.txt.
-    fireEvent.keyDown(view, { key: "G" });
+    fireEvent.keyDown(list, { key: "G" });
     await waitFor(() => {
       const opts = optionsIn("left");
       expect(opts[opts.length - 1].getAttribute("aria-selected")).toBe("true");
       expect(opts[opts.length - 1].textContent).toContain("c.txt");
     });
 
-    fireEvent.keyDown(view, { key: "k" }); // one up from the bottom
+    fireEvent.keyDown(list, { key: "k" }); // one up from the bottom
     await waitFor(() =>
       expect(optionsIn("left")[2].getAttribute("aria-selected")).toBe("true"),
     );
 
-    fireEvent.keyDown(view, { key: "g" });
+    fireEvent.keyDown(list, { key: "g" });
     await waitFor(() => {
       const opts = optionsIn("left");
       expect(opts[0].getAttribute("aria-selected")).toBe("true");
       expect(opts[0].textContent).toContain("sub");
     });
 
-    fireEvent.keyDown(view, { key: "j" }); // one down from the top
+    fireEvent.keyDown(list, { key: "j" }); // one down from the top
     await waitFor(() =>
       expect(optionsIn("left")[1].getAttribute("aria-selected")).toBe("true"),
     );
@@ -256,11 +264,10 @@ describe("M2a: vim navigation g/G/h/l", () => {
   it("l opens the folder under the cursor; h goes up to the parent", async () => {
     render(<TwoPaneView seedPeer={null} />);
     await expectPanesLoaded();
-    focusPane("left");
-    const view = screen.getByTestId("browser-view");
+    const leftList = focusPane("left");
 
     // Cursor starts on row 0 = "sub" (folders first). l opens it.
-    fireEvent.keyDown(view, { key: "l" });
+    fireEvent.keyDown(leftList, { key: "l" });
     await waitFor(() =>
       expect(
         calledWith("browser_ls").some((c) => c?.target === "local" && c?.path === "/sub"),
@@ -270,8 +277,8 @@ describe("M2a: vim navigation g/G/h/l", () => {
     // h on the right pane (peer1:/home/u) climbs to /home.
     await pickMachine("right", "peer-one");
     await within(screen.getByTestId("pane-right")).findByText("r.txt");
-    focusPane("right");
-    fireEvent.keyDown(view, { key: "h" });
+    const rightList = focusPane("right");
+    fireEvent.keyDown(rightList, { key: "h" });
     await waitFor(() =>
       expect(
         calledWith("browser_ls").some((c) => c?.target === "peer1" && c?.path === "/home"),
@@ -297,8 +304,8 @@ const KEY_LABELS: Record<string, string> = {
   Delete: "Del",
 };
 
-/** Keys handled BEFORE the switch (Tab / Escape cascade / Ctrl combos). */
-const PRE_SWITCH_LABELS = ["Tab", "Esc", "Ctrl+A", "Ctrl+R", "Ctrl+H", "Ctrl+L"];
+/** Keys handled BEFORE the switch (Tab / F6 / Escape cascade / Ctrl combos). */
+const PRE_SWITCH_LABELS = ["Tab", "F6", "Esc", "Ctrl+A", "Ctrl+R", "Ctrl+H", "Ctrl+L"];
 
 function routerCaseKeys(): string[] {
   const src = routerSource;
@@ -317,7 +324,7 @@ describe("M2a: ? help overlay", () => {
   it("opens on ?, closes on Esc", async () => {
     render(<TwoPaneView seedPeer={null} />);
     await expectPanesLoaded();
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "?" });
+    fireEvent.keyDown(focusPane("left"), { key: "?" });
     const dialog = await screen.findByTestId("help-dialog");
     expect(within(dialog).getByRole("heading", { name: /Keyboard shortcuts/i })).toBeTruthy();
     fireEvent.keyDown(document, { key: "Escape" });
@@ -327,14 +334,14 @@ describe("M2a: ? help overlay", () => {
   it("also opens on F1", async () => {
     render(<TwoPaneView seedPeer={null} />);
     await expectPanesLoaded();
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "F1" });
+    fireEvent.keyDown(focusPane("left"), { key: "F1" });
     expect(await screen.findByTestId("help-dialog")).toBeTruthy();
   });
 
   it("lists EXACTLY the keys the router implements (truthfulness pin)", async () => {
     render(<TwoPaneView seedPeer={null} />);
     await expectPanesLoaded();
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "?" });
+    fireEvent.keyDown(focusPane("left"), { key: "?" });
     const dialog = await screen.findByTestId("help-dialog");
 
     // Every <kbd> cell, split on " / " into individual key tokens (a bare
@@ -464,9 +471,9 @@ describe("M2b S-3: same-host-two-account instant refusal", () => {
     await within(screen.getByTestId("pane-right")).findByText("z.txt");
 
     // Select in the left pane and copy → instant refusal, never enqueued.
-    focusPane("left");
+    const leftList = focusPane("left");
     fireEvent.click(within(screen.getByTestId("pane-left")).getByText("r.txt"));
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "c" });
+    fireEvent.keyDown(leftList, { key: "c" });
 
     const status = await screen.findByRole("status");
     await waitFor(() =>

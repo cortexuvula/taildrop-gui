@@ -11,6 +11,13 @@ export type UpdateStatus =
   | "ready"
   | "error";
 
+export type UpdateErrorStep = "check" | "download" | "install";
+
+export interface UpdateCheckResult {
+  status: UpdateStatus;
+  error?: string;
+}
+
 export interface UseUpdaterApi {
   status: UpdateStatus;
   version?: string;
@@ -18,7 +25,8 @@ export interface UseUpdaterApi {
   body?: string;
   progress?: number;
   error?: string;
-  check: () => Promise<UpdateStatus>;
+  errorStep?: UpdateErrorStep;
+  check: () => Promise<UpdateCheckResult>;
   download: () => Promise<void>;
   install: () => Promise<void>;
   dismiss: () => void;
@@ -31,14 +39,19 @@ export function useUpdater(): UseUpdaterApi {
   const [body, setBody] = useState<string | undefined>();
   const [progress, setProgress] = useState<number | undefined>();
   const [error, setError] = useState<string | undefined>();
+  const [errorStep, setErrorStep] = useState<UpdateErrorStep | undefined>();
+  const errorRef = useRef<string | undefined>(undefined);
+  const errorStepRef = useRef<UpdateErrorStep | undefined>(undefined);
+  const setFailure = useCallback((detail?: string, step?: UpdateErrorStep) => {
+    errorRef.current = detail;
+    errorStepRef.current = step;
+    setError(detail);
+    setErrorStep(step);
+  }, []);
 
-  // Mirror of `status` readable from stable callbacks. Without this, `check`
-  // would close over the initial "idle" forever (its deps are intentionally
-  // empty) and report stale results to callers.
+  // Update this mirror synchronously so stable callbacks see pending work
+  // before React has committed the next render.
   const statusRef = useRef<UpdateStatus>(status);
-  useEffect(() => {
-    statusRef.current = status;
-  }, [status]);
   const setStatusTracked = useCallback((next: UpdateStatus) => {
     statusRef.current = next;
     setStatus(next);
@@ -59,13 +72,18 @@ export function useUpdater(): UseUpdaterApi {
   // Guard against double-invocation (rapid button presses, StrictMode effects).
   const checkingRef = useRef(false);
   const downloadingRef = useRef(false);
+  const installingRef = useRef(false);
 
-  const check = useCallback(async (): Promise<UpdateStatus> => {
-    if (checkingRef.current) return statusRef.current;
+  const check = useCallback(async (): Promise<UpdateCheckResult> => {
+    // Never discard a downloaded bundle or replace an update being installed.
+    if (checkingRef.current || downloadingRef.current || installingRef.current ||
+        statusRef.current === "ready" || errorStepRef.current === "install") {
+      return { status: statusRef.current, error: errorRef.current };
+    }
     checkingRef.current = true;
     setStatusTracked("checking");
-    setError(undefined);
-    let result: UpdateStatus = "idle";
+    setFailure();
+    let result: UpdateCheckResult = { status: "idle" };
     try {
       const update = await checkForUpdate();
       if (update) {
@@ -74,34 +92,36 @@ export function useUpdater(): UseUpdaterApi {
         setDate(update.date);
         setBody(update.body);
         setStatusTracked("available");
-        result = "available";
+        result = { status: "available" };
       } else {
         updateRef.current = null;
         setVersion(undefined);
         setDate(undefined);
         setBody(undefined);
         setStatusTracked("idle");
-        result = "idle";
+        result = { status: "idle" };
       }
     } catch (e) {
       updateRef.current = null;
-      setError(toErrorMsg(e));
+      const detail = toErrorMsg(e);
+      setFailure(detail, "check");
       setStatusTracked("error");
-      result = "error";
+      result = { status: "error", error: detail };
     } finally {
       checkingRef.current = false;
     }
     return result;
-  }, [setStatusTracked]);
+  }, [setFailure, setStatusTracked]);
 
   const download = useCallback(async () => {
-    if (downloadingRef.current) return;
+    if (checkingRef.current || downloadingRef.current || installingRef.current ||
+        statusRef.current === "ready" || errorStepRef.current === "install") return;
     const update = updateRef.current;
     if (!update) return; // no-op unless an update is available
     downloadingRef.current = true;
     setStatusTracked("downloading");
     setProgress(0);
-    setError(undefined);
+    setFailure();
     try {
       let total = 0;
       let downloaded = 0;
@@ -126,33 +146,42 @@ export function useUpdater(): UseUpdaterApi {
       if (mountedRef.current) setStatusTracked("ready");
     } catch (e) {
       if (mountedRef.current) {
-        setError(toErrorMsg(e));
+        setFailure(toErrorMsg(e), "download");
         setStatusTracked("error");
       }
     } finally {
       downloadingRef.current = false;
     }
-  }, [setStatusTracked]);
+  }, [setFailure, setStatusTracked]);
 
   const install = useCallback(async () => {
-    if (status !== "ready") return; // no-op unless downloaded
+    if (installingRef.current ||
+        (statusRef.current !== "ready" && errorStepRef.current !== "install")) return;
+    installingRef.current = true;
+    setFailure();
+    setStatusTracked("ready");
     try {
       await relaunch();
     } catch (e) {
-      setError(toErrorMsg(e));
-      setStatus("error");
+      if (mountedRef.current) {
+        setFailure(toErrorMsg(e), "install");
+        setStatusTracked("error");
+      }
+    } finally {
+      installingRef.current = false;
     }
-  }, [status]);
+  }, [setFailure, setStatusTracked]);
 
   const dismiss = useCallback(() => {
-    setStatus("idle");
+    if (checkingRef.current || downloadingRef.current || installingRef.current) return;
+    setStatusTracked("idle");
     setVersion(undefined);
     setDate(undefined);
     setBody(undefined);
     setProgress(undefined);
-    setError(undefined);
+    setFailure();
     updateRef.current = null;
-  }, []);
+  }, [setFailure, setStatusTracked]);
 
   // Auto-check on launch (once per mount). Failures are silent here — the
   // caller decides whether to surface them (auto-check: no; manual: yes).
@@ -167,6 +196,7 @@ export function useUpdater(): UseUpdaterApi {
     body,
     progress,
     error,
+    errorStep,
     check,
     download,
     install,

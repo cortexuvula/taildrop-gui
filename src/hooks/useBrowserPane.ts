@@ -22,6 +22,12 @@ import { logger } from "../lib/logger";
 
 export type SortKey = "name" | "size" | "mtime";
 
+export interface PaneEndpoint {
+  target: string;
+  path: string;
+  user: string | null;
+}
+
 /** A listing row: the ".." up-row or a wrapped entry (BrowserEntry.type is
  *  already "dir" | "file", so rows discriminate on rowKind). */
 export type PaneRow =
@@ -56,11 +62,11 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
   const [home, setHome] = useState("");
   const [entries, setEntries] = useState<BrowserEntry[]>([]);
   const [skipped, setSkipped] = useState(0);
+  const [truncated, setTruncated] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<BrowserError | null>(null);
   const [hidden, setHidden] = useState(false);
-  const [sortKey, setSortKey] = useState<SortKey>("name");
-  const [sortAsc, setSortAsc] = useState(true);
+  const [{ key: sortKey, asc: sortAsc }, setSort] = useState<{ key: SortKey; asc: boolean }>({ key: "name", asc: true });
   const [filterText, setFilterText] = useState("");
   const [cursor, setCursor] = useState(0);
   const [marks, setMarks] = useState<ReadonlySet<string>>(new Set());
@@ -75,6 +81,12 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
   const [pathEditing, setPathEditing] = useState(false);
 
   const reqSeq = useRef(0);
+  const currentNavGen = useCallback(() => reqSeq.current, []);
+  const navigating = useRef(false);
+  const backgroundBusy = useRef(false);
+  const pendingRefresh = useRef<PaneEndpoint | null>(null);
+  const drainRefresh = useRef<() => void>(() => {});
+  const [failedRequest, setFailedRequest] = useState<PaneEndpoint | null>(null);
   const mounted = useRef(true);
   const userForRef = useRef(opts.userFor);
   useEffect(() => {
@@ -89,18 +101,27 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
 
   // Live refs for keyboard handlers that must not re-subscribe per state tick.
   // Updated in an effect (not during render) to stay StrictMode/concurrent-safe.
-  const stateRef = useRef({ target, path, loadedTarget, loadedPath, loadedUser, home });
+  const stateRef = useRef({ target, path, loadedTarget, loadedPath, loadedUser, home, error, listingGeneration });
   useEffect(() => {
-    stateRef.current = { target, path, loadedTarget, loadedPath, loadedUser, home };
-  }, [target, path, loadedTarget, loadedPath, loadedUser, home]);
+    stateRef.current = { target, path, loadedTarget, loadedPath, loadedUser, home, error, listingGeneration };
+  }, [target, path, loadedTarget, loadedPath, loadedUser, home, error, listingGeneration]);
+
+  const currentListing = useCallback(() => {
+    const s = stateRef.current;
+    return !navigating.current && !s.error && !!s.loadedTarget &&
+      s.target === s.loadedTarget && s.path === s.loadedPath &&
+      s.listingGeneration === reqSeq.current;
+  }, []);
 
   const load = useCallback(
-    async (nextTarget?: string, nextPath?: string) => {
+    async (nextTarget?: string, nextPath?: string, userOverride?: string | null) => {
       const t = nextTarget ?? stateRef.current.target;
       // "" means home: the server resolves it (realpath(".") for remotes).
       const p = nextPath ?? stateRef.current.path;
       const seq = ++reqSeq.current;
-      const asUser = t === LOCAL_TARGET ? null : userForRef.current(t);
+      navigating.current = true;
+      const asUser = t === LOCAL_TARGET ? null
+        : userOverride === undefined ? userForRef.current(t) : userOverride || null;
       setLoading(true);
       try {
         const listing = await api.browserLs(t, p, asUser);
@@ -114,7 +135,9 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
         setHome(listing.home);
         setEntries(listing.entries);
         setSkipped(listing.skipped);
+        setTruncated(listing.truncated === true);
         setError(null);
+        setFailedRequest(null);
         setMarks(new Set());
         // Cursor placement for a pending selectAfterLoad (goUp selects the
         // folder we came from; mkdir/rename select the new name) happens in
@@ -126,9 +149,13 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
         const err = toBrowserError(e);
         setTarget(t);
         setError(err);
+        setFailedRequest({ target: t, path: p, user: asUser });
         logger.debug("useBrowserPane", `load ${t}:${p || "~"} failed:`, err.message);
       } finally {
-        if (mounted.current && seq === reqSeq.current) setLoading(false);
+        if (mounted.current && seq === reqSeq.current) {
+          navigating.current = false;
+          setLoading(false);
+        }
       }
     },
     [],
@@ -170,10 +197,10 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
 
   const goUp = useCallback(() => {
     const { loadedPath, loadedTarget } = stateRef.current;
-    if (paths.isRoot(loadedPath) || error) return;
+    if (!currentListing() || paths.isRoot(loadedPath) || error) return;
     setSelectAfterLoad(paths.baseName(loadedPath));
     void load(loadedTarget, paths.parentOf(loadedPath));
-  }, [error, load]);
+  }, [error, load, currentListing]);
 
   const goHome = useCallback(() => {
     void load(stateRef.current.target, stateRef.current.home || "");
@@ -181,6 +208,7 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
 
   const openEntry = useCallback(
     (entry: BrowserEntry) => {
+      if (!currentListing()) return;
       const base = stateRef.current.loadedPath || "/";
       if (entry.type === "dir") {
         setSelectAfterLoad(null);
@@ -195,7 +223,7 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
           });
       }
     },
-    [load, onNotice],
+    [load, onNotice, currentListing],
   );
 
   const activateRow = useCallback(
@@ -229,6 +257,19 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     return out;
   }, [entries, hidden, filterText, sortKey, sortAsc, loadedPath, path]);
 
+  // Only visible names may participate in an operation, including the render
+  // before the pruning effect commits. Removed marks never reappear later.
+  const visibleNames = useMemo(() => new Set(rows.flatMap((row) =>
+    row.rowKind === "entry" ? [row.entry.name] : [],
+  )), [rows]);
+  const visibleMarks = useMemo(() => new Set([...marks].filter((name) => visibleNames.has(name))), [marks, visibleNames]);
+  useEffect(() => {
+    setMarks((prev) => {
+      const next = new Set([...prev].filter((name) => visibleNames.has(name)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [visibleNames]);
+
   // Clamp the cursor when rows shrink (filter/sort/load).
   useEffect(() => {
     setCursor((c) => Math.min(c, Math.max(0, rows.length - 1)));
@@ -248,11 +289,64 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
 
   // ---- selection: marks-else-cursor (FilePane.qml:318-331) ----
   const cursorRow = rows.length > 0 ? rows[Math.min(cursor, rows.length - 1)] : null;
+  const cursorNameRef = useRef<string | null>(null);
+  useEffect(() => {
+    cursorNameRef.current = cursorRow
+      ? cursorRow.rowKind === "entry" ? cursorRow.entry.name : cursorRow.name
+      : null;
+  }, [cursorRow]);
+
+  // A completion refresh never participates in the foreground request sequence.
+  // Defer while navigating, then require the exact displayed account and folder.
+  const runBackgroundRefresh = useCallback(() => {
+    if (!mounted.current || navigating.current || backgroundBusy.current) return;
+    // The foreground promise may settle before React commits its listing.
+    if (!stateRef.current.error && stateRef.current.listingGeneration !== reqSeq.current) return;
+    const endpoint = pendingRefresh.current;
+    if (!endpoint) return;
+    pendingRefresh.current = null;
+    const matches = () => {
+      const s = stateRef.current;
+      return currentListing() && s.loadedTarget === endpoint.target &&
+        s.loadedPath === endpoint.path && (s.loadedUser ?? null) === (endpoint.user ?? null);
+    };
+    if (!matches()) return;
+    const navGen = reqSeq.current;
+    backgroundBusy.current = true;
+    void api.browserLs(endpoint.target, endpoint.path, endpoint.user).then((listing) => {
+      if (!mounted.current || navGen !== reqSeq.current || !matches()) return;
+      if (listing.path !== endpoint.path || (listing.user || null) !== endpoint.user) return;
+      const surviving = new Set(listing.entries.map((entry) => entry.name));
+      setMarks((prev) => new Set([...prev].filter((name) => surviving.has(name))));
+      setSelectAfterLoad(cursorNameRef.current);
+      setEntries(listing.entries);
+      setSkipped(listing.skipped);
+      setTruncated(listing.truncated === true);
+      setHome(listing.home);
+    }).catch((e) => {
+      if (mounted.current && navGen === reqSeq.current && matches()) {
+        onNotice?.(`Couldn't refresh folder: ${toBrowserError(e).message}`, true);
+      }
+    }).finally(() => {
+      backgroundBusy.current = false;
+      drainRefresh.current();
+    });
+  }, [currentListing, onNotice, setSelectAfterLoad]);
+
+  useEffect(() => {
+    drainRefresh.current = runBackgroundRefresh;
+    runBackgroundRefresh();
+  }, [runBackgroundRefresh, loading, target, path, loadedTarget, loadedPath, loadedUser, error, listingGeneration]);
+
+  const refreshBackground = useCallback((endpoint: PaneEndpoint) => {
+    pendingRefresh.current = endpoint;
+    drainRefresh.current();
+  }, []);
   const selection = useMemo<string[]>(() => {
-    if (marks.size > 0) return Array.from(marks);
+    if (visibleMarks.size > 0) return Array.from(visibleMarks);
     if (cursorRow && cursorRow.rowKind === "entry") return [cursorRow.entry.name];
     return [];
-  }, [marks, cursorRow]);
+  }, [visibleMarks, cursorRow]);
 
   const toggleMark = useCallback(
     (name: string) => {
@@ -295,12 +389,8 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
   );
 
   const cycleSort = useCallback(() => {
-    setSortKey((k) => {
-      if (k === "name") return "size";
-      if (k === "size") return "mtime";
-      setSortAsc((a) => !a);
-      return "name";
-    });
+    setSort(({ key, asc }) => key === "name" ? { key: "size", asc }
+      : key === "size" ? { key: "mtime", asc } : { key: "name", asc: !asc });
   }, []);
 
   /** Pane is blocked (FilePane.qml:64): fatal error kinds or a target the
@@ -336,11 +426,14 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     loadedPath,
     loadedTarget,
     loadedUser,
+    listingGeneration,
+    failedRequest,
     probe,
     probeFlavor,
     home,
     rows,
     skipped,
+    truncated,
     loading,
     error,
     blocked,
@@ -350,14 +443,17 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     filterText,
     cursor,
     cursorRow,
-    marks,
+    marks: visibleMarks,
     selection,
     selectAfterLoad,
     pathEditing,
     isLocal: target === LOCAL_TARGET,
     // actions
     load,
+    currentNavGen,
+    currentListing,
     refresh,
+    refreshBackground,
     goUp,
     goHome,
     openEntry,

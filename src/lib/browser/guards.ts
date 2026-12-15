@@ -97,6 +97,7 @@ export function sanitizeListing(v: unknown): BrowserListing | null {
     path: v.path,
     entries,
     skipped: Math.max(0, Math.trunc(v.skipped)),
+    truncated: v.truncated === true,
     user: v.user,
     home: v.home,
   };
@@ -155,6 +156,9 @@ export function sanitizeJobs(v: unknown): CopyJobSnapshot[] {
       continue;
     }
     if (j.names !== undefined && !Array.isArray(j.names)) continue;
+    if (j.destinationChanged !== undefined && !isBool(j.destinationChanged)) {
+      continue;
+    }
     out.push(j as unknown as CopyJobSnapshot);
   }
   return out;
@@ -182,6 +186,9 @@ export function sanitizeCopyEvent(v: unknown): CopyEvent | null {
     return null;
   }
   if (v.names !== undefined && !Array.isArray(v.names)) return null;
+  if (v.destinationChanged !== undefined && !isBool(v.destinationChanged)) {
+    return null;
+  }
   return v as unknown as CopyEvent;
 }
 

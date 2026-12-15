@@ -4,6 +4,7 @@ import {
   useState,
   type ButtonHTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
 } from "react";
 import type { StagingRecoveryDir } from "../types";
 import type { StagingOpErrors, StagingOps } from "../hooks/useReceipts";
@@ -25,6 +26,7 @@ interface StagingRecoveryProps {
   onDiscard: (path: string) => Promise<void>;
   onClearError: (path: string) => void;
   onClose: () => void;
+  restoreFocusFallbackRef?: RefObject<HTMLElement | null>;
 }
 
 /** Last path segment of a backend staging path (handles / and \ separators). */
@@ -59,8 +61,9 @@ export function StagingRecovery({
   onDiscard,
   onClearError,
   onClose,
+  restoreFocusFallbackRef,
 }: StagingRecoveryProps) {
-  const { overlayRef, overlayProps } = useModalWithLabel(onClose, true, "staging-recovery-title");
+  const { overlayRef, overlayProps } = useModalWithLabel(onClose, true, "staging-recovery-title", restoreFocusFallbackRef);
 
   // Only truly ephemeral dialog UI lives here. In-flight ops and their
   // errors are owned by useReceipts (props above), so closing this dialog

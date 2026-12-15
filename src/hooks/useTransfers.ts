@@ -220,6 +220,7 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
       const peerName = bridge?.peerNameFor(name) ?? "incoming";
       const record: TransferRecord = {
         id,
+        receiveId: id,
         filename: name,
         peerName,
         direction: "received",
@@ -234,10 +235,11 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
         const savedPath = await invoke<string>("accept_file", {
           name,
           saveDir: settingsRef.current.saveDirectory,
+          receiveId: id,
         });
         if (!mountedRef.current) return savedPath;
         setTransfers((prev) =>
-          prev.map((t) => (t.id === id ? { ...t, status: "success" } : t)),
+          prev.map((t) => (t.id === id ? { ...t, status: "success", savedPath } : t)),
         );
         // Refresh incoming list
         await bridge?.refreshIncoming();

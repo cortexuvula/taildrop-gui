@@ -118,9 +118,14 @@ async fn get_incoming_files(save_dir: String) -> Result<Vec<tailscale::IncomingF
 }
 
 #[tauri::command]
-async fn accept_file(name: String, save_dir: String) -> Result<String, String> {
+async fn accept_file(
+    name: String,
+    save_dir: String,
+    receive_id: Option<String>,
+) -> Result<String, String> {
     let dir = effective_save_dir(&save_dir);
-    tailscale::accept_incoming_file(&name, &dir.to_string_lossy()).await
+    tailscale::accept_incoming_file_with_id(&name, &dir.to_string_lossy(), receive_id.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -789,16 +794,102 @@ fn unix_show_in_folder_dir(canonical: &std::path::Path) -> &std::path::Path {
         .unwrap_or(canonical)
 }
 
+/// Bounded supervision grace period for Unix file-manager launchers (`open -R`
+/// on macOS, `xdg-open` on Linux). Immediate failures (missing binary, bad
+/// display/handler, rejected AppleEvent) exit quickly and are surfaced with
+/// stderr; a launcher that stays alive (e.g. a detached file manager) returns
+/// `Ok(())` once the grace window elapses (Finding #49).
+#[cfg(unix)]
+const REVEAL_SUPERVISE_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// Spawn a Unix launcher command and supervise it for up to `grace` so
+/// immediate non-zero exits surface actionable errors instead of succeeding on
+/// `spawn()`. Stderr is captured via an immediately-unlinked temp file so
+/// detached processes can never hit SIGPIPE or leak temp files.
+#[cfg(unix)]
+fn spawn_and_supervise(
+    mut cmd: std::process::Command,
+    label: &str,
+    grace: std::time::Duration,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::process::Stdio;
+
+    let err_path = std::env::temp_dir().join(format!(
+        ".taildrop-reveal-stderr-{}-{}",
+        std::process::id(),
+        timestamp_probe_tag()
+    ));
+    let mut err_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&err_path)
+        .ok();
+    let _ = std::fs::remove_file(&err_path);
+
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    if let Some(ref f) = err_file {
+        if let Ok(dup) = f.try_clone() {
+            cmd.stderr(Stdio::from(dup));
+        } else {
+            cmd.stderr(Stdio::null());
+        }
+    } else {
+        cmd.stderr(Stdio::null());
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to open {label}: {e}"))?;
+
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut detail = String::new();
+                if let Some(ref mut f) = err_file {
+                    if f.seek(SeekFrom::Start(0)).is_ok() {
+                        let mut buf = Vec::new();
+                        let _ = f.take(1024).read_to_end(&mut buf);
+                        detail = String::from_utf8_lossy(&buf).trim().to_string();
+                    }
+                }
+                let code = status
+                    .code()
+                    .map(|c| format!("exit {c}"))
+                    .unwrap_or_else(|| "terminated by signal".to_string());
+                return Err(if detail.is_empty() {
+                    format!("Failed to open {label} ({code})")
+                } else {
+                    format!("Failed to open {label} ({code}): {detail}")
+                });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                return Err(format!("Failed to monitor {label}: {e}"));
+            }
+        }
+    }
+}
+
 /// Blocking core for [`show_in_folder`].
 fn show_in_folder_blocking(path: &str) -> Result<(), String> {
     let canonical = resolve_show_in_folder_path(path)?;
 
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .args(macos_show_in_folder_args(&canonical))
-            .spawn()
-            .map_err(|e| format!("Failed to open Finder: {}", e))?;
+        let mut cmd = std::process::Command::new("open");
+        cmd.args(macos_show_in_folder_args(&canonical));
+        spawn_and_supervise(cmd, "Finder", REVEAL_SUPERVISE_GRACE)?;
     }
 
     #[cfg(target_os = "windows")]
@@ -817,10 +908,9 @@ fn show_in_folder_blocking(path: &str) -> Result<(), String> {
         // D-Bus `org.freedesktop.FileManager1` is unavailable; using the
         // canonicalized parent guarantees a non-empty absolute path.
         let parent = unix_show_in_folder_dir(&canonical);
-        std::process::Command::new("xdg-open")
-            .arg(parent)
-            .spawn()
-            .map_err(|e| format!("Failed to open file manager: {}", e))?;
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(parent);
+        spawn_and_supervise(cmd, "file manager", REVEAL_SUPERVISE_GRACE)?;
     }
 
     Ok(())
@@ -2650,5 +2740,31 @@ mod tests {
             "unexpected error message: {}",
             err
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_and_supervise_reports_immediate_failure_and_detaches_running_launcher() {
+        let grace = std::time::Duration::from_millis(200);
+        // Immediate success exits 0 within the grace window.
+        let mut ok_cmd = std::process::Command::new("/bin/sh");
+        ok_cmd.args(["-c", "exit 0"]);
+        spawn_and_supervise(ok_cmd, "test-ok", grace).expect("exit 0 must succeed");
+
+        // Immediate non-zero exit returns stderr detail instead of silent success.
+        let mut fail_cmd = std::process::Command::new("/bin/sh");
+        fail_cmd.args(["-c", "echo 'no desktop handler' >&2; exit 3"]);
+        let err = spawn_and_supervise(fail_cmd, "test-fail", grace)
+            .expect_err("non-zero exit within grace window must fail");
+        assert!(
+            err.contains("test-fail") && err.contains("no desktop handler"),
+            "error must include launcher label and stderr detail: {err}"
+        );
+
+        // Launcher still running past the bounded grace window detaches cleanly.
+        let mut slow_cmd = std::process::Command::new("/bin/sh");
+        slow_cmd.args(["-c", "sleep 0.5"]);
+        spawn_and_supervise(slow_cmd, "test-slow", grace)
+            .expect("launcher still running past grace window detaches as Ok");
     }
 }

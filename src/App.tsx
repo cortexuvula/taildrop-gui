@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useId } from "react";
 import { Sidebar } from "./components/Sidebar";
 import { DropZone } from "./components/DropZone";
 import { TransferHistory } from "./components/TransferHistory";
@@ -6,7 +6,7 @@ import { Settings } from "./components/Settings";
 import { DebugPanel } from "./components/DebugPanel";
 import { StagingRecovery } from "./components/StagingRecovery";
 import { TwoPaneView } from "./components/browser/TwoPaneView";
-import { ToastProvider, useToast } from "./components/ToastProvider";
+import { ToastProvider, useToast, type ToastAction } from "./components/ToastProvider";
 import { useTailscale, type SendErrorInfoLike } from "./hooks/useTailscale";
 import { useUpdater } from "./hooks/useUpdater";
 import { useReceipts } from "./hooks/useReceipts";
@@ -17,6 +17,14 @@ function App() {
   const toast = useToast();
   const updater = useUpdater();
   const updateToastId = useRef<string | null>(null);
+  const [manualCheckCount, setManualCheckCount] = useState(0);
+  const checkUpdates = useCallback(async () => {
+    const result = await updater.check();
+    // A fast check can settle back to the same status in one React batch.
+    // Explicit checks must still restore a notification the user dismissed.
+    setManualCheckCount((count) => count + 1);
+    return result;
+  }, [updater.check]);
 
   const onSendError = useCallback(
     (info: SendErrorInfoLike) => {
@@ -32,19 +40,28 @@ function App() {
   );
 
   // Drive a single persistent toast through the update lifecycle:
-  // available → downloading → ready. Dismissed on idle/error.
+  // available → downloading → ready, retaining a retry on failed operations.
   useEffect(() => {
     const id = updateToastId.current;
+    const upsert = (title: string, message: string, action?: ToastAction) => {
+      if (id) {
+        toast.update(id, { title, message, action });
+      } else {
+        const createdId = toast.info(title, message, {
+          durationMs: 0,
+          action,
+          onDismiss: () => {
+            if (updateToastId.current === createdId) updateToastId.current = null;
+          },
+        });
+        updateToastId.current = createdId;
+      }
+    };
     if (updater.status === "available") {
-      // Only create the toast once — avoid duplicates when the effect re-runs.
-      if (id) return;
-      updateToastId.current = toast.info(
+      upsert(
         `TailDrop ${updater.version} is available`,
         "Click to download and install the update.",
-        {
-          durationMs: 0,
-          action: { label: "Download & Install", onClick: () => void updater.download() },
-        },
+        { label: "Download & Install", onClick: () => void updater.download() },
       );
     } else if (updater.status === "downloading") {
       toast.update(id, {
@@ -53,19 +70,29 @@ function App() {
         action: undefined,
       });
     } else if (updater.status === "ready") {
-      toast.update(id, {
-        title: `Update ready — ${updater.version}`,
-        message: "Relaunch to finish installing.",
-        action: { label: "Relaunch now", onClick: () => void updater.install() },
-      });
-    } else if (updater.status === "idle" || updater.status === "error") {
+      upsert(
+        `Update ready — ${updater.version}`,
+        "Relaunch to finish installing.",
+        { label: "Relaunch now", onClick: () => void updater.install() },
+      );
+    } else if (updater.status === "error" &&
+               (id || updater.errorStep === "download" || updater.errorStep === "install")) {
+      const retry = updater.errorStep === "install" ? updater.install
+        : updater.errorStep === "download" ? updater.download : checkUpdates;
+      upsert(
+        updater.errorStep === "install" ? "Couldn't relaunch TailDrop"
+          : updater.errorStep === "download" ? "Couldn't download update" : "Couldn't check for updates",
+        updater.error ?? "Please try again.",
+        { label: "Retry", onClick: () => void retry() },
+      );
+    } else if (updater.status === "idle") {
       if (id) {
         toast.dismiss(id);
         updateToastId.current = null;
       }
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [updater.status, updater.progress, updater.version, toast]);
+  }, [updater.status, updater.progress, updater.version, updater.error, updater.errorStep,
+      checkUpdates, manualCheckCount, updater.download, updater.install, toast]);
 
   const {
     peers,
@@ -105,6 +132,7 @@ function App() {
   // Bug #5: store only the ID, derive the peer object from current peers
   // so it stays in sync when peers refresh (online/offline, IP changes, etc.)
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
+  const [seedSelectionRevision, setSeedSelectionRevision] = useState(0);
   const selectedPeer = selectedPeerId
     ? visiblePeers.find((p) => p.id === selectedPeerId) ?? null
     : null;
@@ -120,6 +148,23 @@ function App() {
   const [showDebug, setShowDebug] = useState(false);
   // Review dialog for staging recovery — opened explicitly, never auto-opened.
   const [reviewOpen, setReviewOpen] = useState(false);
+  const sendTabRef = useRef<HTMLButtonElement>(null);
+  const filesTabRef = useRef<HTMLButtonElement>(null);
+  const viewId = useId();
+  const selectView = (next: "send" | "files") => {
+    if (next === "files") setHasOpenedFiles(true);
+    setView(next);
+  };
+  const navigateTabs = (event: React.KeyboardEvent) => {
+    let next: "send" | "files";
+    if (event.key === "Home") next = "send";
+    else if (event.key === "End") next = "files";
+    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = view === "send" ? "files" : "send";
+    else return;
+    event.preventDefault();
+    selectView(next);
+    (next === "send" ? sendTabRef : filesTabRef).current?.focus();
+  };
 
   // Staging recovery state — derived, null-safe. Groups keep their distinct
   // full backend paths as identity (no collapsing of look-alike file sets).
@@ -132,40 +177,50 @@ function App() {
         peers={visiblePeers}
         totalPeerCount={peers.filter((p) => !p.is_self).length}
         selectedPeer={selectedPeer}
-        onSelectPeer={(peer) => setSelectedPeerId((prev) => (prev === peer.id ? null : peer.id))}
+        onSelectPeer={(peer) => {
+          setSelectedPeerId((prev) => (prev === peer.id ? null : peer.id));
+          setSeedSelectionRevision((revision) => revision + 1);
+        }}
         incomingCount={incomingFiles.length}
         onShowSettings={() => setShowSettings(true)}
         onShowDebug={import.meta.env.DEV ? () => setShowDebug(true) : undefined}
       />
 
       <div className={`main ${incomingFiles.length > 0 || transfers.some(t => t.status === "sending" || t.status === "receiving" || t.status === "pending") ? "has-activity" : ""}`}>
-        <div className="view-switch" role="tablist" aria-label="Main view">
+        <div className="view-switch" role="tablist" aria-label="Main view" onKeyDown={navigateTabs}>
           <button
+            ref={sendTabRef}
             type="button"
             role="tab"
+            id={`${viewId}-send-tab`}
+            aria-controls={`${viewId}-send-panel`}
+            tabIndex={view === "send" ? 0 : -1}
             aria-selected={view === "send"}
             className={view === "send" ? "active" : ""}
-            onClick={() => setView("send")}
+            onClick={() => selectView("send")}
           >
             Send
           </button>
           <button
+            ref={filesTabRef}
             type="button"
             role="tab"
+            id={`${viewId}-files-tab`}
+            aria-controls={`${viewId}-files-panel`}
+            tabIndex={view === "files" ? 0 : -1}
             aria-selected={view === "files"}
             className={view === "files" ? "active" : ""}
-            onClick={() => {
-              setHasOpenedFiles(true);
-              setView("files");
-            }}
+            onClick={() => selectView("files")}
           >
             Files
           </button>
         </div>
 
+        <div className="view-panel" role="tabpanel" id={`${viewId}-files-panel`} aria-labelledby={`${viewId}-files-tab`} hidden={view !== "files"}>
         {hasOpenedFiles && (
           <TwoPaneView
             hidden={view !== "files"}
+            seedSelectionRevision={seedSelectionRevision}
             seedPeer={
               selectedPeer
                 ? {
@@ -178,7 +233,9 @@ function App() {
             }
           />
         )}
+        </div>
 
+        <div className="view-panel" role="tabpanel" id={`${viewId}-send-panel`} aria-labelledby={`${viewId}-send-tab`} hidden={view !== "send"}>
         {view === "send" && (
         <>
         {pollError && (
@@ -193,7 +250,6 @@ function App() {
             </div>
           </div>
         )}
-
         {stagingDirCount > 0 && (
           <div className="recovery-notice" role="status">
             <span className="recovery-notice-icon" aria-hidden="true">⚠</span>
@@ -247,6 +303,9 @@ function App() {
           onShowInFolder={showInFolder}
           onRetryInbox={retryInbox}
           onRecoverStaging={recoverStaging}
+          stagingDirs={stagingDirList}
+          stagingOps={stagingOps}
+          stagingOpErrors={stagingOpErrors}
         />
 
         {reviewOpen && (
@@ -258,10 +317,12 @@ function App() {
             onDiscard={discardStaging}
             onClearError={clearStagingOpError}
             onClose={() => setReviewOpen(false)}
+            restoreFocusFallbackRef={sendTabRef}
           />
         )}
         </>
         )}
+        </div>
       </div>
 
       {showSettings && (
@@ -270,7 +331,7 @@ function App() {
           allPeers={peers}
           onUpdate={updateSettings}
           onClose={() => setShowSettings(false)}
-          updater={updater}
+          updater={{ ...updater, check: checkUpdates }}
           saveDirError={saveDirError}
         />
       )}

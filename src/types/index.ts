@@ -36,6 +36,10 @@ export interface TransferRecord {
   status: TransferStatus;
   error?: string;
   progress?: number;
+  /** Stable client-generated correlation ID passed to accept_file. */
+  receiveId?: string;
+  /** Landing path returned by accept_file on completion. */
+  savedPath?: string;
 }
 
 export interface AppSettings {
@@ -81,6 +85,8 @@ export interface TransferReceipt {
   timestamp: number;
   /** Present only when status === "failed"; describes recovery options. */
   recovery?: RecoveryInfo;
+  /** Optional client correlation ID passed to accept_file (Finding #5). */
+  receiveId?: string;
 }
 
 /**

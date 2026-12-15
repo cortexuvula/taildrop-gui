@@ -139,6 +139,27 @@ test('save-directory validation is associated with its input and keeps alert sem
   await expect(alert).toContainText('does not exist or is not writable');
   await expect(input).toHaveAttribute('aria-invalid', 'true');
   await expect(input).toHaveAttribute('aria-describedby', 'save-directory-error');
+
+  // Finding #28: keyboard focus on an invalid input keeps its error border AND
+  // displays a distinct visible focus outline/ring.
+  await page.getByRole('button', { name: 'Close settings' }).focus();
+  await page.keyboard.press('Tab');
+  await expect(input).toBeFocused();
+  const focusStyle = await input.evaluate((el) => {
+    const s = getComputedStyle(el);
+    return { outlineStyle: s.outlineStyle, outlineWidth: s.outlineWidth, boxShadow: s.boxShadow };
+  });
+  const hasVisibleFocus =
+    (focusStyle.outlineStyle !== 'none' && focusStyle.outlineWidth !== '0px') ||
+    focusStyle.boxShadow !== 'none';
+  expect(hasVisibleFocus).toBe(true);
+
+  // Finding #50: device row container itself must not advertise pointer cursor.
+  const rowCursor = await page
+    .locator('.settings-device-row')
+    .first()
+    .evaluate((el) => getComputedStyle(el).cursor);
+  expect(rowCursor).not.toBe('pointer');
 });
 
 // ------------------------------------------------------ search / empty states

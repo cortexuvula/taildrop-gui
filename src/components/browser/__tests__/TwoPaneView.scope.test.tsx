@@ -111,8 +111,10 @@ describe("dialog scope-lock (revalidation at confirm)", () => {
     await expectPanesLoaded();
 
     // Focus the RIGHT pane, open the mkdir dialog there.
+    const rightList = screen.getByTestId("pane-right").querySelector(".pane-list") as HTMLElement;
     fireEvent.mouseDown(screen.getByTestId("pane-right"));
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "n" });
+    rightList.focus();
+    fireEvent.keyDown(rightList, { key: "n" });
     await screen.findByRole("heading", { name: /New folder/i });
 
     // Retarget the right pane while the dialog is open (sidebar seed — the
@@ -137,8 +139,10 @@ describe("dialog scope-lock (revalidation at confirm)", () => {
     render(<TwoPaneView seedPeer={null} />);
     await expectPanesLoaded();
 
+    const leftList = screen.getByTestId("pane-left").querySelector(".pane-list") as HTMLElement;
     fireEvent.mouseDown(screen.getByTestId("pane-left"));
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "n" });
+    leftList.focus();
+    fireEvent.keyDown(leftList, { key: "n" });
     await screen.findByRole("heading", { name: /New folder/i });
     fireEvent.change(screen.getByPlaceholderText("Folder name"), {
       target: { value: "docs" },
@@ -159,10 +163,11 @@ describe("dialog scope-lock (revalidation at confirm)", () => {
     await expectPanesLoaded();
 
     // Select a.txt in the left pane (single click = cursor).
+    const leftList = screen.getByTestId("pane-left").querySelector(".pane-list") as HTMLElement;
     fireEvent.mouseDown(screen.getByTestId("pane-left"));
     const row = screen.getAllByText("a.txt")[0];
     fireEvent.click(row);
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "D" });
+    fireEvent.keyDown(leftList, { key: "D" });
 
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText(/Delete 1 item/i)).toBeTruthy();
@@ -182,9 +187,10 @@ describe("dialog scope-lock (revalidation at confirm)", () => {
     const view = render(<TwoPaneView seedPeer={null} />);
     await expectPanesLoaded();
 
+    const rightList = screen.getByTestId("pane-right").querySelector(".pane-list") as HTMLElement;
     fireEvent.mouseDown(screen.getByTestId("pane-right"));
     fireEvent.click(screen.getAllByText("a.txt")[1]); // right pane's row
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "D" });
+    fireEvent.keyDown(rightList, { key: "D" });
     const dialog = await screen.findByRole("dialog");
 
     view.rerender(<TwoPaneView seedPeer={seed} />);
@@ -206,7 +212,9 @@ describe("dialog scope-lock (revalidation at confirm)", () => {
   it("invalid names keep the NameDialog open with an inline problem", async () => {
     render(<TwoPaneView seedPeer={null} />);
     await expectPanesLoaded();
-    fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "n" });
+    const leftList = screen.getByTestId("pane-left").querySelector(".pane-list") as HTMLElement;
+    leftList.focus();
+    fireEvent.keyDown(leftList, { key: "n" });
     await screen.findByRole("heading", { name: /New folder/i });
     fireEvent.change(screen.getByPlaceholderText("Folder name"), {
       target: { value: "bad/name" },

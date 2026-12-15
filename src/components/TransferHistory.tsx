@@ -1,14 +1,20 @@
-import type { TransferRecord, IncomingFile, TransferReceipt } from "../types";
+import { useEffect, useRef, useState } from "react";
+import type { TransferRecord, IncomingFile, TransferReceipt, StagingRecoveryDir } from "../types";
+import type { StagingOps, StagingOpErrors } from "../hooks/useReceipts";
 import { formatTime, formatSize, shortenError, statusIcon, getStatusLabel } from "../lib/format";
+import { toErrorMsg } from "../lib/toErrorMsg";
 
 interface TransferHistoryProps {
   transfers: TransferRecord[];
   incomingFiles: IncomingFile[];
   receipts: TransferReceipt[];
   onAcceptFile: (name: string) => void;
-  onShowInFolder?: (path: string) => void;
-  onRetryInbox?: (name: string) => void;
-  onRecoverStaging?: (path: string) => void;
+  onShowInFolder?: (path: string) => void | Promise<void>;
+  onRetryInbox?: (name: string) => void | Promise<void>;
+  onRecoverStaging?: (path: string) => void | Promise<void>;
+  stagingDirs?: StagingRecoveryDir[];
+  stagingOps?: StagingOps;
+  stagingOpErrors?: StagingOpErrors;
 }
 
 export function TransferHistory({
@@ -19,10 +25,57 @@ export function TransferHistory({
   onShowInFolder,
   onRetryInbox,
   onRecoverStaging,
+  stagingDirs = [],
+  stagingOps = {},
+  stagingOpErrors = {},
 }: TransferHistoryProps) {
-  // Combine transfers and receipts, sorted by timestamp descending
+  const inFlightRef = useRef(new Set<string>());
+  const mountedRef = useRef(true);
+  const [pending, setPending] = useState<Record<string, boolean>>({});
+  const [actionErrors, setActionErrors] = useState<Record<string, string | undefined>>({});
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const runAction = async (id: string, action: () => void | Promise<void>) => {
+    if (inFlightRef.current.has(id)) return;
+    inFlightRef.current.add(id);
+    setPending((prev) => ({ ...prev, [id]: true }));
+    setActionErrors((prev) => ({ ...prev, [id]: undefined }));
+    try {
+      await action();
+    } catch (e) {
+      if (mountedRef.current) setActionErrors((prev) => ({ ...prev, [id]: toErrorMsg(e) }));
+    } finally {
+      inFlightRef.current.delete(id);
+      if (mountedRef.current) setPending((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  // Reserve identity matches first, then consume legacy path matches one-to-one.
+  // Filenames cannot identify a receive: collisions and repeated names are valid.
+  const matchedTransfers = new Set<string>();
+  const matchedReceipts = new Set<string>();
+  const completedReceives = transfers.filter((t) =>
+    t.direction === "received" && (t.status === "success" || t.status === "error"),
+  );
+  for (const t of completedReceives) {
+    const receipt = t.receiveId && receipts.find((r) => !matchedReceipts.has(r.id) && r.receiveId === t.receiveId);
+    if (receipt) {
+      matchedTransfers.add(t.id);
+      matchedReceipts.add(receipt.id);
+    }
+  }
+  for (const t of completedReceives) {
+    if (matchedTransfers.has(t.id) || !t.savedPath) continue;
+    const receipt = receipts.find((r) => !r.receiveId && !matchedReceipts.has(r.id) && r.savedPath === t.savedPath);
+    if (receipt) {
+      matchedTransfers.add(t.id);
+      matchedReceipts.add(receipt.id);
+    }
+  }
   const allItems = [
-    ...transfers.map((t) => ({ ...t, type: "transfer" as const })),
+    ...transfers.filter((t) => !matchedTransfers.has(t.id)).map((t) => ({ ...t, type: "transfer" as const })),
     ...receipts.map((r) => ({ ...r, type: "receipt" as const })),
   ].sort((a, b) => b.timestamp - a.timestamp);
 
@@ -38,7 +91,7 @@ export function TransferHistory({
           {incomingFiles.map((file) => (
             <div key={file.name} className="incoming-item">
               <div className="incoming-info">
-                <span className="incoming-name">{file.name}</span>
+                <span className="incoming-name" style={{ whiteSpace: "normal", overflowWrap: "anywhere", overflow: "visible" }}>{file.name}</span>
                 <span className="incoming-size">{formatSize(file.size)}</span>
               </div>
               <button
@@ -61,7 +114,7 @@ export function TransferHistory({
           if (item.type === "transfer") {
             const t = item;
             return (
-              <div key={t.id} className={`transfer-item ${t.status}`}>
+              <div key={`transfer-${t.id}`} className={`transfer-item ${t.status}`}>
                 <span className={`transfer-status ${t.status}`}>
                   {statusIcon(t.status)}
                 </span>
@@ -84,9 +137,12 @@ export function TransferHistory({
             const icon = r.status === "saved" ? "✓" : r.status === "failed" ? "✗" : "⚠";
             const label = r.status === "saved" ? "Saved" : r.status === "failed" ? "Failed" : "Salvaged";
             const sender = r.peerName && r.peerName !== "incoming" ? r.peerName : "Sender unavailable";
+            const stagingPath = r.recovery?.kind === "staging" ? r.recovery.stagingPath : undefined;
+            const stagingBusy = stagingPath ? stagingOps[stagingPath] : undefined;
+            const actionError = actionErrors[r.id] ?? (stagingPath ? stagingOpErrors[stagingPath] : undefined);
 
             return (
-              <div key={r.id} className={`transfer-item ${statusClass}`}>
+              <div key={`receipt-${r.id}`} className={`transfer-item ${statusClass}`}>
                 <span className={`transfer-status ${statusClass}`}>{icon}</span>
                 <div className="transfer-info">
                   <div className="transfer-filename">{r.savedName}</div>
@@ -96,7 +152,9 @@ export function TransferHistory({
                   {r.status === "saved" && onShowInFolder && (
                     <button
                       className="btn-link btn-show-folder"
-                      onClick={() => onShowInFolder(r.savedPath)}
+                      onClick={() => { void runAction(r.id, () => onShowInFolder(r.savedPath)); }}
+                      disabled={pending[r.id]}
+                      aria-busy={pending[r.id] || undefined}
                       aria-label={`Show ${r.savedName} in folder`}
                     >
                       Show in folder
@@ -115,26 +173,31 @@ export function TransferHistory({
                       {r.recovery.kind === "inbox" && onRetryInbox && (
                         <button
                           className="btn-retry"
-                          onClick={() => onRetryInbox(r.filename)}
+                          onClick={() => { void runAction(r.id, () => onRetryInbox(r.filename)); }}
+                          disabled={pending[r.id]}
+                          aria-busy={pending[r.id] || undefined}
                           aria-label={`Retry ${r.filename}`}
                         >
                           Retry from inbox
                         </button>
                       )}
-                      {r.recovery.kind === "staging" && onRecoverStaging && (() => {
+                      {r.recovery.kind === "staging" && onRecoverStaging && stagingDirs.some((dir) => dir.path === stagingPath) && (() => {
                         const rec = r.recovery;
                         return rec && rec.kind === "staging" ? (
                           <button
                             className="btn-recover"
-                            onClick={() => onRecoverStaging(rec.stagingPath)}
+                            onClick={() => { void runAction(r.id, () => onRecoverStaging(rec.stagingPath)); }}
+                            disabled={pending[r.id] || stagingBusy !== undefined}
+                            aria-busy={pending[r.id] || stagingBusy !== undefined || undefined}
                             aria-label={`Recover ${r.filename} from staging`}
                           >
-                            Recover from staging
+                            {stagingBusy === "recovering" ? "Recovering…" : stagingBusy === "discarding" ? "Discarding…" : "Recover from staging"}
                           </button>
                         ) : null;
                       })()}
                     </div>
                   )}
+                  {actionError && <div className="transfer-error" role="alert">{actionError}</div>}
                 </div>
               </div>
             );

@@ -33,7 +33,11 @@ export function useBrowserHosts() {
   const [peers, setPeers] = useState<BrowserPeer[]>([]);
   const [config, setConfig] = useState<BrowserConfig>({ hosts: {}, last: "" });
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+  const [configError, setConfigError] = useState<string | null>(null);
+  const refreshSeq = useRef(0);
+  const configVersion = useRef(0);
+  const pendingMutations = useRef(0);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -44,19 +48,29 @@ export function useBrowserHosts() {
   }, []);
 
   const refresh = useCallback(async () => {
-    try {
-      const [p, c] = await Promise.all([api.browserPeers(), api.browserConfig()]);
-      if (!mounted.current) return;
-      setPeers(p);
-      setConfig(c);
-      setError(null);
-    } catch (e) {
-      if (!mounted.current) return;
-      setError(toBrowserError(e).message);
-      logger.debug("useBrowserHosts", "refresh failed:", e);
-    } finally {
-      if (mounted.current) setLoading(false);
-    }
+    const seq = ++refreshSeq.current;
+    const version = configVersion.current;
+    // A slow or failed config read must never hide a successful discovery.
+    await Promise.all([
+      api.browserPeers().then((peers) => {
+        if (!mounted.current || seq !== refreshSeq.current) return;
+        setPeers(peers);
+        setDiscoveryError(null);
+      }).catch((e) => {
+        if (mounted.current && seq === refreshSeq.current) setDiscoveryError(toBrowserError(e).message);
+      }),
+      api.browserConfig().then((config) => {
+        if (!mounted.current || seq !== refreshSeq.current ||
+            version !== configVersion.current || pendingMutations.current > 0) return;
+        setConfig(config);
+        setConfigError(null);
+      }).catch((e) => {
+        if (mounted.current && seq === refreshSeq.current && version === configVersion.current) {
+          setConfigError(toBrowserError(e).message);
+        }
+      }),
+    ]);
+    if (mounted.current && seq === refreshSeq.current) setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -89,6 +103,8 @@ export function useBrowserHosts() {
 
   const setUser = useCallback(
     async (host: string, user: string | null) => {
+      ++configVersion.current;
+      ++pendingMutations.current;
       try {
         await api.browserSetUser(host, user);
         if (!mounted.current) return;
@@ -98,19 +114,29 @@ export function useBrowserHosts() {
           else hosts[host] = { user };
           return { ...prev, hosts };
         });
+        setConfigError(null);
       } catch (e) {
         logger.warn("useBrowserHosts", "setUser failed:", toBrowserError(e).message);
         throw toBrowserError(e);
+      } finally {
+        ++configVersion.current;
+        --pendingMutations.current;
       }
     },
     [],
   );
 
   const setLast = useCallback(async (host: string) => {
+    ++configVersion.current;
+    ++pendingMutations.current;
     try {
       await api.browserSetLast(host);
+      if (mounted.current) setConfig((prev) => ({ ...prev, last: host }));
     } catch (e) {
       logger.debug("useBrowserHosts", "setLast failed:", e);
+    } finally {
+      ++configVersion.current;
+      --pendingMutations.current;
     }
   }, []);
 
@@ -123,7 +149,8 @@ export function useBrowserHosts() {
     setUser,
     setLast,
     loading,
-    error,
+    error: discoveryError ?? configError,
+    discoveryError,
     refresh,
   };
 }

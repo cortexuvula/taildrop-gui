@@ -79,6 +79,7 @@ export function NameDialog({
         <input
           ref={inputRef}
           type="text"
+          aria-label={title}
           value={value}
           placeholder={placeholder}
           onChange={(e) => {
@@ -133,6 +134,7 @@ export function ConfirmDialog({
   onClose,
 }: ConfirmDialogProps) {
   const headingId = useId();
+  const bodyId = useId();
   const { overlayRef, overlayProps } = useModalWithLabel(onClose, true, headingId);
 
   const handleKey = (e: React.KeyboardEvent) => {
@@ -151,6 +153,7 @@ export function ConfirmDialog({
       className="browser-overlay"
       ref={overlayRef}
       {...overlayProps}
+      aria-describedby={bodyId}
       onClick={onClose}
       onKeyDown={handleKey}
     >
@@ -159,7 +162,7 @@ export function ConfirmDialog({
         onClick={(e) => e.stopPropagation()}
       >
         <h2 id={headingId}>{title}</h2>
-        <p className="browser-dialog-body">{body}</p>
+        <p id={bodyId} className="browser-dialog-body">{body}</p>
         {danger && <p className="browser-dialog-hint">Press y to confirm, n to cancel.</p>}
         <div className="browser-dialog-buttons">
           <button type="button" onClick={onClose}>
@@ -197,7 +200,8 @@ const HELP_GROUPS: Array<{ title: string; rows: Array<[string, string]> }> = [
       ["Enter / l / →", "Open the folder or file"],
       ["Backspace / h / ←", "Up to the parent folder"],
       ["~", "Go to the home folder"],
-      ["Tab", "Switch between the panes"],
+      ["Tab", "Move to the next control"],
+      ["F6", "Switch and focus the other pane"],
     ],
   },
   {
@@ -293,7 +297,18 @@ export function KnownHostsDialog({ onClose }: { onClose: () => void }) {
   const { overlayRef, overlayProps } = useModalWithLabel(onClose, true, headingId);
   const [pins, setPins] = useState<KnownHostPin[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+  const pendingRef = useRef(new Set<string>());
+  const forgetRefs = useRef(new Map<string, HTMLButtonElement>());
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  const focusAdjacent = (key: string) => {
+    const keys = (pins ?? []).map((pin) => `${pin.host}|${pin.flavor}`);
+    const index = keys.indexOf(key);
+    const available = [...keys.slice(index + 1), ...keys.slice(0, index).reverse()]
+      .find((candidate) => !pendingRef.current.has(candidate) && forgetRefs.current.has(candidate));
+    (available ? forgetRefs.current.get(available) : closeRef.current)?.focus();
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -312,17 +327,24 @@ export function KnownHostsDialog({ onClose }: { onClose: () => void }) {
 
   const forget = (pin: KnownHostPin) => {
     const key = `${pin.host}|${pin.flavor}`;
-    setBusy(key);
+    if (pendingRef.current.has(key)) return;
+    pendingRef.current.add(key);
+    if (document.activeElement === forgetRefs.current.get(key)) focusAdjacent(key);
+    setBusy(new Set(pendingRef.current));
     setError(null);
     api
       .browserForgetHostKey(pin.host, pin.flavor)
       .then(() => {
+        if (document.activeElement === forgetRefs.current.get(key)) focusAdjacent(key);
         setPins((prev) =>
           (prev ?? []).filter((p) => !(p.host === pin.host && p.flavor === pin.flavor)),
         );
       })
       .catch((e) => setError(toBrowserError(e).message))
-      .finally(() => setBusy(null));
+      .finally(() => {
+        pendingRef.current.delete(key);
+        setBusy(new Set(pendingRef.current));
+      });
   };
 
   return (
@@ -360,18 +382,23 @@ export function KnownHostsDialog({ onClose }: { onClose: () => void }) {
                 <button
                   type="button"
                   className="known-host-forget"
+                  ref={(button) => {
+                    const key = `${p.host}|${p.flavor}`;
+                    if (button) forgetRefs.current.set(key, button);
+                    else forgetRefs.current.delete(key);
+                  }}
                   aria-label={`Forget the ${FLAVOR_LABELS[p.flavor]} key for ${p.host}`}
-                  disabled={busy === `${p.host}|${p.flavor}`}
+                  disabled={busy.has(`${p.host}|${p.flavor}`)}
                   onClick={() => forget(p)}
                 >
-                  {busy === `${p.host}|${p.flavor}` ? "Forgetting…" : "Forget"}
+                  {busy.has(`${p.host}|${p.flavor}`) ? "Forgetting…" : "Forget"}
                 </button>
               </li>
             ))}
           </ul>
         )}
         <div className="browser-dialog-buttons">
-          <button type="button" className="btn-primary" onClick={onClose}>
+          <button ref={closeRef} type="button" className="btn-primary" onClick={onClose}>
             Close
           </button>
         </div>

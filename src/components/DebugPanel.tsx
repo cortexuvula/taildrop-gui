@@ -1,10 +1,11 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import type { Peer } from "../types";
 import { useDebugLogs } from "../hooks/useDebugLogs";
 import { useModalWithLabel } from "../hooks/useModal";
 import { clearFrontendLogs } from "../lib/logger";
+import { toErrorMsg } from "../lib/toErrorMsg";
 
 interface DebugPanelProps {
   peers: Peer[];
@@ -16,6 +17,8 @@ export function DebugPanel({ peers, onClose }: DebugPanelProps) {
   const [copiedLogs, setCopiedLogs] = useState(false);
   const [appVersion, setAppVersion] = useState("");
   const [envInfo, setEnvInfo] = useState("");
+  const [copyFailure, setCopyFailure] = useState<{ kind: string; text: string; error: string } | null>(null);
+  const copyTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const logs = useDebugLogs(true);
   const { overlayRef, overlayProps } = useModalWithLabel(onClose, true, "debug-heading");
 
@@ -25,6 +28,10 @@ export function DebugPanel({ peers, onClose }: DebugPanelProps) {
 
   useEffect(() => {
     invoke<string>("get_env_info").then(setEnvInfo).catch(() => setEnvInfo(""));
+  }, []);
+
+  useEffect(() => () => {
+    copyTimersRef.current.forEach(clearTimeout);
   }, []);
 
   const debugData = {
@@ -46,18 +53,27 @@ export function DebugPanel({ peers, onClose }: DebugPanelProps) {
 
   const jsonText = JSON.stringify(debugData, null, 2);
 
+  const copyText = async (text: string, kind: "JSON" | "logs") => {
+    const setSuccess = kind === "JSON" ? setCopied : setCopiedLogs;
+    setSuccess(false);
+    setCopyFailure(null);
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard access is unavailable");
+      await navigator.clipboard.writeText(text);
+      setSuccess(true);
+      copyTimersRef.current.push(setTimeout(() => setSuccess(false), 2000));
+    } catch (e) {
+      setCopyFailure({ kind, text, error: toErrorMsg(e) });
+    }
+  };
+
   const handleCopy = () => {
     const withTimestamp = JSON.stringify(
       { timestamp: new Date().toISOString(), ...debugData },
       null,
       2,
     );
-    navigator.clipboard.writeText(withTimestamp).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    }).catch(() => {
-      setCopied(false);
-    });
+    void copyText(withTimestamp, "JSON");
   };
 
   const logsText = logs
@@ -69,12 +85,7 @@ export function DebugPanel({ peers, onClose }: DebugPanelProps) {
 
   const handleCopyLogs = () => {
     const header = `TailDrop v${appVersion} | ${envInfo}\nCaptured: ${new Date().toISOString()}\n${"=".repeat(60)}\n`;
-    navigator.clipboard.writeText(header + logsText).then(() => {
-      setCopiedLogs(true);
-      window.setTimeout(() => setCopiedLogs(false), 2000);
-    }).catch(() => {
-      setCopiedLogs(false);
-    });
+    void copyText(header + logsText, "logs");
   };
 
   const handleClearFe = () => {
@@ -90,14 +101,32 @@ export function DebugPanel({ peers, onClose }: DebugPanelProps) {
         <div className="settings-header">
           <h2 id="debug-heading">🔍 Debug — Peer List</h2>
           <div className="debug-header-actions">
-            <button className="icon-btn" onClick={handleCopy} title="Copy JSON">
+            <button className="icon-btn" onClick={handleCopy} title="Copy JSON" aria-label="Copy JSON">
               {copied ? "✓" : "📋"}
             </button>
-            <button className="icon-btn" onClick={onClose}>
+            <button className="icon-btn" onClick={onClose} aria-label="Close debug panel">
               ✕
             </button>
           </div>
         </div>
+
+        {copyFailure && (
+          <div className="settings-section">
+            <p className="settings-field-error" role="alert">
+              Couldn't copy {copyFailure.kind}: {copyFailure.error}
+            </p>
+            <label className="settings-label" htmlFor="debug-copy-fallback">Select and copy the text manually</label>
+            <textarea
+              id="debug-copy-fallback"
+              className="debug-copy-fallback"
+              aria-label={`${copyFailure.kind} manual copy`}
+              value={copyFailure.text}
+              readOnly
+              rows={6}
+              onFocus={(event) => event.currentTarget.select()}
+            />
+          </div>
+        )}
 
         <div className="settings-section">
           <label className="settings-label">Environment</label>
@@ -141,7 +170,8 @@ export function DebugPanel({ peers, onClose }: DebugPanelProps) {
                   </td>
                   <td className="debug-td muted">{p.os}</td>
                   <td className="debug-td">
-                    <span className={p.online ? "debug-online-dot" : "debug-offline-dot"}>
+                    <span className={p.online ? "debug-online-dot" : "debug-offline-dot"}
+                      role="img" aria-label={p.online ? "Online" : "Offline"}>
                       {p.online ? "●" : "○"}
                     </span>
                   </td>
@@ -159,7 +189,7 @@ export function DebugPanel({ peers, onClose }: DebugPanelProps) {
         </div>
 
         <div className="settings-section">
-          <label className="settings-label">
+          <div className="settings-label">
             Logs ({logs.length})
             <span className="debug-header-actions">
               <button className="btn-secondary" onClick={handleClearFe}>
@@ -169,7 +199,7 @@ export function DebugPanel({ peers, onClose }: DebugPanelProps) {
                 {copiedLogs ? "✓ Copied" : "📋 Copy logs"}
               </button>
             </span>
-          </label>
+          </div>
           <pre className="debug-logs">{logsText}</pre>
         </div>
       </div>

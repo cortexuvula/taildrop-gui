@@ -794,6 +794,15 @@ impl CopySink for RemoteSink<'_> {
         top_names: &[String],
         replace: bool,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+        self.place_selective(top_names, replace, None).await
+    }
+
+    async fn place_selective(
+        &mut self,
+        top_names: &[String],
+        replace: bool,
+        replace_allow: Option<&[String]>,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
         // Close any open staged dir levels first (applies their attrs).
         while self.stack.len() > 1 {
             self.pop().await?;
@@ -801,6 +810,8 @@ impl CopySink for RemoteSink<'_> {
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
         for name in top_names {
+            let item_replace =
+                replace && replace_allow.is_none_or(|allow| allow.iter().any(|a| a == name));
             let dst_path = join_remote(&self.dst_dir, name);
             let staged = match self.t.lstat(&self.staged(name)).await? {
                 Some(st) => st,
@@ -823,7 +834,7 @@ impl CopySink for RemoteSink<'_> {
                     .await?;
                 }
                 Some(existing) => {
-                    if !replace {
+                    if !item_replace {
                         conflicts.push(name.clone());
                     } else {
                         self.place_replace(name, &dst_path, &existing, &mut errors, &mut conflicts)

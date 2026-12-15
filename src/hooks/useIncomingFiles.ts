@@ -115,13 +115,17 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
         for (const file of files) {
           recentlyAcceptedRef.current.set(file.name, Date.now());
           const peerName = file.peerName ?? "incoming";
+          const receiveId = newId();
           try {
-            await invoke<string>("accept_file", {
+            const savedPath = await invoke<string>("accept_file", {
               name: file.name,
               saveDir: settingsRef.current.saveDirectory,
+              receiveId,
             });
             records.push({
-              id: newId(),
+              id: receiveId,
+              receiveId,
+              savedPath,
               filename: file.name,
               peerName,
               direction: "received" as const,
@@ -131,7 +135,8 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
           } catch (e) {
             // Surface auto-accept failures to transfer history
             errorRecords.push({
-              id: newId(),
+              id: receiveId,
+              receiveId,
               filename: file.name,
               peerName,
               direction: "received" as const,

@@ -128,8 +128,9 @@ describe("App Send/Files tab switching", () => {
     await within(screen.getByTestId("pane-left")).findByText("root.txt");
 
     // Navigate left pane into /sub.
-    fireEvent.mouseDown(screen.getByTestId("pane-left"));
-    fireEvent.keyDown(browserView, { key: "Enter" });
+    const leftList = screen.getByTestId("pane-left").querySelector(".pane-list") as HTMLElement;
+    leftList.focus();
+    fireEvent.keyDown(leftList, { key: "Enter" });
     await within(screen.getByTestId("pane-left")).findByText("inside.txt");
     expect(within(screen.getByTestId("pane-left")).getByText("/sub")).toBeTruthy();
 

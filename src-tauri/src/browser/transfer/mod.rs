@@ -104,6 +104,19 @@ pub trait CopySink: Send {
         top_names: &[String],
         replace: bool,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError>;
+    /// Selective-replace variant of [`place`] (Finding #2): when `replace` is
+    /// true and `replace_allow` is `Some(allow)`, only top-level names in
+    /// `allow` may overwrite existing items; all other items enforce
+    /// no-replace semantics.
+    async fn place_selective(
+        &mut self,
+        top_names: &[String],
+        replace: bool,
+        replace_allow: Option<&[String]>,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+        let _ = replace_allow;
+        self.place(top_names, replace).await
+    }
     /// Remove the staging area through the sink's OWN references only
     /// (local: held fds + dev/ino-matched unlink; remote: our own random-tag
     /// dir). Runs on every exit path. Best effort — errors logged.
@@ -241,6 +254,40 @@ pub fn preflight_with_cap(
             }
         }
     }
+    if let Some(allow) = &req.replace_names {
+        if !req.replace {
+            return Err(BrowserError::new(
+                ErrorKind::Other,
+                "Replace allowlist requires replace confirmation",
+            )
+            .with_destination_changed(false));
+        }
+        if allow.is_empty() {
+            return Err(
+                BrowserError::new(ErrorKind::Other, "Replace allowlist cannot be empty")
+                    .with_destination_changed(false),
+            );
+        }
+        for n in allow {
+            if let Some(why) = guards::new_name_problem(n) {
+                return Err(
+                    BrowserError::new(ErrorKind::Other, why).with_destination_changed(false)
+                );
+            }
+            let in_batch = if dst_windows {
+                req.names.iter().any(|item| item.eq_ignore_ascii_case(n))
+            } else {
+                req.names.iter().any(|item| item == n)
+            };
+            if !in_batch {
+                return Err(BrowserError::new(
+                    ErrorKind::Other,
+                    format!("Replace allowlist entry {n:?} is not part of this copy"),
+                )
+                .with_destination_changed(false));
+            }
+        }
+    }
     if let Some(reason) = guards::copy_precondition_problem(
         &req.src_target,
         &req.dst_target,
@@ -249,7 +296,7 @@ pub fn preflight_with_cap(
         &req.names,
         dst_windows,
     ) {
-        return Err(BrowserError::new(ErrorKind::Other, reason));
+        return Err(BrowserError::new(ErrorKind::Other, reason).with_destination_changed(false));
     }
     Ok(())
 }
@@ -324,11 +371,103 @@ pub fn stage_dir_name(tag: &str) -> String {
     format!("{}{tag}", crate::browser::STAGE_PREFIX)
 }
 
+fn uses_exec_agent_sink(dst: &Side<'_>) -> bool {
+    match dst {
+        Side::Remote { transport, windows } => {
+            *windows || transport.agent_cap() == crate::browser::agent::AgentCap::PerlExec
+        }
+        Side::Local => false,
+    }
+}
+
 /// The full copy pipeline. Cleanup of the destination staging runs on EVERY
 /// exit path (done/failed/cancelled) before this returns — cooperative
 /// cancel with awaited cleanup, the M0-proven ordering. Failure aggregation
 /// matches run_copy (bin/tailfiles:2430-2441).
+///
+/// Finding #2 (selective replace allowlist): when `req.replace` is true and
+/// `req.replace_names` is `Some`, `LocalSink`/`RemoteSink` enforce the
+/// allowlist per top-level item, while exec-agent sinks (`AgentSink` /
+/// `WinAgentSink`, whose vendored binaries take one session-wide mode) split
+/// mixed batches into Pass 1 (confirmed `replace_names` with `replace=true`)
+/// followed by Pass 2 (remaining items with `replace=false`), retaining
+/// `destination_changed = true` if Pass 1 placed files before Pass 2 fails.
 pub async fn run_copy(
+    req: &CopyRequest,
+    src: &Side<'_>,
+    dst: &Side<'_>,
+    cancel: CancellationToken,
+    emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
+) -> Result<CopyOutcome, BrowserError> {
+    let dst_windows = matches!(dst, Side::Remote { windows: true, .. });
+    if uses_exec_agent_sink(dst) && req.replace && req.replace_names.is_some() {
+        let allowed: Vec<String> = req
+            .names
+            .iter()
+            .filter(|n| req.replace_allowed_for(n, dst_windows))
+            .cloned()
+            .collect();
+        let kept: Vec<String> = req
+            .names
+            .iter()
+            .filter(|n| !req.replace_allowed_for(n, dst_windows))
+            .cloned()
+            .collect();
+        if !allowed.is_empty() && !kept.is_empty() {
+            let pass1_req = CopyRequest {
+                names: allowed,
+                replace: true,
+                replace_names: None,
+                ..req.clone()
+            };
+            let pass1 =
+                run_copy_single(&pass1_req, src, dst, cancel.clone(), Arc::clone(&emit)).await?;
+            if cancel.is_cancelled() {
+                return Err(cancelled_err().with_destination_changed(true));
+            }
+            let pass2_req = CopyRequest {
+                names: kept,
+                replace: false,
+                replace_names: None,
+                ..req.clone()
+            };
+            match run_copy_single(&pass2_req, src, dst, cancel, emit).await {
+                Ok(pass2) => {
+                    return Ok(CopyOutcome {
+                        skipped: pass1.skipped + pass2.skipped,
+                        bytes: pass1.bytes + pass2.bytes,
+                    });
+                }
+                Err(mut err) => {
+                    err = err.with_destination_changed(true);
+                    if err.kind == ErrorKind::Exists {
+                        if let Some(names) = &err.names {
+                            err.message = guards::exists_message(names, &req.dst_dir, true);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        } else if allowed.is_empty() {
+            let keep_only = CopyRequest {
+                replace: false,
+                replace_names: None,
+                ..req.clone()
+            };
+            return run_copy_single(&keep_only, src, dst, cancel, emit).await;
+        } else {
+            let replace_only = CopyRequest {
+                replace: true,
+                replace_names: None,
+                ..req.clone()
+            };
+            return run_copy_single(&replace_only, src, dst, cancel, emit).await;
+        }
+    }
+    run_copy_single(req, src, dst, cancel, emit).await
+}
+
+async fn run_copy_single(
     req: &CopyRequest,
     src: &Side<'_>,
     dst: &Side<'_>,
@@ -363,7 +502,7 @@ pub async fn run_copy(
         }
     };
     if cancel.is_cancelled() {
-        return Err(cancelled_err());
+        return Err(cancelled_err().with_destination_changed(false));
     }
 
     // ---- 2. Destination staging: exclusive, identity-checked ----
@@ -407,9 +546,10 @@ pub async fn run_copy(
     };
 
     // From here, EVERY exit path removes the stage before returning.
-    let result = stream_place_aggregate(
+    let mut result = stream_place_aggregate(
         req,
         src,
+        windows,
         total,
         remote_plan.as_ref(),
         sink.as_mut(),
@@ -419,6 +559,10 @@ pub async fn run_copy(
     .await;
     if let Err(e) = sink.remove().await {
         log::warn!("browser copy: staging cleanup reported: {e}");
+        if let Err(ref mut err) = result {
+            // Cleanup could not confirm removal of the staging folder inside dst_dir.
+            err.destination_changed = Some(true);
+        }
     }
     result
 }
@@ -427,6 +571,7 @@ pub async fn run_copy(
 async fn stream_place_aggregate(
     req: &CopyRequest,
     src: &Side<'_>,
+    dst_windows: bool,
     total: u64,
     remote_plan: Option<&plan::CopyPlan>,
     sink: &mut dyn CopySink,
@@ -452,12 +597,16 @@ async fn stream_place_aggregate(
         }
     };
     if cancel.is_cancelled() {
-        return Err(cancelled_err());
+        return Err(cancelled_err().with_destination_changed(false));
     }
 
     // ---- 4. Placement ----
-    let (conflicts, errors) = sink.place(&req.names, req.replace).await?;
+    let (conflicts, errors) = sink
+        .place_selective(&req.names, req.replace, req.replace_names.as_deref())
+        .await?;
     prog.flush();
+
+    let placed_any = conflicts.len() + errors.len() < req.names.len();
 
     // ---- 5. Failure aggregation (run_copy, bin/tailfiles:2430-2441) ----
     if !errors.is_empty() {
@@ -475,21 +624,29 @@ async fn stream_place_aggregate(
                     "they were"
                 }
             ),
-        ));
+        )
+        .with_destination_changed(placed_any));
     }
     if !conflicts.is_empty() {
-        if req.replace {
-            return Err(BrowserError::new(
-                ErrorKind::Other,
-                format!(
-                    "Couldn't replace {}: a folder can only replace a folder, and a file a file \
-                     or link",
-                    conflicts[..conflicts.len().min(3)].join(", ")
-                ),
-            ));
+        let (replace_mismatches, unallowed_conflicts): (Vec<String>, Vec<String>) = conflicts
+            .into_iter()
+            .partition(|c| req.replace_allowed_for(c, dst_windows));
+        if !unallowed_conflicts.is_empty() {
+            let partial = placed_any || unallowed_conflicts.len() < req.names.len();
+            return Err(
+                BrowserError::exists(unallowed_conflicts, &req.dst_dir, partial)
+                    .with_destination_changed(placed_any),
+            );
         }
-        let partial = conflicts.len() < req.names.len();
-        return Err(BrowserError::exists(conflicts, &req.dst_dir, partial));
+        return Err(BrowserError::new(
+            ErrorKind::Other,
+            format!(
+                "Couldn't replace {}: a folder can only replace a folder, and a file a file \
+                 or link",
+                replace_mismatches[..replace_mismatches.len().min(3)].join(", ")
+            ),
+        )
+        .with_destination_changed(placed_any));
     }
     Ok(CopyOutcome {
         skipped: skipped + prog_skipped_adjust(),
@@ -545,6 +702,7 @@ mod tests {
             dst_dir: "/b".into(),
             names: vec!["x".into()],
             replace: false,
+            replace_names: None,
         };
         assert!(preflight(&base, false).is_ok());
         // Windows destination refused (M1 gate).
@@ -599,6 +757,49 @@ mod tests {
         let mut r = base.clone();
         r.names = vec![];
         assert!(preflight(&r, false).is_err());
+    }
+
+    #[test]
+    fn preflight_validates_replace_names_and_deserializes_omitted_field() {
+        // Legacy wire payload omitting replaceNames must still deserialize cleanly.
+        let legacy_json = r#"{
+            "srcTarget":"local",
+            "srcUser":null,
+            "srcDir":"/a",
+            "dstTarget":"host",
+            "dstUser":"u",
+            "dstDir":"/b",
+            "names":["x","y"],
+            "replace":true
+        }"#;
+        let parsed: CopyRequest =
+            serde_json::from_str(legacy_json).expect("legacy CopyRequest without replaceNames");
+        assert!(parsed.replace_names.is_none());
+        assert!(parsed.replace_allowed_for("x", false));
+        assert!(parsed.replace_allowed_for("y", false));
+        assert!(preflight(&parsed, false).is_ok());
+
+        // replaceNames allowlist with replace=true permits only listed names.
+        let mut selective = parsed.clone();
+        selective.replace_names = Some(vec!["x".into()]);
+        assert!(preflight(&selective, false).is_ok());
+        assert!(selective.replace_allowed_for("x", false));
+        assert!(!selective.replace_allowed_for("y", false));
+
+        // replaceNames requires replace=true.
+        let mut bad_flag = selective.clone();
+        bad_flag.replace = false;
+        assert!(preflight(&bad_flag, false).is_err());
+
+        // Empty replaceNames allowlist is refused.
+        let mut empty_allow = selective.clone();
+        empty_allow.replace_names = Some(vec![]);
+        assert!(preflight(&empty_allow, false).is_err());
+
+        // Unrequested name in replaceNames is refused.
+        let mut foreign_allow = selective.clone();
+        foreign_allow.replace_names = Some(vec!["z".into()]);
+        assert!(preflight(&foreign_allow, false).is_err());
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { Peer } from "../types";
 
 interface SidebarProps {
@@ -32,6 +32,11 @@ export function Sidebar({
   onShowDebug,
 }: SidebarProps) {
   const [search, setSearch] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+  const clearSearch = () => {
+    setSearch("");
+    searchRef.current?.focus();
+  };
 
   const filtered = search
     ? peers.filter((p) => {
@@ -75,14 +80,16 @@ export function Sidebar({
       <div className="sidebar-search">
         <div className="search-wrap">
           <input
+            ref={searchRef}
             type="text"
             className="search-input"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search nodes..."
+            aria-label="Search nodes"
           />
           {search && (
-            <button className="search-clear" onClick={() => setSearch("")}>
+            <button className="search-clear" onClick={clearSearch} aria-label="Clear search">
               ✕
             </button>
           )}
@@ -149,7 +156,7 @@ export function Sidebar({
         {search && filtered.length === 0 && (
           <div className="empty-state">
             <div>No devices match "{search}"</div>
-            <button className="search-clear-inline" onClick={() => setSearch("")}>Clear search</button>
+            <button className="search-clear-inline" onClick={clearSearch}>Clear search</button>
           </div>
         )}
       </div>

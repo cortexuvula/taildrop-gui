@@ -880,6 +880,7 @@ fn probe_wire_defaults_false_and_preflight_requires_matching_capability() {
         dst_dir: "C:/data".into(),
         names: vec!["a".into()],
         replace: false,
+        replace_names: None,
     };
     assert_eq!(
         super::super::transfer::preflight_with_cap(&req, true, false)
@@ -1057,6 +1058,7 @@ async fn proven_windows_engine_streams_remote_source_only_through_csharp_sink() 
         dst_dir: "C:/data".into(),
         names: vec!["nested".into()],
         replace: false,
+        replace_names: None,
     };
     let outcome = run_copy(
         &req,

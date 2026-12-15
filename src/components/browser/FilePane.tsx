@@ -10,15 +10,16 @@
  * Windows peers remain browse + pull only until this pane's host/account
  * has proven agent capability. The server independently revalidates writes.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { BrowserPeer, BrowserError } from "../../types/browser";
-import type { BrowserPane, PaneRow } from "../../hooks/useBrowserPane";
+import type { BrowserPane, PaneEndpoint, PaneRow } from "../../hooks/useBrowserPane";
 import { MachinePicker } from "./MachinePicker";
 import { expandHome } from "../../lib/browser/paths";
 import { formatSize } from "../../lib/format";
 
 export interface FilePaneProps {
   paneId: "left" | "right";
+  viewHidden?: boolean;
   pane: BrowserPane;
   machines: BrowserPeer[];
   active: boolean;
@@ -56,6 +57,7 @@ function rowGlyph(row: PaneRow): string {
 
 export function FilePane({
   paneId,
+  viewHidden,
   pane,
   machines,
   active,
@@ -71,6 +73,7 @@ export function FilePane({
   onFilterClose,
 }: FilePaneProps) {
   const listRef = useRef<HTMLDivElement>(null);
+  const optionId = useId();
   const pathInputRef = useRef<HTMLInputElement>(null);
   const [pathDraft, setPathDraft] = useState("");
 
@@ -94,21 +97,29 @@ export function FilePane({
   const commitPathEdit = () => {
     const expanded = expandHome(pathDraft, pane.home);
     pane.setPathEditing(false);
+    listRef.current?.focus();
     void pane.load(undefined, expanded);
   };
 
   const entryCount = pane.rows.filter((r) => r.rowKind === "entry").length;
+  const failed = pane.failedRequest;
+  const failedTarget = failed?.target ?? pane.target;
 
   return (
     <section
       className={`file-pane ${active ? "active" : ""}`}
       data-testid={`pane-${paneId}`}
       data-active={active}
+      data-pane-id={paneId}
+      tabIndex={-1}
       onMouseDown={onFocusPane}
+      onFocus={onFocusPane}
       aria-label={`File pane ${paneId}`}
     >
       <header className="pane-header">
         <MachinePicker
+          paneId={paneId}
+          viewHidden={viewHidden}
           machines={machines}
           target={pane.target}
           userFor={userFor}
@@ -131,6 +142,7 @@ export function FilePane({
               } else if (e.key === "Escape") {
                 e.preventDefault();
                 pane.setPathEditing(false);
+                listRef.current?.focus();
               }
             }}
             onBlur={() => pane.setPathEditing(false)}
@@ -178,13 +190,32 @@ export function FilePane({
                 e.preventDefault();
                 pane.setFilterText("");
                 onFilterClose();
+                listRef.current?.focus();
               } else if (e.key === "Enter") {
                 e.preventDefault();
                 onFilterClose();
+                listRef.current?.focus();
               }
             }}
             onBlur={onFilterClose}
           />
+        </div>
+      )}
+
+      {pane.filterText !== "" && (
+        <div className="pane-filter-chip" role="status">
+          <span>Filter: {pane.filterText}</span>
+          <button type="button" className="pane-action" aria-label="Clear filter" onClick={() => {
+            pane.setFilterText("");
+            listRef.current?.focus();
+          }}>Clear</button>
+        </div>
+      )}
+
+      {pane.truncated && !pane.error && (
+        <div className="pane-notice pane-partial" role="status">
+          <span>Partial results: this folder has more items than can be displayed. Open a subfolder or enter a more specific folder path; filtering only searches the displayed items.</span>
+          <button type="button" className="pane-action" onClick={() => pane.setPathEditing(true)}>Edit folder path</button>
         </div>
       )}
 
@@ -197,11 +228,15 @@ export function FilePane({
       {pane.error ? (
         <ErrorPane
           error={pane.error}
-          machineName={machines.find((m) => m.host === pane.target)?.name ?? pane.target}
-          onRetry={() => void pane.load(pane.target, pane.path)}
-          onChangeUser={() => onChangeUser(pane.target)}
+          machineName={machines.find((m) => m.host === failedTarget)?.name ?? failedTarget}
+          failedRequest={failed}
+          onRetry={() => { if (failed) void pane.load(failed.target, failed.path, failed.user); }}
+          onReturn={pane.loadedTarget && pane.loadedPath ? () => {
+            void pane.load(pane.loadedTarget, pane.loadedPath, pane.loadedUser);
+          } : undefined}
+          onChangeUser={() => onChangeUser(failedTarget)}
           showChangeUser={
-            pane.target !== "local" &&
+            failedTarget !== "local" &&
             (pane.error.kind === "auth" ||
               pane.error.kind === "account" ||
               pane.error.kind === "hostkey" ||
@@ -215,11 +250,14 @@ export function FilePane({
           role="listbox"
           aria-multiselectable="true"
           aria-label={`Files on ${pane.target}`}
-          tabIndex={-1}
+          aria-activedescendant={pane.rows.length > 0 ? `${optionId}-${Math.min(pane.cursor, pane.rows.length - 1)}` : undefined}
+          aria-busy={pane.loading}
+          tabIndex={0}
+          onFocus={onFocusPane}
         >
           {pane.loading && <div className="pane-loading" aria-hidden="true">Loading…</div>}
-          {!pane.loading && pane.rows.length === 0 && (
-            <div className="pane-empty">This folder is empty</div>
+          {!pane.loading && entryCount === 0 && (
+            <div className="pane-empty">{pane.filterText !== "" ? "No items match filter" : "This folder is empty"}</div>
           )}
           {pane.rows.map((row, i) => {
             const isEntry = row.rowKind === "entry";
@@ -230,12 +268,14 @@ export function FilePane({
                 key={`${isEntry ? "e" : "u"}-${name}`}
                 className={`pane-row ${i === pane.cursor ? "cursor" : ""} ${marked ? "marked" : ""}`}
                 role="option"
+                id={`${optionId}-${i}`}
                 aria-selected={marked || (i === pane.cursor && pane.marks.size === 0)}
                 data-index={i}
                 data-name={name}
                 data-kind={isEntry ? row.entry.type : "up"}
                 onClick={(e) => {
                   onFocusPane();
+                  listRef.current?.focus();
                   if (e.detail === 2) {
                     pane.activateRow(row); // double click activates
                   } else if (marked) {
@@ -294,13 +334,17 @@ export function FilePane({
 export function ErrorPane({
   error,
   machineName,
+  failedRequest,
   onRetry,
+  onReturn,
   onChangeUser,
   showChangeUser,
 }: {
   error: BrowserError;
   machineName: string;
+  failedRequest?: PaneEndpoint | null;
   onRetry: () => void;
+  onReturn?: () => void;
   onChangeUser: () => void;
   showChangeUser: boolean;
 }) {
@@ -317,6 +361,11 @@ export function ErrorPane({
       <div className="pane-error-icon" aria-hidden="true">⚠</div>
       <p className="pane-error-title">{title}</p>
       <p className="pane-error-message">{error.message}</p>
+      {failedRequest && (
+        <p className="pane-error-location">
+          {failedRequest.user ? `${failedRequest.user}@` : failedRequest.target === "local" ? "" : "Default account · "}{failedRequest.target}:{failedRequest.path || "~ (home folder)"}
+        </p>
+      )}
       {error.kind === "hostkey" && (
         <p className="pane-error-hint">
           The key this machine presents no longer matches the one you accepted.
@@ -334,6 +383,7 @@ export function ErrorPane({
         <button type="button" className="btn-primary" onClick={onRetry}>
           Retry
         </button>
+        {onReturn && <button type="button" className="btn-secondary" onClick={onReturn}>Return to previous folder</button>}
       </div>
     </div>
   );

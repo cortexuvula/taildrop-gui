@@ -142,3 +142,48 @@ test('Muted text meets WCAG AA 4.5:1 contrast against transfer-panel background'
   console.log(`Muted text contrast: ${ratio.toFixed(2)}:1 (fg: rgb(${fgR},${fgG},${fgB}), bg: rgb(${bgR},${bgG},${bgB}))`);
   expect(ratio).toBeGreaterThanOrEqual(4.5);
 });
+
+test('Production sidebar incoming badge and offline peer text meet WCAG AA 4.5:1 contrast (#27)', async ({ page }) => {
+  await page.goto('http://localhost:1420/e2e/app.e2e.html?incoming=2&offlinePeer=1');
+  await expect(page.locator('.sidebar-incoming-count .badge')).toBeVisible();
+
+  const badge = await page.locator('.sidebar-incoming-count .badge').evaluate((el) => {
+    const s = window.getComputedStyle(el);
+    return { bg: s.backgroundColor, fg: s.color };
+  });
+  const bgMatch = badge.bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  const fgMatch = badge.fg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  expect(bgMatch).toBeTruthy();
+  expect(fgMatch).toBeTruthy();
+  const [bgR, bgG, bgB] = bgMatch!.slice(1).map(Number);
+  const [fgR, fgG, fgB] = fgMatch!.slice(1).map(Number);
+  const badgeRatio = contrastRatio(
+    relativeLuminance(bgR, bgG, bgB),
+    relativeLuminance(fgR, fgG, fgB),
+  );
+  expect(badgeRatio).toBeGreaterThanOrEqual(4.5);
+
+  // Enable offline nodes in settings so an offline peer row is rendered in the sidebar.
+  await page.getByRole('button', { name: 'Open settings' }).click();
+  await page.getByRole('switch', { name: 'Show offline nodes' }).click();
+  await page.getByRole('button', { name: 'Close settings' }).click();
+
+  const offlineRow = page.locator('.peer-card.offline').first();
+  await expect(offlineRow).toBeVisible();
+  const offlineStyle = await offlineRow.evaluate((el) => {
+    const rowStyle = window.getComputedStyle(el);
+    const nameEl = el.querySelector('.peer-name') as HTMLElement;
+    const nameStyle = window.getComputedStyle(nameEl);
+    const sidebar = el.closest('.sidebar') as HTMLElement;
+    const bg = window.getComputedStyle(sidebar).backgroundColor;
+    return { opacity: Number(rowStyle.opacity), fg: nameStyle.color, bg };
+  });
+  expect(offlineStyle.opacity).toBe(1);
+  const oFg = offlineStyle.fg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)!;
+  const oBg = offlineStyle.bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)!;
+  const offlineRatio = contrastRatio(
+    relativeLuminance(Number(oFg[1]), Number(oFg[2]), Number(oFg[3])),
+    relativeLuminance(Number(oBg[1]), Number(oBg[2]), Number(oBg[3])),
+  );
+  expect(offlineRatio).toBeGreaterThanOrEqual(4.5);
+});

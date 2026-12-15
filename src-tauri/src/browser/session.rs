@@ -442,6 +442,7 @@ fn typed_or_recorded<E: std::fmt::Display>(
                 names: None,
                 sftp_status: None,
                 agent_rc: None,
+                destination_changed: None,
             };
         }
     }
@@ -453,6 +454,7 @@ fn typed_or_recorded<E: std::fmt::Display>(
         names: None,
         sftp_status: None,
         agent_rc: None,
+        destination_changed: None,
     }
 }
 
@@ -611,6 +613,7 @@ pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserErr
                     names: None,
                     sftp_status: None,
                     agent_rc: None,
+                    destination_changed: None,
                 });
             }
         }
@@ -789,17 +792,15 @@ impl RemoteWriter for RusshWriter {
     }
 }
 
-/// Cap a directory listing iterator at `max_entries` without collecting an
-/// unbounded intermediate `Vec` first.
-fn collect_capped_nodes<I>(iter: I, max_entries: usize) -> Vec<RemoteNode>
+/// Collect all `RemoteNode` items returned by an SFTP `read_dir` stream
+/// without truncating at the UI presentation cap (Finding #3: `read_dir` is
+/// shared with copy/delete walkers, which must never silently drop entries;
+/// display capping and `Listing.truncated` live in `listing.rs`).
+fn collect_all_nodes<I>(iter: I) -> Vec<RemoteNode>
 where
     I: IntoIterator<Item = RemoteNode>,
 {
-    let iter = iter.into_iter();
-    let (lower, _) = iter.size_hint();
-    let mut out = Vec::with_capacity(lower.min(max_entries));
-    out.extend(iter.take(max_entries));
-    out
+    iter.into_iter().collect()
 }
 
 #[async_trait]
@@ -817,13 +818,10 @@ impl SftpTransport for RusshTransport {
             .read_dir(path)
             .await
             .map_err(|e| sftp_err("list", e))?;
-        Ok(collect_capped_nodes(
-            entries.map(|e| {
-                let m = e.metadata();
-                node_from(e.file_name(), &m)
-            }),
-            crate::browser::MAX_LISTING_ENTRIES,
-        ))
+        Ok(collect_all_nodes(entries.map(|e| {
+            let m = e.metadata();
+            node_from(e.file_name(), &m)
+        })))
     }
 
     async fn stat(&self, path: &str) -> Result<Option<RemoteNode>, BrowserError> {
@@ -1476,7 +1474,7 @@ Wdlj8alBZoITtFBHPGIPvHqqAjV8fNbDomLxImXrVYxsgRa3DssZ
 -----END RSA PRIVATE KEY-----";
 
     #[test]
-    fn read_dir_collect_enforces_max_listing_entries_cap() {
+    fn read_dir_collect_does_not_truncate_over_ui_cap() {
         let make_node = |i: usize| RemoteNode {
             name: format!("file-{i}"),
             is_dir: false,
@@ -1487,16 +1485,11 @@ Wdlj8alBZoITtFBHPGIPvHqqAjV8fNbDomLxImXrVYxsgRa3DssZ
             mtime: 0,
             perm: 0o644,
         };
-        let small = collect_capped_nodes((0..20).map(make_node), 5);
-        assert_eq!(small.len(), 5);
-        assert_eq!(small[0].name, "file-0");
-        assert_eq!(small[4].name, "file-4");
-
-        let cap = crate::browser::MAX_LISTING_ENTRIES;
-        let capped = collect_capped_nodes((0..cap + 7).map(make_node), cap);
-        assert_eq!(capped.len(), cap);
-        assert_eq!(capped.capacity(), cap);
-        assert_eq!(capped.last().unwrap().name, format!("file-{}", cap - 1));
+        let total = crate::browser::MAX_LISTING_ENTRIES + 7;
+        let all = collect_all_nodes((0..total).map(make_node));
+        assert_eq!(all.len(), total);
+        assert_eq!(all[0].name, "file-0");
+        assert_eq!(all.last().unwrap().name, format!("file-{}", total - 1));
     }
 }
 

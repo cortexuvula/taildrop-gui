@@ -1,12 +1,13 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { enable, disable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
 import { useToast } from "./ToastProvider";
 import { useModalWithLabel } from "../hooks/useModal";
 import { logger } from "../lib/logger";
+import { toErrorMsg } from "../lib/toErrorMsg";
 import { ToggleSwitch } from "./ToggleSwitch";
-import type { UseUpdaterApi } from "../hooks/useUpdater";
+import type { UseUpdaterApi, UpdateCheckResult } from "../hooks/useUpdater";
 import type { Peer, AppSettings } from "../types";
 
 interface SettingsProps {
@@ -16,6 +17,13 @@ interface SettingsProps {
   onClose: () => void;
   updater: UseUpdaterApi;
   saveDirError?: string | null;
+}
+
+interface AutoStartState {
+  status: "loading" | "ready" | "unavailable";
+  enabled: boolean;
+  error?: string;
+  retryEnabled?: boolean;
 }
 
 const OS_ICON: Record<string, string> = {
@@ -55,8 +63,13 @@ export function Settings({
   saveDirError,
 }: SettingsProps) {
   const [deviceSearch, setDeviceSearch] = useState("");
-  const [autoStart, setAutoStart] = useState(false);
+  const [autoStart, setAutoStart] = useState<AutoStartState>({ status: "loading", enabled: false });
   const [autoStartBusy, setAutoStartBusy] = useState(false);
+  const autoStartBusyRef = useRef(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+  const [browseBusy, setBrowseBusy] = useState(false);
+  const browseBusyRef = useRef(false);
+  const [checkResult, setCheckResult] = useState<UpdateCheckResult | null>(null);
   const [appVersion, setAppVersion] = useState("");
   const toast = useToast();
   const { overlayRef, overlayProps } = useModalWithLabel(onClose, true, "modal-heading");
@@ -70,12 +83,27 @@ export function Settings({
       });
   }, []);
 
-  useEffect(() => {
-    isEnabled().then(setAutoStart);
+  const readAutoStart = useCallback(async () => {
+    if (autoStartBusyRef.current) return;
+    autoStartBusyRef.current = true;
+    setAutoStart((prev) => ({ status: "loading", enabled: prev.enabled }));
+    try {
+      const enabled = await isEnabled();
+      setAutoStart({ status: "ready", enabled });
+    } catch (e) {
+      setAutoStart((prev) => ({ status: "unavailable", enabled: prev.enabled, error: toErrorMsg(e) }));
+    } finally {
+      autoStartBusyRef.current = false;
+    }
   }, []);
 
+  useEffect(() => {
+    void readAutoStart();
+  }, [readAutoStart]);
+
   const toggleAutoStart = async (checked: boolean) => {
-    if (autoStartBusy) return;
+    if (autoStartBusyRef.current || autoStart.status === "loading") return;
+    autoStartBusyRef.current = true;
     setAutoStartBusy(true);
     try {
       if (checked) {
@@ -83,11 +111,14 @@ export function Settings({
       } else {
         await disable();
       }
-      setAutoStart(checked);
-    } catch {
-      const actual = await isEnabled();
-      setAutoStart(actual);
+      setAutoStart({ status: "ready", enabled: checked });
+    } catch (e) {
+      setAutoStart((prev) => ({
+        status: "unavailable", enabled: prev.enabled,
+        error: toErrorMsg(e), retryEnabled: checked,
+      }));
     } finally {
+      autoStartBusyRef.current = false;
       setAutoStartBusy(false);
     }
   };
@@ -103,11 +134,50 @@ export function Settings({
   };
 
   const handleCheckUpdates = async () => {
+    setCheckResult(null);
     const result = await updater.check();
-    if (result === "idle") {
+    setCheckResult(result);
+    if (result.status === "idle") {
       toast.info("You're up to date", "TailDrop is on the latest version.");
-    } else if (result === "error") {
-      toast.error("Couldn't check for updates", updater.error);
+    } else if (result.status === "error") {
+      toast.error("Couldn't check for updates", result.error);
+    }
+  };
+
+  const handleBrowse = async () => {
+    if (browseBusyRef.current) return;
+    browseBusyRef.current = true;
+    setBrowseBusy(true);
+    setBrowseError(null);
+    try {
+      const selected = await open({ directory: true });
+      if (typeof selected === "string") onUpdate({ saveDirectory: selected });
+    } catch (e) {
+      setBrowseError(toErrorMsg(e));
+    } finally {
+      browseBusyRef.current = false;
+      setBrowseBusy(false);
+    }
+  };
+
+  const updateStatus = updater.status === "idle" ? checkResult?.status ?? "idle" : updater.status;
+  const updateError = checkResult?.status === "error" &&
+    (!updater.errorStep || updater.errorStep === "check")
+    ? checkResult.error ?? updater.error : updater.error;
+  const updateMessage = updateStatus === "checking" ? "Checking for updates…"
+    : updateStatus === "available" ? `TailDrop ${updater.version ?? "update"} is available.`
+    : updateStatus === "downloading" ? `Downloading update… ${updater.progress ?? 0}%`
+    : updateStatus === "ready" ? "Update ready. Relaunch to finish installing."
+    : updateStatus === "error" ? `${updater.errorStep === "install" ? "Couldn't relaunch TailDrop"
+      : updater.errorStep === "download" ? "Couldn't download update" : "Couldn't check for updates"}: ${updateError ?? "Please try again."}`
+    : checkResult?.status === "idle" ? "You're up to date" : null;
+  const handleUpdateAction = () => {
+    if (updateStatus === "available" || (updateStatus === "error" && updater.errorStep === "download")) {
+      void updater.download();
+    } else if (updateStatus === "ready" || (updateStatus === "error" && updater.errorStep === "install")) {
+      void updater.install();
+    } else {
+      void handleCheckUpdates();
     }
   };
 
@@ -151,16 +221,18 @@ export function Settings({
                 />
                 <button
                   className="btn-secondary btn-browse"
-                  onClick={async () => {
-                    const selected = await open({ directory: true });
-                    if (selected) {
-                      onUpdate({ saveDirectory: selected as string });
-                    }
-                  }}
+                  onClick={handleBrowse}
+                  disabled={browseBusy}
+                  aria-describedby={browseError ? "browse-directory-error" : undefined}
                 >
                   Browse
                 </button>
               </div>
+              {browseError && (
+                <p className="settings-field-error" id="browse-directory-error" role="alert">
+                  Couldn't open folder picker: {browseError}. Try Browse again.
+                </p>
+              )}
               {saveDirError && (
                 <p className="settings-field-error" id="save-directory-error" role="alert">
                   <span className="settings-error-icon" aria-hidden="true">⚠</span>
@@ -189,11 +261,29 @@ export function Settings({
               label="Desktop notifications"
             />
             <ToggleSwitch
-              checked={autoStart}
+              checked={autoStart.enabled}
               onChange={toggleAutoStart}
-              disabled={autoStartBusy}
+              disabled={autoStart.status !== "ready" || autoStartBusy}
               label="Start on boot"
             />
+            {(autoStart.status === "loading" || autoStartBusy) && (
+              <p className="settings-hint" role="status">
+                {autoStartBusy ? "Saving start-on-boot setting…" : "Loading start-on-boot setting…"}
+              </p>
+            )}
+            {autoStart.status === "unavailable" && !autoStartBusy && (
+              <div className="settings-native-error">
+                <p className="settings-field-error" role="alert">
+                  Start on boot is unavailable: {autoStart.error}
+                </p>
+                <button className="btn-secondary" onClick={() => {
+                  if (autoStart.retryEnabled === undefined) void readAutoStart();
+                  else void toggleAutoStart(autoStart.retryEnabled);
+                }} aria-label="Retry start on boot">
+                  Retry
+                </button>
+              </div>
+            )}
           </section>
 
           {/* ── Device visibility ── */}
@@ -276,6 +366,14 @@ export function Settings({
         </div>
 
         <div className="settings-footer">
+          {updateMessage && (
+            <div className="settings-update-status" role={updateStatus === "error" ? "alert" : "status"}>
+              <p className={updateStatus === "error" ? "settings-field-error" : undefined}>{updateMessage}</p>
+              {updateStatus === "downloading" && (
+                <progress max={100} value={updater.progress ?? 0} aria-label="Update download progress" />
+              )}
+            </div>
+          )}
           <div className="settings-footer-left">
             <span className="settings-version">
               {appVersion ? `TailDrop v${appVersion}` : "TailDrop"}
@@ -284,16 +382,18 @@ export function Settings({
           </div>
           <button
             className="btn-update"
-            onClick={handleCheckUpdates}
+            onClick={handleUpdateAction}
             disabled={
-              updater.status === "checking" || updater.status === "downloading"
+              updateStatus === "checking" || updateStatus === "downloading"
             }
           >
-            {updater.status === "checking"
+            {updateStatus === "checking"
               ? "Checking…"
-              : updater.status === "downloading"
+              : updateStatus === "downloading"
                 ? "Downloading…"
-                : "Check for updates"}
+                : updateStatus === "available" ? "Download & Install"
+                  : updateStatus === "ready" ? "Relaunch now"
+                    : updateStatus === "error" ? "Retry" : "Check for updates"}
           </button>
         </div>
       </div>

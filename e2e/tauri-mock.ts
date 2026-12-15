@@ -43,6 +43,7 @@ interface MockReceipt {
   direction: "received";
   status: "saved" | "failed" | "salvaged";
   timestamp: number;
+  receiveId?: string;
 }
 
 interface E2eApi {
@@ -177,6 +178,12 @@ const otherPeer = {
   machine_name: "studio-mac", os: "macos", ips: ["100.79.10.43"],
   online: true, is_self: false, is_exit_node: false,
 };
+const offlinePeer = {
+  id: "peer-offline", public_key: "pk3", hostname: "offline-box",
+  dns_name: "offline-box.tail.ps.net.", display_name: "Offline Box",
+  machine_name: "offline-box", os: "linux", ips: ["100.79.10.99"],
+  online: false, is_self: false, is_exit_node: false,
+};
 
 function pushSalvagedReceipts(dir: MockStagingDir) {
   for (const f of dir.files) {
@@ -200,7 +207,7 @@ function pushSalvagedReceipts(dir: MockStagingDir) {
 // Browser (M1) mock: in-memory filesystem per target + serial copy-job
 // simulation with real browser-copy-event emissions. Collisions follow the
 // production rules: copying a name that already exists at the destination
-// fails with kind "exists" unless replace=true (then it overwrites).
+// fails with kind "exists" unless that name has explicit replace consent.
 // ---------------------------------------------------------------------------
 
 interface MockNode {
@@ -288,6 +295,7 @@ interface MockJob {
   names?: string[];
   request: Record<string, unknown>;
   created: number;
+  destinationChanged: boolean;
 }
 
 // M2a config seeds: ?lastHost= persists the last-remote selection, and
@@ -364,6 +372,7 @@ function listingFor(target: string, path: string, asUser?: string | null) {
     path: clean,
     entries,
     skipped: 0,
+    truncated: false,
     user: target === "local" ? "" : asUser ?? browserState.config.hosts[target]?.user ?? "peeruser",
     home: "/",
   };
@@ -382,13 +391,16 @@ function startJob(req: Record<string, unknown>): number {
     skipped: 0,
     request: req,
     created: Date.now(),
+    destinationChanged: false,
   };
   browserState.jobs.push(job);
-  emit("browser-copy-event", { jobId: id, event: "start", count: names.length });
+  emit("browser-copy-event", { jobId: id, event: "start", count: names.length, destinationChanged: false });
   job.state = "running";
   const dstTarget = String(req.dstTarget);
   const dstDir = String(req.dstDir);
   const replace = Boolean(req.replace);
+  const replaceNames = Array.isArray(req.replaceNames) ? req.replaceNames as string[] : undefined;
+  const canReplace = (name: string) => replace && (replaceNames === undefined || replaceNames.includes(name));
   let pct = 0;
   const tickMs = browserFlags.slowCopy ? 300 : 25;
   const tickPct = browserFlags.slowCopy ? 5 : 34;
@@ -399,7 +411,7 @@ function startJob(req: Record<string, unknown>): number {
       job.rate = "12 MB/s";
       job.file = names[0] ?? "";
       emit("browser-copy-event", {
-        jobId: id, event: "progress", pct, rate: job.rate, file: job.file,
+        jobId: id, event: "progress", pct, rate: job.rate, file: job.file, destinationChanged: job.destinationChanged,
       });
       return;
     }
@@ -410,14 +422,14 @@ function startJob(req: Record<string, unknown>): number {
     clearInterval(timer);
     job.pct = 100;
     // Collision rule: any name already at the destination, without consent.
-    const collide = names.filter((n) => nodeAt(dstTarget, `${dstDir}/${n}`.replace("//", "/")));
-    if (collide.length > 0 && !replace) {
+    const collide = names.filter((n) => !canReplace(n) && nodeAt(dstTarget, `${dstDir}/${n}`.replace("//", "/")));
+    if (collide.length > 0) {
       job.state = "failed";
       job.kind = "exists";
       job.names = collide;
       job.error = `${collide.join(", ")} already exist in ${dstDir}`;
       emit("browser-copy-event", {
-        jobId: id, event: "done", ok: false, kind: "exists", names: collide, error: job.error,
+        jobId: id, event: "done", ok: false, kind: "exists", names: collide, error: job.error, destinationChanged: false,
       });
       return;
     }
@@ -428,10 +440,11 @@ function startJob(req: Record<string, unknown>): number {
       for (const n of names) {
         const node = src?.children?.[n];
         dst.children[n] = node ? JSON.parse(JSON.stringify(node)) : file(1);
+        job.destinationChanged = true;
       }
     }
     job.state = "done";
-    emit("browser-copy-event", { jobId: id, event: "done", ok: true, skipped: 0 });
+    emit("browser-copy-event", { jobId: id, event: "done", ok: true, skipped: 0, destinationChanged: job.destinationChanged });
   }, tickMs);
   browserState.timers.set(id, timer);
   return id;
@@ -466,7 +479,9 @@ async function handle(cmd: string, args: InvokeArgs): Promise<unknown> {
     case "plugin:dialog|open":
       return null;
     case "get_tailscale_status":
-      return [selfPeer, otherPeer];
+      return params.get("offlinePeer") === "1"
+        ? [selfPeer, otherPeer, offlinePeer]
+        : [selfPeer, otherPeer];
     case "get_debug_logs":
       // DebugPanel harness: empty backend log page (useDebugLogs maps this).
       return [];
@@ -480,9 +495,30 @@ async function handle(cmd: string, args: InvokeArgs): Promise<unknown> {
       return null;
     case "set_receive_settings":
       return null;
-    case "accept_file":
+    case "accept_file": {
       if (flags.hangAccept) return new Promise<never>(() => {});
-      return "";
+      const name = String(args?.name);
+      const incoming = state.incoming.find((file) => file.name === name);
+      const savedPath = `${String(args?.saveDir || "/Users/me/Downloads").replace(/\/$/, "")}/${name}`;
+      const receipt: MockReceipt = {
+        seq: ++state.seq,
+        id: `receive-${state.seq}`,
+        filename: name,
+        savedName: name,
+        savedPath,
+        size: incoming?.size ?? 0,
+        peerName: null,
+        direction: "received",
+        status: "saved",
+        timestamp: Date.now(),
+        ...(typeof args?.receiveId === "string" ? { receiveId: args.receiveId } : {}),
+      };
+      state.receipts.push(receipt);
+      state.incoming = state.incoming.filter((file) => file.name !== name);
+      emit("transfer-receipt", receipt);
+      emit("incoming-files-changed", state.incoming);
+      return savedPath;
+    }
     case "get_recent_receipts": {
       const since = Number(args?.sinceSeq ?? 0);
       const page = state.receipts.filter((r) => r.seq > since).slice(0, 50);
@@ -594,7 +630,7 @@ async function handle(cmd: string, args: InvokeArgs): Promise<unknown> {
       browserState.timers.delete(id);
       if (job && (job.state === "running" || job.state === "queued")) {
         job.state = "cancelled";
-        emit("browser-copy-event", { jobId: id, event: "done", ok: false, cancelled: true });
+        emit("browser-copy-event", { jobId: id, event: "done", ok: false, cancelled: true, destinationChanged: job.destinationChanged });
       }
       return null;
     }

@@ -19,6 +19,8 @@ export function DropZone({ selectedPeer, onSendFiles, peers }: DropZoneProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [pendingPaths, setPendingPaths] = useState<string[]>([]);
   const [showPeerPicker, setShowPeerPicker] = useState(false);
+  const [dragUnavailable, setDragUnavailable] = useState(false);
+  const dropzoneRef = useRef<HTMLDivElement>(null);
   const processRef = useRef<((paths: string[]) => void) | undefined>(undefined);
   const toast = useToast();
   // Keep the latest toast in a ref so the event listener (registered once on
@@ -63,33 +65,69 @@ export function DropZone({ selectedPeer, onSendFiles, peers }: DropZoneProps) {
 
   // Tauri native drag-and-drop — gives file paths directly
   useEffect(() => {
-    const unlisten = getCurrentWebview().onDragDropEvent((event) => {
-      // Log state transitions only; 'over' fires ~30×/sec while hovering.
-      if (event.payload.type !== "over") {
-        logger.debug("DropZone", "drag event =", event.payload.type);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const hitTest = (position: { x: number; y: number }) => {
+      const zone = dropzoneRef.current;
+      if (disposed || !zone?.isConnected || zone.closest('[inert], [hidden]')) return false;
+      // Native drag positions are physical pixels; DOM rectangles use CSS pixels.
+      const scale = window.devicePixelRatio || 1;
+      const x = position.x / scale;
+      const y = position.y / scale;
+      for (let el: HTMLElement | null = zone; el; el = el.parentElement) {
+        const style = getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" ||
+          style.visibility === "collapse" || style.opacity === "0") return false;
       }
-      if (event.payload.type === "enter") {
-        setIsDragging(true);
-      } else if (event.payload.type === "leave") {
-        setIsDragging(false);
-      } else if (event.payload.type === "drop") {
-        setIsDragging(false);
-        const paths = event.payload.paths;
-        if (paths && paths.length > 0) {
-          processRef.current?.(paths);
-        } else {
-          // Empty drop — no sendable file paths (e.g. file from Recycle Bin,
-          // or non-file content dragged in).
-          logger.debug("DropZone", "empty drop → calling toast.error");
-          toastRef.current.error(
-            "No files to send",
-            "Drop files from Finder/Explorer, not the Recycle Bin.",
-          );
-        }
+      if (Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).some((modal) =>
+        !modal.closest('[hidden], [inert]') && getComputedStyle(modal).display !== "none" && getComputedStyle(modal).visibility !== "hidden",
+      )) return false;
+      const rect = zone.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 &&
+        x >= 0 && y >= 0 && x < window.innerWidth && y < window.innerHeight &&
+        x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+    };
+    const register = async () => {
+      try {
+        const stop = await getCurrentWebview().onDragDropEvent((event) => {
+          if (disposed) return;
+          // Log state transitions only; 'over' fires ~30×/sec while hovering.
+          if (event.payload.type !== "over") {
+            logger.debug("DropZone", "drag event =", event.payload.type);
+          }
+          if (event.payload.type === "enter" || event.payload.type === "over") {
+            setIsDragging(hitTest(event.payload.position));
+          } else if (event.payload.type === "leave") {
+            setIsDragging(false);
+          } else if (event.payload.type === "drop") {
+            setIsDragging(false);
+            if (!hitTest(event.payload.position)) return;
+            const paths = event.payload.paths;
+            if (paths && paths.length > 0) {
+              processRef.current?.(paths);
+            } else {
+              // Empty drop — no sendable paths (e.g. a file from Recycle Bin).
+              logger.debug("DropZone", "empty drop → calling toast.error");
+              toastRef.current.error(
+                "No files to send",
+                "Drop files from Finder/Explorer, not the Recycle Bin.",
+              );
+            }
+          }
+        });
+        if (disposed) stop();
+        else unlisten = stop;
+      } catch (e) {
+        logger.warn("DropZone", "drag registration failed:", toErrorMsg(e));
+        if (!disposed) setDragUnavailable(true);
       }
-    });
+    };
+    void register();
     return () => {
-      unlisten.then((fn) => fn());
+      disposed = true;
+      try { unlisten?.(); } catch (e) {
+        logger.debug("DropZone", "drag cleanup failed:", toErrorMsg(e));
+      }
     };
   }, []);
 
@@ -124,6 +162,7 @@ export function DropZone({ selectedPeer, onSendFiles, peers }: DropZoneProps) {
   return (
     <div className="dropzone-container">
       <div
+        ref={dropzoneRef}
         className={`dropzone ${isDragging ? "dragging" : ""} ${selectedPeer ? "has-target" : ""}`}
         role="button"
         tabIndex={0}
@@ -171,6 +210,12 @@ export function DropZone({ selectedPeer, onSendFiles, peers }: DropZoneProps) {
           )}
         </div>
       </div>
+      {dragUnavailable && (
+        <p className="dropzone-hint" role="status">
+          Drag and drop is unavailable.{" "}
+          <button type="button" className="btn-link" onClick={() => { void handleBrowse(); }}>Browse files</button>
+        </p>
+      )}
 
       {showPeerPicker && pendingPaths.length > 0 && (
         <div className="peer-picker-overlay" ref={pickerRef} {...pickerProps} onClick={closePeerPicker}>

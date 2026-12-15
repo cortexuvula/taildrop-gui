@@ -30,10 +30,18 @@ async function focusList(page: Page, id: 'left' | 'right') {
   return list;
 }
 
+function machineMenu(page: Page, id: 'left' | 'right') {
+  return page.locator(`.machine-menu[data-pane-id="${id}"]`);
+}
+
 async function pickMachine(page: Page, id: 'left' | 'right', name: string) {
-  await pane(page, id).locator('.machine-picker-button').click();
-  const menu = pane(page, id).locator('.machine-menu');
+  const trigger = pane(page, id).locator('.machine-picker-button');
+  await trigger.click();
+  const controlsId = await trigger.getAttribute('aria-controls');
+  expect(controlsId).toBeTruthy();
+  const menu = machineMenu(page, id);
   await expect(menu).toBeVisible();
+  await expect(menu).toHaveAttribute('id', controlsId!);
   await menu.getByText(name, { exact: true }).click();
 }
 
@@ -127,11 +135,14 @@ test.describe('browser keyboard navigation', () => {
     // goUp selects the folder we came from.
     await expect(rows.nth(0)).toHaveClass(/cursor/);
 
-    // Tab switches the active pane.
+    // Native Tab leaves the list into footer controls (no Tab trap), while F6 switches panes directly.
     await expect(pane(page, 'left')).toHaveAttribute('data-active', 'true');
     await page.keyboard.press('Tab');
+    await expect(pane(page, 'left').getByRole('button', { name: 'New folder' })).toBeFocused();
+    await page.keyboard.press('F6');
     await expect(pane(page, 'right')).toHaveAttribute('data-active', 'true');
     await expect(pane(page, 'left')).toHaveAttribute('data-active', 'false');
+    await expect(pane(page, 'right').locator('.pane-list')).toBeFocused();
   });
 });
 
@@ -465,7 +476,7 @@ test.describe('browser peer behaviors', () => {
     await page.setViewportSize({ width: 1180, height: 740 });
     await openFilesView(page);
     await pane(page, 'left').locator('.machine-picker-button').click();
-    const menu = pane(page, 'left').locator('.machine-menu');
+    const menu = machineMenu(page, 'left');
     await expect(menu).toBeVisible();
     await expect(menu.getByText('pixel')).toHaveCount(0);
     await expect(menu.getByText('studio-mac')).toBeVisible();
@@ -478,7 +489,7 @@ test.describe('browser peer behaviors', () => {
     await page.setViewportSize({ width: 1180, height: 740 });
     await openFilesView(page, 'manyPeers=30');
     await pane(page, 'left').locator('.machine-picker-button').click();
-    const menu = pane(page, 'left').locator('.machine-menu');
+    const menu = machineMenu(page, 'left');
     await expect(menu).toBeVisible();
 
     const metrics = await menu.evaluate((el) => ({
@@ -508,13 +519,50 @@ test.describe('browser peer behaviors', () => {
 
     // Keyboard: moving the cursor scrolls it back into view.
     await pane(page, 'left').locator('.machine-picker-button').click();
-    const menu2 = pane(page, 'left').locator('.machine-menu');
+    const menu2 = machineMenu(page, 'left');
     await expect(menu2).toBeVisible();
     await menu2.evaluate((el) => {
       el.scrollTop = 0;
     });
     for (let i = 0; i < 20; i++) await page.keyboard.press('ArrowDown');
     await expect(menu2.locator('.machine-item.cursor')).toBeInViewport();
+  });
+
+  test('760×460 with tall copy queue: portaled machine menu stays inside viewport and reaches last host + Change user by pointer and keyboard (#26, #41)', async ({ page }) => {
+    await page.setViewportSize({ width: 760, height: 460 });
+    await openFilesView(page, 'manyPeers=30');
+    await pickMachine(page, 'right', 'studio-mac');
+    // Populate copy queue to shrink available pane height.
+    await focusList(page, 'left');
+    await page.keyboard.press('j'); // notes.txt -> collides with studio-mac/notes.txt
+    await page.keyboard.press('c');
+    await expect(page.locator('.browser-queue-row').first()).toBeVisible();
+
+    const trigger = pane(page, 'right').locator('.machine-picker-button');
+    await trigger.click();
+    const popover = page.locator('.machine-popover[data-pane-id="right"]');
+    const menu = machineMenu(page, 'right');
+    await expect(popover).toBeVisible();
+    await expect(menu).toBeFocused();
+
+    // Popover must stay completely inside the 760×460 viewport (never clipped by .file-pane).
+    const popBox = await popover.boundingBox();
+    expect(popBox).toBeTruthy();
+    expect(popBox!.y).toBeGreaterThanOrEqual(0);
+    expect(popBox!.y + popBox!.height).toBeLessThanOrEqual(460);
+
+    // Keyboard End jumps to the final host and keeps it in view; Tab reaches Change user….
+    await page.keyboard.press('End');
+    await expect(menu.locator('.machine-item.cursor')).toContainText('peer-29');
+    await expect(menu.locator('.machine-item.cursor')).toBeInViewport();
+    await page.keyboard.press('Tab');
+    const changeUserBtn = popover.getByRole('button', { name: 'Change user…' });
+    await expect(changeUserBtn).toBeFocused();
+    await expect(changeUserBtn).toBeInViewport();
+
+    // Pointer click on the final host works cleanly.
+    await menu.getByText('peer-29', { exact: true }).click();
+    await expect(pane(page, 'right').locator('.machine-label')).toHaveText('peer-29');
   });
 
   test('auth failure shows the error pane with Change user + Retry', async ({ page }) => {

@@ -24,7 +24,13 @@ function calls(cmd: string) {
   return mockInvoke.mock.calls.filter(([c]) => c === cmd).map(([, args]) => args);
 }
 function right() { return within(screen.getByTestId("pane-right")); }
-function key(key: string) { fireEvent.keyDown(screen.getByTestId("browser-view"), { key }); }
+function key(key: string) {
+  const active =
+    document.querySelector<HTMLElement>('.file-pane[data-active="true"] .pane-list') ??
+    screen.getByTestId("browser-view");
+  active.focus();
+  fireEvent.keyDown(active, { key });
+}
 function deferred() {
   let resolve!: (v: unknown) => void;
   const promise = new Promise<unknown>((r) => { resolve = r; });

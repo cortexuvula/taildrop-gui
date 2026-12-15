@@ -97,10 +97,8 @@ fn list_local_with_cap(path: &str, max_entries: usize) -> Result<Listing, Browse
     let mut entries = Vec::new();
     let mut skipped = 0u32;
     let mut link_probes = 0usize;
+    let mut truncated = false;
     for item in rd {
-        if entries.len() >= max_entries {
-            break;
-        }
         let de = match item {
             Ok(de) => de,
             Err(_) => {
@@ -122,6 +120,11 @@ fn list_local_with_cap(path: &str, max_entries: usize) -> Result<Listing, Browse
                 skipped += 1;
             }
             continue;
+        }
+        if entries.len() >= max_entries {
+            // At least one additional valid entry exists beyond the display cap.
+            truncated = true;
+            break;
         }
         // Take symlink_metadata directly for the link flag, then follow
         // directory symlinks below within the probe budget.
@@ -153,9 +156,6 @@ fn list_local_with_cap(path: &str, max_entries: usize) -> Result<Listing, Browse
             mtime: mtime_of(&lm),
             perm: perm_of(&lm),
         });
-        if entries.len() >= max_entries {
-            break;
-        }
     }
 
     Ok(Listing {
@@ -164,6 +164,7 @@ fn list_local_with_cap(path: &str, max_entries: usize) -> Result<Listing, Browse
         skipped,
         user,
         home,
+        truncated,
     })
 }
 
@@ -218,10 +219,8 @@ async fn list_remote_with_cap(
     let mut skipped = 0u32;
     let mut link_probes = 0usize;
     let mut seen = std::collections::HashSet::with_capacity(cap);
+    let mut truncated = false;
     for node in nodes {
-        if entries.len() >= max_entries {
-            break;
-        }
         if !safe_remote_name(&node.name) {
             if node.name != "." && node.name != ".." {
                 skipped += 1;
@@ -234,6 +233,11 @@ async fn list_remote_with_cap(
             skipped += 1;
             continue;
         }
+        if entries.len() >= max_entries {
+            // At least one more valid, non-duplicate entry exists beyond cap.
+            truncated = true;
+            break;
+        }
         let mut is_dir = node.is_dir;
         let is_link = node.is_symlink;
         if is_link && !is_dir && link_probes < MAX_LINK_PROBES {
@@ -244,9 +248,6 @@ async fn list_remote_with_cap(
             }
         }
         entries.push(entry_from_node(node, is_dir));
-        if entries.len() >= max_entries {
-            break;
-        }
     }
 
     let home = if home_hint.is_empty() {
@@ -260,6 +261,7 @@ async fn list_remote_with_cap(
         skipped,
         user: user.to_string(),
         home,
+        truncated,
     })
 }
 
@@ -418,7 +420,19 @@ mod tests {
         let path = dir.to_string_lossy().to_string();
         let capped = list_local_with_cap(&path, 4).unwrap();
         assert_eq!(capped.entries.len(), 4);
-        assert_eq!(list_local_with_cap(&path, 0).unwrap().entries.len(), 0);
+        assert!(
+            capped.truncated,
+            "over-cap local listing must mark truncated"
+        );
+        let exact = list_local_with_cap(&path, 10).unwrap();
+        assert_eq!(exact.entries.len(), 10);
+        assert!(
+            !exact.truncated,
+            "exact-cap local listing must not mark truncated"
+        );
+        let zero = list_local_with_cap(&path, 0).unwrap();
+        assert_eq!(zero.entries.len(), 0);
+        assert!(zero.truncated);
 
         #[cfg(unix)]
         {
@@ -549,6 +563,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(listing.entries.len(), 3);
+        assert!(
+            listing.truncated,
+            "over-cap remote listing must mark truncated"
+        );
         assert_eq!(listing.skipped, 2, "unsafe + duplicate counted before cap");
         // Only the 2 symlinks that fit within the cap of 3 (after "dup") are probed.
         assert_eq!(
@@ -556,6 +574,12 @@ mod tests {
             2,
             "must stop probing symlinks once entry cap is reached"
         );
+        // Exact-cap listing with no extra valid entries is NOT truncated.
+        let exact = list_remote_with_cap(&t, "/dir", "/home", "alice", 9)
+            .await
+            .unwrap();
+        assert_eq!(exact.entries.len(), 9);
+        assert!(!exact.truncated);
     }
 
     #[tokio::test]
@@ -570,6 +594,7 @@ mod tests {
         };
         let listing = list_remote(&t, "/big", "/home", "alice").await.unwrap();
         assert_eq!(listing.entries.len(), MAX_LISTING_ENTRIES);
+        assert!(listing.truncated);
     }
 
     fn tempdir(tag: &str) -> PathBuf {
