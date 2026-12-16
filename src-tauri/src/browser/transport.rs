@@ -56,6 +56,12 @@ impl RemoteNode {
 pub trait RemoteReader: Send + Sync {
     /// Read into `buf` at the current position; returns bytes read (0 = EOF).
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError>;
+    /// Inspect open-handle metadata (`FSTAT`) when supported by the transport
+    /// (Finding #25: verifies the opened handle is still the planned regular
+    /// file and was not swapped between `lstat` and `open_read`).
+    async fn stat(&self) -> Result<Option<RemoteNode>, BrowserError> {
+        Ok(None)
+    }
     /// Close the handle. Always awaited before the engine reports success or
     /// cleans up (M0: cancellation is cooperative at real byte boundaries).
     async fn close(self: Box<Self>) -> Result<(), BrowserError>;
@@ -108,7 +114,6 @@ pub trait SftpTransport: Send + Sync {
 
     /// posix-rename@openssh.com — REPLACES the destination atomically. Only
     /// used with explicit Replace consent, never for no-replace placement.
-    #[allow(dead_code)] // consented-Replace seam; placement never uses it
     async fn posix_rename(&self, from: &str, to: &str) -> Result<(), BrowserError>;
 
     /// hardlink@openssh.com — atomic no-replace for a regular file on the
@@ -146,7 +151,6 @@ pub trait SftpTransport: Send + Sync {
     fn has_hardlink(&self) -> bool;
 
     /// True when the server advertised posix-rename@openssh.com.
-    #[allow(dead_code)] // consented-Replace seam; placement never uses it
     fn has_posix_rename(&self) -> bool;
 
     /// M2b: what the exec-agent probe found for this transport's server

@@ -3,11 +3,8 @@ import type { TransferRecord } from "../types";
 import { browserSetFinishNotifications } from "../lib/browser/api";
 import { useSettings } from "./useSettings";
 import { usePeers } from "./usePeers";
-import { useTransfers, type SendErrorInfoLike } from "./useTransfers";
-import {
-  useIncomingFiles,
-  MAX_TRANSFER_HISTORY,
-} from "./useIncomingFiles";
+import { useTransfers, pruneTransferHistory, type IncomingBridge, type SendErrorInfoLike } from "./useTransfers";
+import { useIncomingFiles } from "./useIncomingFiles";
 
 export { type SendErrorInfoLike } from "./useTransfers";
 
@@ -62,12 +59,7 @@ export function useTailscale(options?: UseTailscaleOptions) {
   // Bridge between useIncomingFiles (owner) and useTransfers (consumer).
   // Created here as a mutable ref, populated below once useIncomingFiles
   // returns its own bridge ref.
-  const incomingBridgeRef = useRef<{
-    peerNameFor: (name: string) => string | undefined;
-    removeIncoming: (name: string) => void;
-    markRecentlyAccepted: (name: string) => void;
-    refreshIncoming: () => void | Promise<void>;
-  } | null>(null);
+  const incomingBridgeRef = useRef<IncomingBridge | null>(null);
 
   const { transfers, setTransfers, sendFile, acceptFile } = useTransfers({
     settingsRef,
@@ -77,7 +69,7 @@ export function useTailscale(options?: UseTailscaleOptions) {
 
   const appendTransfers = useCallback(
     (records: TransferRecord[]) => {
-      setTransfers((prev) => [...records, ...prev].slice(0, MAX_TRANSFER_HISTORY));
+      setTransfers((prev) => pruneTransferHistory([...records, ...prev]));
     },
     [],
   );
@@ -109,5 +101,6 @@ export function useTailscale(options?: UseTailscaleOptions) {
     updateSettings,
     saveDirError,
     pollError,
+    incomingBridgeRef,
   };
 }

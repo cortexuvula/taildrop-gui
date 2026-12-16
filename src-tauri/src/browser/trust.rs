@@ -54,6 +54,28 @@ impl TrustStore {
         self.dir.join(format!("pins.{}.json", flavor.as_str()))
     }
 
+    fn lock_file_path(&self, flavor: ServerFlavor) -> PathBuf {
+        self.dir.join(format!("pins.{}.lock", flavor.as_str()))
+    }
+
+    /// Acquire an interprocess lock for `flavor`'s pin store (Finding #29)
+    /// using Rust std `File::lock()`. Paired with `TRUST_LOCK` so both
+    /// in-process threads and concurrent app instances serialize reload,
+    /// decision, and atomic rename.
+    fn acquire_flavor_lock(&self, flavor: ServerFlavor) -> Result<std::fs::File, BrowserError> {
+        ensure_trust_dir(&self.dir)?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_file_path(flavor))
+            .map_err(|e| BrowserError::new(ErrorKind::Hostkey, format!("trust lock open: {e}")))?;
+        f.lock()
+            .map_err(|e| BrowserError::new(ErrorKind::Hostkey, format!("trust lock: {e}")))?;
+        Ok(f)
+    }
+
     /// Check the offered key against the pin for (flavor, host); record it on
     /// first contact. Returns true when a NEW pin was recorded (accept-new),
     /// false on a pinned match. Err(hostkey) on a changed key — the caller
@@ -65,24 +87,34 @@ impl TrustStore {
         offered_openssh: &str,
     ) -> Result<bool, BrowserError> {
         let _guard = TRUST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let file = self.pin_file(flavor);
-        let mut pins = load_pins(&file)?;
-        let is_new = pin_decision(pins.get(host).map(String::as_str), offered_openssh)?;
-        if is_new {
-            pins.insert(host.to_string(), offered_openssh.to_string());
-            save_pins(&self.dir, &file, &pins)?;
-        }
-        Ok(is_new)
+        let file_lock = self.acquire_flavor_lock(flavor)?;
+        let res = (|| {
+            let file = self.pin_file(flavor);
+            let mut pins = load_pins(&file)?;
+            let is_new = pin_decision(pins.get(host).map(String::as_str), offered_openssh)?;
+            if is_new {
+                pins.insert(host.to_string(), offered_openssh.to_string());
+                save_pins(&self.dir, &file, &pins)?;
+            }
+            Ok(is_new)
+        })();
+        let _ = file_lock.unlock();
+        res
     }
 
     /// Remove a single pin (user-authorized rotation recovery; M2a: wired
     /// to the Known-hosts dialog via `browser_forget_host_key`).
     pub fn forget(&self, flavor: ServerFlavor, host: &str) -> Result<(), BrowserError> {
         let _guard = TRUST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let file = self.pin_file(flavor);
-        let mut pins = load_pins(&file)?;
-        pins.remove(host);
-        save_pins(&self.dir, &file, &pins)
+        let file_lock = self.acquire_flavor_lock(flavor)?;
+        let res = (|| {
+            let file = self.pin_file(flavor);
+            let mut pins = load_pins(&file)?;
+            pins.remove(host);
+            save_pins(&self.dir, &file, &pins)
+        })();
+        let _ = file_lock.unlock();
+        res
     }
 
     /// Every pin across the three per-flavor stores (M2a pin-management UI,
@@ -98,7 +130,15 @@ impl TrustStore {
             ServerFlavor::Openssh,
             ServerFlavor::OpensshWindows,
         ] {
-            for (host, key) in load_pins(&self.pin_file(flavor))? {
+            // If the trust dir does not exist yet, there are no pins to read
+            // (avoid creating directories on read-only listing).
+            if !self.dir.exists() {
+                continue;
+            }
+            let file_lock = self.acquire_flavor_lock(flavor)?;
+            let res = load_pins(&self.pin_file(flavor));
+            let _ = file_lock.unlock();
+            for (host, key) in res? {
                 out.push((flavor, host, key));
             }
         }
@@ -135,7 +175,7 @@ fn load_pins(file: &Path) -> Result<BTreeMap<String, String>, BrowserError> {
     }
 }
 
-fn save_pins(dir: &Path, file: &Path, pins: &BTreeMap<String, String>) -> Result<(), BrowserError> {
+fn ensure_trust_dir(dir: &Path) -> Result<(), BrowserError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -150,6 +190,11 @@ fn save_pins(dir: &Path, file: &Path, pins: &BTreeMap<String, String>) -> Result
         std::fs::create_dir_all(dir)
             .map_err(|e| BrowserError::new(ErrorKind::Other, format!("trust dir: {e}")))?;
     }
+    Ok(())
+}
+
+fn save_pins(dir: &Path, file: &Path, pins: &BTreeMap<String, String>) -> Result<(), BrowserError> {
+    ensure_trust_dir(dir)?;
     // Crash-leftover recovery (W2): sweep stale tmp files for THIS flavor
     // before writing. The mtime guard (older than 1 h) means a concurrent
     // live writer's tmp is never touched; callers hold TRUST_LOCK so
@@ -461,5 +506,60 @@ mod tests {
             std::process::id()
         ));
         p
+    }
+
+    /// Finding #29: `TrustStore` acquires a per-flavor interprocess `File::lock()`
+    /// so concurrent writers (and an externally held OS lock) serialize cleanly
+    /// without losing host-key pins.
+    #[test]
+    fn u3_f29_trust_store_uses_interprocess_file_lock_and_preserves_pins() {
+        let dir = tempfile_like("u3-f29".into());
+        let store = TrustStore::new(&dir);
+        let lock_path = store.lock_file_path(ServerFlavor::Openssh);
+        ensure_trust_dir(&dir).unwrap();
+        let external_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        external_lock.lock().unwrap();
+
+        let dir_clone = dir.clone();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_c = std::sync::Arc::clone(&started);
+        let finished_c = std::sync::Arc::clone(&finished);
+        let worker = std::thread::spawn(move || {
+            let s = TrustStore::new(&dir_clone);
+            started_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            s.check_and_record(ServerFlavor::Openssh, "peer-a", "ssh-ed25519 AAAA")
+                .unwrap();
+            finished_c.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::SeqCst),
+            "TrustStore must block while interprocess OS lock is held"
+        );
+        // Simulate another process writing peer-b while holding the OS lock, then unlock.
+        let mut pins = BTreeMap::new();
+        pins.insert("peer-b".to_string(), "ssh-ed25519 BBBB".to_string());
+        save_pins(&dir, &store.pin_file(ServerFlavor::Openssh), &pins).unwrap();
+        external_lock.unlock().unwrap();
+        drop(external_lock);
+        worker.join().unwrap();
+
+        let all = store.all_pins().unwrap();
+        assert_eq!(
+            all.len(),
+            2,
+            "both peer-a and peer-b pins must survive: {all:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

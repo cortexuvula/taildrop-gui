@@ -124,6 +124,11 @@ impl PlanBuilder {
                         "The other machine sent a link target longer than any real one",
                     ));
                 }
+                if target.contains('\u{FFFD}') {
+                    return Err(bad(
+                        "The other machine sent a link target with undecodable bytes",
+                    ));
+                }
                 if guards::control_char_problem(target).is_some() {
                     return Err(bad(
                         "The other machine sent a link target with control characters",

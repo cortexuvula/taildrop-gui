@@ -159,6 +159,9 @@ export function sanitizeJobs(v: unknown): CopyJobSnapshot[] {
     if (j.destinationChanged !== undefined && !isBool(j.destinationChanged)) {
       continue;
     }
+    if (j.rev !== undefined && !isFiniteNumber(j.rev)) {
+      continue;
+    }
     out.push(j as unknown as CopyJobSnapshot);
   }
   return out;
@@ -187,6 +190,9 @@ export function sanitizeCopyEvent(v: unknown): CopyEvent | null {
   }
   if (v.names !== undefined && !Array.isArray(v.names)) return null;
   if (v.destinationChanged !== undefined && !isBool(v.destinationChanged)) {
+    return null;
+  }
+  if (v.rev !== undefined && !isFiniteNumber(v.rev)) {
     return null;
   }
   return v as unknown as CopyEvent;

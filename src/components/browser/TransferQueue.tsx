@@ -19,6 +19,8 @@ export interface TransferQueueProps {
   pendingCancels?: ReadonlySet<number>;
   cancelErrors?: Readonly<Record<number, string>>;
   liveError?: string | null;
+  snapshotError?: string | null;
+  onRefresh?: () => void;
 }
 
 function stateGlyph(state: CopyJobSnapshot["state"]): string {
@@ -42,11 +44,17 @@ function sourceSummary(job: CopyJobSnapshot): string | null {
 }
 
 export function TransferQueue({ jobs, nameFor, onCancel, onReplace, onDismiss,
-  pendingCancels, cancelErrors, liveError }: TransferQueueProps) {
-  if (jobs.length === 0 && !liveError) return null;
+  pendingCancels, cancelErrors, liveError, snapshotError, onRefresh }: TransferQueueProps) {
+  if (jobs.length === 0 && !liveError && !snapshotError) return null;
   return (
     <>
     {liveError && <div className="status-error" role="status">{liveError}</div>}
+    {snapshotError && (
+      <div className="status-error" role="alert">
+        {snapshotError}{" "}
+        {onRefresh && <button type="button" className="queue-btn" onClick={onRefresh}>Retry queue refresh</button>}
+      </div>
+    )}
     <div className="browser-queue" role="list" aria-label="Copy queue">
       {jobs.map((job) => {
         const dstName = nameFor(job.request.dstTarget);

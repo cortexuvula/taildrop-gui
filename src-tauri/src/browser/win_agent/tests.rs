@@ -1088,5 +1088,184 @@ async fn proven_windows_engine_streams_remote_source_only_through_csharp_sink() 
     Box::new(src).close().await.unwrap();
 }
 
+/// Finding #8 (P1): `WinAgentSink` commits completed files during streaming, so
+/// cancelling or failing after records have been streamed MUST report
+/// `destination_changed = Some(true)` so the UI refreshes the destination pane.
+#[cfg(unix)]
+#[tokio::test]
+async fn u2_f8_win_agent_sink_marks_destination_changed_on_stream_cancel() {
+    use crate::browser::transfer::{run_copy, Side};
+
+    let src = std::env::temp_dir().join(format!(
+        "taildrop-u2-f8-src-{}",
+        crate::browser::transfer::new_stage_tag()
+    ));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"first").unwrap();
+    std::fs::write(
+        src.join("b.txt"),
+        vec![b'b'; crate::browser::transfer::CHUNK + 16],
+    )
+    .unwrap();
+    let dst = TestTransport {
+        proof: b"Z".to_vec(),
+        ..TestTransport::agent()
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    struct CancelAfterFirstFile {
+        inner: Box<dyn crate::browser::agent::ExecChannel>,
+        cancel: tokio_util::sync::CancellationToken,
+        writes: usize,
+    }
+    #[async_trait]
+    impl crate::browser::agent::ExecChannel for CancelAfterFirstFile {
+        async fn write_all(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+            self.inner.write_all(data).await?;
+            self.writes += 1;
+            // Write 1 = recv prefix, Write 2 = F header for a.txt, Write 3 = a.txt payload.
+            // Cancel right after a.txt has been streamed so WinAgentSink has already
+            // transmitted committed-capable records before b.txt starts.
+            if self.writes >= 3 {
+                self.cancel.cancel();
+            }
+            Ok(())
+        }
+        async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+            self.inner.close_stdin().await
+        }
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+            self.inner.read(buf).await
+        }
+        async fn wait_exit(&mut self, timeout: std::time::Duration) -> Option<u32> {
+            self.inner.wait_exit(timeout).await
+        }
+        fn stderr_tail(&self) -> String {
+            self.inner.stderr_tail()
+        }
+    }
+    struct CancelTransport {
+        inner: TestTransport,
+        cancel: tokio_util::sync::CancellationToken,
+    }
+    #[async_trait]
+    impl SftpTransport for CancelTransport {
+        async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+            self.inner.realpath(p).await
+        }
+        async fn read_dir(&self, p: &str) -> Result<Vec<RemoteNode>, BrowserError> {
+            self.inner.read_dir(p).await
+        }
+        async fn stat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+            self.inner.stat(p).await
+        }
+        async fn lstat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+            self.inner.lstat(p).await
+        }
+        async fn mkdir(&self, p: &str, m: u32) -> Result<(), BrowserError> {
+            self.inner.mkdir(p, m).await
+        }
+        async fn remove_file(&self, p: &str) -> Result<(), BrowserError> {
+            self.inner.remove_file(p).await
+        }
+        async fn remove_dir(&self, p: &str) -> Result<(), BrowserError> {
+            self.inner.remove_dir(p).await
+        }
+        async fn rename(&self, f: &str, t: &str) -> Result<(), BrowserError> {
+            self.inner.rename(f, t).await
+        }
+        async fn posix_rename(&self, f: &str, t: &str) -> Result<(), BrowserError> {
+            self.inner.posix_rename(f, t).await
+        }
+        async fn hardlink(&self, f: &str, t: &str) -> Result<(), BrowserError> {
+            self.inner.hardlink(f, t).await
+        }
+        async fn symlink(&self, t: &str, p: &str) -> Result<(), BrowserError> {
+            self.inner.symlink(t, p).await
+        }
+        async fn read_link(&self, p: &str) -> Result<String, BrowserError> {
+            self.inner.read_link(p).await
+        }
+        async fn open_read(&self, p: &str) -> Result<Box<dyn RemoteReader>, BrowserError> {
+            self.inner.open_read(p).await
+        }
+        async fn create_exclusive(
+            &self,
+            p: &str,
+            m: u32,
+        ) -> Result<Box<dyn RemoteWriter>, BrowserError> {
+            self.inner.create_exclusive(p, m).await
+        }
+        async fn set_attrs(
+            &self,
+            p: &str,
+            m: Option<u32>,
+            mt: Option<i64>,
+        ) -> Result<(), BrowserError> {
+            self.inner.set_attrs(p, m, mt).await
+        }
+        fn has_hardlink(&self) -> bool {
+            self.inner.has_hardlink()
+        }
+        fn has_posix_rename(&self) -> bool {
+            self.inner.has_posix_rename()
+        }
+        fn win_agent(&self) -> Option<WinAgent> {
+            self.inner.win_agent()
+        }
+        fn extensions(&self) -> &BTreeMap<String, String> {
+            self.inner.extensions()
+        }
+        async fn open_exec(
+            &self,
+            cmd: &str,
+        ) -> Result<Box<dyn crate::browser::agent::ExecChannel>, BrowserError> {
+            let inner = self.inner.open_exec(cmd).await?;
+            Ok(Box::new(CancelAfterFirstFile {
+                inner,
+                cancel: self.cancel.clone(),
+                writes: 0,
+            }))
+        }
+        async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+            Ok(())
+        }
+    }
+    let dst = CancelTransport {
+        inner: dst,
+        cancel: cancel_trigger,
+    };
+    let emit: Arc<dyn Fn(u8, String, String) + Send + Sync> = Arc::new(|_, _, _| {});
+    let req = crate::browser::CopyRequest {
+        src_target: "local".into(),
+        src_user: None,
+        src_dir: src.to_str().unwrap().into(),
+        dst_target: "windows".into(),
+        dst_user: Some("alice".into()),
+        dst_dir: "C:/data".into(),
+        names: vec!["a.txt".into(), "b.txt".into()],
+        replace: true,
+        replace_names: None,
+    };
+    let err = run_copy(
+        &req,
+        &Side::Local,
+        &Side::Remote {
+            transport: &dst,
+            windows: true,
+        },
+        cancel,
+        emit,
+    )
+    .await
+    .expect_err("cancel during second file must return Cancelled error");
+    assert_eq!(
+        err.destination_changed,
+        Some(true),
+        "Windows copy cancelled after first file streamed must mark destination_changed=true: {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[cfg(windows)]
 mod windows;

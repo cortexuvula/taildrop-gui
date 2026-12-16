@@ -29,23 +29,47 @@ export function usePeers(settings: AppSettings): UsePeersResult {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      ++requestSeqRef.current;
+      clearTimeout(deadlineRef.current);
     };
   }, []);
 
-  const refreshPeers = useCallback(async () => {
-    try {
-      const result = await invoke<unknown>("get_tailscale_status");
-      if (!mountedRef.current) return;
-      // Guard the IPC boundary: malformed entries are dropped rather than
-      // crashing renderers downstream.
-      setPeers(sanitizePeers(result));
-      setError(null);
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setError(toErrorMsg(e));
-    } finally {
-      if (mountedRef.current) setLoading(false);
+  const requestSeqRef = useRef(0);
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const followUpRef = useRef(false);
+  const deadlineRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const refreshPeers = useCallback((): Promise<void> => {
+    ++requestSeqRef.current;
+    if (inFlightRef.current) {
+      followUpRef.current = true;
+      return inFlightRef.current;
     }
+    const request = Promise.resolve().then(async () => {
+      do {
+        followUpRef.current = false;
+        const seq = requestSeqRef.current;
+        try {
+          const result = await Promise.race([
+            invoke<unknown>("get_tailscale_status"),
+            new Promise<never>((_, reject) => {
+              deadlineRef.current = setTimeout(() => reject(new Error("Peer discovery timed out. Checking again shortly.")), 15000);
+            }),
+          ]);
+          if (!mountedRef.current) return;
+          if (seq === requestSeqRef.current && !followUpRef.current) {
+            setPeers(sanitizePeers(result));
+            setError(null);
+          }
+        } catch (e) {
+          if (mountedRef.current) setError(toErrorMsg(e));
+        } finally {
+          clearTimeout(deadlineRef.current);
+          if (mountedRef.current) setLoading(false);
+        }
+      } while (followUpRef.current && mountedRef.current);
+    }).finally(() => { inFlightRef.current = null; });
+    inFlightRef.current = request;
+    return request;
   }, []);
 
   // Poll peers every 10s.
@@ -58,6 +82,7 @@ export function usePeers(settings: AppSettings): UsePeersResult {
   // Immediate refresh on window visibility/focus change (covers both
   // minimize/un-minimize via visibilitychange and occlusion via Tauri focus).
   useEffect(() => {
+    let disposed = false;
     const handleVisible = () => {
       if (!document.hidden) refreshPeers();
     };
@@ -66,14 +91,16 @@ export function usePeers(settings: AppSettings): UsePeersResult {
     let unlistenFocus: (() => void) | undefined;
     getCurrentWindow()
       .onFocusChanged(({ payload: focused }: { payload: boolean }) => {
-        if (focused) refreshPeers();
+        if (focused && !disposed) void refreshPeers();
       })
       .then((fn: () => void) => {
-        unlistenFocus = fn;
+        if (disposed) fn();
+        else unlistenFocus = fn;
       })
       .catch(() => {});
 
     return () => {
+      disposed = true;
       document.removeEventListener("visibilitychange", handleVisible);
       unlistenFocus?.();
     };

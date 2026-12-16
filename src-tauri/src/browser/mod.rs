@@ -406,6 +406,10 @@ pub struct CopyJobSnapshot {
     /// completed or partially placed jobs).
     #[serde(default)]
     pub destination_changed: bool,
+    /// Monotonic per-job revision incremented on every state or progress
+    /// mutation in `JobRegistry` (Finding #40).
+    #[serde(default)]
+    pub rev: u64,
 }
 
 /// `browser-copy-event` payload — mirrors the plugin's event stream shapes
@@ -416,6 +420,8 @@ pub struct CopyEvent {
     pub job_id: u64,
     /// "start" | "progress" | "done"
     pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rev: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -445,6 +451,7 @@ impl CopyEvent {
         Self {
             job_id,
             event: event.to_string(),
+            rev: None,
             count: None,
             pct: None,
             rate: None,
@@ -457,6 +464,11 @@ impl CopyEvent {
             cancelled: None,
             destination_changed: None,
         }
+    }
+
+    pub fn with_rev(mut self, rev: u64) -> Self {
+        self.rev = Some(rev);
+        self
     }
 
     pub fn start(job_id: u64, count: u32) -> Self {
@@ -570,6 +582,17 @@ pub fn human_rate(bytes_per_sec: f64) -> String {
 /// (port of save_config, bin/tailfiles:111-117). Corrupt files fall back to
 /// defaults rather than failing (load_config behavior) — a broken config
 /// must never brick browsing.
+/// Process-local mutex paired with the sidecar `File::lock()` so both threads
+/// inside one process AND multiple app processes serialize read-modify-write
+/// config transactions (Finding #28).
+static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Persistent per-host saved users + last remote, atomic writes to JSON
+/// (port of save_config, bin/tailfiles:111-117). Read-only `load()` falls back
+/// to defaults if missing or corrupt so browsing is never bricked; mutating
+/// transactions serialize across threads and processes via a sidecar lock file,
+/// write unique temp files with atomic rename, and refuse to silently overwrite
+/// a corrupt config file (Finding #28).
 pub struct ConfigStore {
     path: PathBuf,
 }
@@ -584,27 +607,101 @@ impl ConfigStore {
         &self.path
     }
 
-    pub fn load(&self) -> BrowserConfig {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => BrowserConfig::default(),
-        }
+    fn lock_path(&self) -> PathBuf {
+        let mut p = self.path.as_os_str().to_os_string();
+        p.push(".lock");
+        PathBuf::from(p)
     }
 
-    /// Atomic write: tmp + rename (never leaves a half-written config).
-    pub fn save(&self, cfg: &BrowserConfig) -> Result<(), BrowserError> {
+    fn acquire_file_lock(&self) -> Result<std::fs::File, BrowserError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| BrowserError::other(format!("config dir: {e}")))?;
         }
-        let tmp = self.path.with_extension("tmp");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .map_err(|e| BrowserError::other(format!("config lock open: {e}")))?;
+        lock_file
+            .lock()
+            .map_err(|e| BrowserError::other(format!("config lock: {e}")))?;
+        Ok(lock_file)
+    }
+
+    fn load_strict_unlocked(&self) -> Result<BrowserConfig, BrowserError> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                BrowserError::other(format!(
+                    "config {} is corrupt ({e}); refusing to overwrite",
+                    self.path.display()
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BrowserConfig::default()),
+            Err(e) => Err(BrowserError::other(format!("config read: {e}"))),
+        }
+    }
+
+    fn save_unlocked(&self, cfg: &BrowserConfig) -> Result<(), BrowserError> {
+        use std::io::Write;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| BrowserError::other(format!("config dir: {e}")))?;
+        }
+        let nonce: u64 = rand::Rng::random(&mut rand::rng());
+        let tmp = self
+            .path
+            .with_extension(format!("tmp-{}-{nonce:016x}", std::process::id()));
         let payload = serde_json::to_vec_pretty(cfg)
             .map_err(|e| BrowserError::other(format!("config encode: {e}")))?;
-        std::fs::write(&tmp, &payload)
-            .map_err(|e| BrowserError::other(format!("config write: {e}")))?;
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| BrowserError::other(format!("config commit: {e}")))?;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(BrowserError::other(format!("config write: {e}")));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(BrowserError::other(format!("config commit: {e}")));
+        }
         Ok(())
+    }
+
+    fn update<F>(&self, mutate: F) -> Result<(), BrowserError>
+    where
+        F: FnOnce(&mut BrowserConfig) -> Result<(), BrowserError>,
+    {
+        let _inproc = CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let lock_file = self.acquire_file_lock()?;
+        let res = (|| {
+            let mut cfg = self.load_strict_unlocked()?;
+            mutate(&mut cfg)?;
+            self.save_unlocked(&cfg)
+        })();
+        let _ = lock_file.unlock();
+        res
+    }
+
+    pub fn load(&self) -> BrowserConfig {
+        let _inproc = CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _lock = self.acquire_file_lock().ok();
+        match std::fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => BrowserConfig::default(),
+        }
     }
 
     /// Saved user for a host, validated against the plugin's USER_RE
@@ -619,30 +716,32 @@ impl ConfigStore {
     }
 
     pub fn set_user(&self, host: &str, user: Option<String>) -> Result<(), BrowserError> {
-        let mut cfg = self.load();
-        match user {
-            Some(u) if valid_user(&u) => {
-                cfg.hosts.entry(host.to_string()).or_default().user = Some(u);
-            }
-            Some(_) => {
-                return Err(BrowserError::new(
-                    ErrorKind::Account,
-                    "That doesn't look like a usable account name",
-                ))
-            }
-            None => {
-                if let Some(entry) = cfg.hosts.get_mut(host) {
-                    entry.user = None;
+        self.update(|cfg| {
+            match user {
+                Some(u) if valid_user(&u) => {
+                    cfg.hosts.entry(host.to_string()).or_default().user = Some(u);
+                }
+                Some(_) => {
+                    return Err(BrowserError::new(
+                        ErrorKind::Account,
+                        "That doesn't look like a usable account name",
+                    ));
+                }
+                None => {
+                    if let Some(entry) = cfg.hosts.get_mut(host) {
+                        entry.user = None;
+                    }
                 }
             }
-        }
-        self.save(&cfg)
+            Ok(())
+        })
     }
 
     pub fn set_last(&self, host: &str) -> Result<(), BrowserError> {
-        let mut cfg = self.load();
-        cfg.last = host.to_string();
-        self.save(&cfg)
+        self.update(|cfg| {
+            cfg.last = host.to_string();
+            Ok(())
+        })
     }
 
     /// S-2 (owner decision): the copy-finish notification gate. Mirrored
@@ -653,9 +752,10 @@ impl ConfigStore {
     }
 
     pub fn set_notify(&self, enabled: bool) -> Result<(), BrowserError> {
-        let mut cfg = self.load();
-        cfg.notify = enabled;
-        self.save(&cfg)
+        self.update(|cfg| {
+            cfg.notify = enabled;
+            Ok(())
+        })
     }
 }
 
@@ -739,9 +839,12 @@ mod tests {
         let cfg = store.load();
         assert_eq!(cfg.last, "");
         assert!(cfg.hosts.is_empty());
-        // Writing over the corrupt file recovers it.
-        store.set_last("studio").unwrap();
-        assert_eq!(ConfigStore::new(path.clone()).load().last, "studio");
+        // Finding #28: mutating transactions refuse to silently wipe corrupt JSON.
+        assert!(
+            store.set_last("studio").is_err(),
+            "mutating a corrupt config must not silently overwrite it"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -799,6 +902,57 @@ mod tests {
         assert!(
             !ConfigStore::new(path.clone()).notify_enabled(),
             "set-off suppresses again"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Finding #28: concurrent `ConfigStore` mutations serialize across threads
+    /// with unique temp files (zero lost updates), and mutating a corrupt JSON
+    /// file fails closed instead of silently overwriting it with defaults.
+    #[test]
+    fn u3_f28_config_store_serializes_concurrent_updates_and_preserves_corrupt_file() {
+        let path = config_tmp("u3-f28");
+        let store = std::sync::Arc::new(ConfigStore::new(path.clone()));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let s = std::sync::Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                s.set_user(&format!("host-{i}"), Some(format!("user{i}")))
+                    .unwrap();
+                if i == 0 {
+                    s.set_notify(true).unwrap();
+                }
+                if i == 7 {
+                    s.set_last("host-7").unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let cfg = store.load();
+        assert!(cfg.notify, "notify update must not be clobbered");
+        assert_eq!(cfg.last, "host-7", "last-host update must not be clobbered");
+        for i in 0..8 {
+            assert_eq!(
+                cfg.hosts
+                    .get(&format!("host-{i}"))
+                    .and_then(|h| h.user.as_deref()),
+                Some(format!("user{i}").as_str()),
+                "host-{i} update must not be lost under concurrency"
+            );
+        }
+
+        // Corrupt JSON: mutating transaction must refuse instead of silently resetting.
+        std::fs::write(&path, b"{corrupt").unwrap();
+        let err = store
+            .set_last("other")
+            .expect_err("mutating a corrupt config file must refuse instead of wiping it");
+        assert!(err.message.contains("corrupt"), "{err:?}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{corrupt",
+            "corrupt config bytes must not be overwritten"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

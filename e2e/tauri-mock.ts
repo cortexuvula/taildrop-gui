@@ -284,6 +284,7 @@ for (let i = 0; i < manyPeers; i++) {
 
 interface MockJob {
   id: number;
+  rev: number;
   state: "queued" | "running" | "done" | "failed" | "cancelled";
   label: string;
   pct: number;
@@ -383,6 +384,7 @@ function startJob(req: Record<string, unknown>): number {
   const names = (req.names as string[]) ?? [];
   const job: MockJob = {
     id,
+    rev: 1,
     state: "queued",
     label: names.length === 1 ? names[0] : `${names.length} items`,
     pct: 0,
@@ -394,8 +396,9 @@ function startJob(req: Record<string, unknown>): number {
     destinationChanged: false,
   };
   browserState.jobs.push(job);
-  emit("browser-copy-event", { jobId: id, event: "start", count: names.length, destinationChanged: false });
   job.state = "running";
+  ++job.rev;
+  emit("browser-copy-event", { jobId: id, rev: job.rev, event: "start", count: names.length, destinationChanged: false });
   const dstTarget = String(req.dstTarget);
   const dstDir = String(req.dstDir);
   const replace = Boolean(req.replace);
@@ -410,8 +413,9 @@ function startJob(req: Record<string, unknown>): number {
       job.pct = pct;
       job.rate = "12 MB/s";
       job.file = names[0] ?? "";
+      ++job.rev;
       emit("browser-copy-event", {
-        jobId: id, event: "progress", pct, rate: job.rate, file: job.file, destinationChanged: job.destinationChanged,
+        jobId: id, rev: job.rev, event: "progress", pct, rate: job.rate, file: job.file, destinationChanged: job.destinationChanged,
       });
       return;
     }
@@ -428,8 +432,9 @@ function startJob(req: Record<string, unknown>): number {
       job.kind = "exists";
       job.names = collide;
       job.error = `${collide.join(", ")} already exist in ${dstDir}`;
+      ++job.rev;
       emit("browser-copy-event", {
-        jobId: id, event: "done", ok: false, kind: "exists", names: collide, error: job.error, destinationChanged: false,
+        jobId: id, rev: job.rev, event: "done", ok: false, kind: "exists", names: collide, error: job.error, destinationChanged: false,
       });
       return;
     }
@@ -444,7 +449,8 @@ function startJob(req: Record<string, unknown>): number {
       }
     }
     job.state = "done";
-    emit("browser-copy-event", { jobId: id, event: "done", ok: true, skipped: 0, destinationChanged: job.destinationChanged });
+    ++job.rev;
+    emit("browser-copy-event", { jobId: id, rev: job.rev, event: "done", ok: true, skipped: 0, destinationChanged: job.destinationChanged });
   }, tickMs);
   browserState.timers.set(id, timer);
   return id;
@@ -630,7 +636,8 @@ async function handle(cmd: string, args: InvokeArgs): Promise<unknown> {
       browserState.timers.delete(id);
       if (job && (job.state === "running" || job.state === "queued")) {
         job.state = "cancelled";
-        emit("browser-copy-event", { jobId: id, event: "done", ok: false, cancelled: true, destinationChanged: job.destinationChanged });
+        ++job.rev;
+        emit("browser-copy-event", { jobId: id, rev: job.rev, event: "done", ok: false, cancelled: true, destinationChanged: job.destinationChanged });
       }
       return null;
     }

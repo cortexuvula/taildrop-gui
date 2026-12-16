@@ -107,6 +107,7 @@ function App() {
     updateSettings,
     saveDirError,
     pollError,
+    incomingBridgeRef,
   } = useTailscale({ onSendError });
 
   // TD-05: durable receipt state — events + replay + recovery actions
@@ -120,7 +121,7 @@ function App() {
     clearStagingOpError,
     retryInbox,
     showInFolder,
-  } = useReceipts({ settings });
+  } = useReceipts({ settings, incomingBridgeRef });
 
   // Mount-time diagnostic: one summary log (not per-render noise).
   // Intentionally empty deps — we only want this on first mount.

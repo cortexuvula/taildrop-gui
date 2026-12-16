@@ -762,6 +762,8 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
         pendingCancels={transfers.pendingCancels}
         cancelErrors={transfers.cancelErrors}
         liveError={transfers.liveError}
+        snapshotError={transfers.snapshotError}
+        onRefresh={() => void transfers.resync()}
         nameFor={nameFor}
         onCancel={(id) => void transfers.cancel(id)}
         onReplace={openReplace}

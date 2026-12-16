@@ -212,7 +212,7 @@ impl ReceiptStore {
         peer_name: Option<String>,
         receive_id: Option<String>,
     ) -> TransferReceipt {
-        let receipt = Self::record_with_timestamp(
+        Self::record_and_emit_with_timestamp(
             filename,
             saved_path,
             size,
@@ -222,6 +222,42 @@ impl ReceiptStore {
             None,
             now_ms(),
             receive_id,
+        )
+    }
+
+    /// Assign the next monotonic sequence number, store the receipt, and
+    /// broadcast it under the SAME lock critical section (Finding #16) so
+    /// broadcast delivery order strictly matches `seq` order.
+    #[allow(clippy::too_many_arguments)]
+    fn record_and_emit_with_timestamp(
+        filename: &str,
+        saved_path: &str,
+        size: u64,
+        peer_name: Option<String>,
+        status: &'static str,
+        error: Option<String>,
+        recovery: Option<Recovery>,
+        timestamp: u64,
+        receive_id: Option<String>,
+    ) -> TransferReceipt {
+        let saved_name = std::path::Path::new(saved_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(filename)
+            .to_string();
+        let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let receipt = Self::record_locked(
+            &mut inner,
+            filename.to_string(),
+            saved_name,
+            saved_path.to_string(),
+            size,
+            peer_name,
+            status,
+            error,
+            recovery,
+            timestamp,
+            receive_id,
         );
         let _ = STORE.events.send(receipt.clone());
         receipt
@@ -230,6 +266,7 @@ impl ReceiptStore {
     /// Test/internal variant with an explicit completion timestamp (retention
     /// tests need receipts that are already old).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn record_with_timestamp(
         filename: &str,
         saved_path: &str,
@@ -275,7 +312,7 @@ impl ReceiptStore {
         recovery: Recovery,
         receive_id: Option<String>,
     ) -> TransferReceipt {
-        let receipt = Self::record_with_timestamp(
+        Self::record_and_emit_with_timestamp(
             filename,
             "",
             0,
@@ -285,48 +322,40 @@ impl ReceiptStore {
             Some(recovery),
             now_ms(),
             receive_id,
-        );
-        let _ = STORE.events.send(receipt.clone());
-        receipt
+        )
     }
 
     /// Attach `receive_id` to the most recent recorded `"saved"` receipt for
     /// `(filename, saved_path)` (used by the CLI ack fast-path when background
     /// drain recorded the receipt before the user clicked Accept) and emit an
-    /// updated receipt event with a fresh `seq` so the frontend reconciles it.
+    /// updated receipt event with a fresh `seq` under the same lock critical
+    /// section (Finding #16) so the frontend reconciles it in strict seq order.
     #[allow(dead_code)] // used on macOS/Windows CLI ack fast path
     pub fn attach_receive_id_to_saved(filename: &str, saved_path: &str, receive_id: &str) {
-        let updated = {
-            let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let mut found_idx = None;
-            for (idx, r) in inner.receipts.iter().enumerate().rev() {
-                if r.status == "saved"
-                    && r.filename == filename
-                    && r.saved_path == saved_path
-                    && r.receive_id.is_none()
-                {
-                    found_idx = Some(idx);
-                    break;
-                }
+        let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut found_idx = None;
+        for (idx, r) in inner.receipts.iter().enumerate().rev() {
+            if r.status == "saved"
+                && r.filename == filename
+                && r.saved_path == saved_path
+                && r.receive_id.is_none()
+            {
+                found_idx = Some(idx);
+                break;
             }
-            if let Some(idx) = found_idx {
-                let seq = inner.next_seq;
-                inner.next_seq += 1;
-                if seq > inner.highest_seq_ever {
-                    inner.highest_seq_ever = seq;
-                }
-                let mut cloned = inner.receipts[idx].clone();
-                cloned.seq = seq;
-                cloned.receive_id = Some(receive_id.to_string());
-                inner.receipts.remove(idx);
-                inner.receipts.push_back(cloned.clone());
-                Some(cloned)
-            } else {
-                None
+        }
+        if let Some(idx) = found_idx {
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
+            if seq > inner.highest_seq_ever {
+                inner.highest_seq_ever = seq;
             }
-        };
-        if let Some(receipt) = updated {
-            let _ = STORE.events.send(receipt);
+            let mut cloned = inner.receipts[idx].clone();
+            cloned.seq = seq;
+            cloned.receive_id = Some(receive_id.to_string());
+            inner.receipts.remove(idx);
+            inner.receipts.push_back(cloned.clone());
+            let _ = STORE.events.send(cloned);
         }
     }
 
@@ -374,7 +403,7 @@ impl ReceiptStore {
     /// shortened file salvages just as successfully as a complete one. It
     /// must never be reported as an ordinary successful download.
     pub fn record_salvaged(filename: &str, saved_path: &str, size: u64) -> TransferReceipt {
-        let receipt = Self::record_with_timestamp(
+        Self::record_and_emit_with_timestamp(
             filename,
             saved_path,
             size,
@@ -384,9 +413,7 @@ impl ReceiptStore {
             None,
             now_ms(),
             None,
-        );
-        let _ = STORE.events.send(receipt.clone());
-        receipt
+        )
     }
 
     /// Whether a saved receipt exists for this exact landing (filename AND
@@ -414,8 +441,11 @@ impl ReceiptStore {
 
     /// Resolve an acknowledgement through its recorded landing path. A CLI
     /// drain may have renamed the incoming file to avoid an existing name.
-    /// Keep repeated acknowledgements on the same attempt, then prefer a
-    /// landing not yet correlated with a frontend accept attempt.
+    /// Finding #5: only match the same `receive_id` (priority 0) or an
+    /// unacknowledged background landing with `receive_id == None` (priority 1).
+    /// Receipts already correlated to another `receive_id` are strictly
+    /// excluded so a new receive attempt with the same filename never
+    /// acknowledges an older landing without draining the new inbox item.
     #[allow(dead_code)] // CLI acknowledgement on macOS/Windows
     pub fn saved_landing_to_ack(
         filename: &str,
@@ -433,16 +463,17 @@ impl ReceiptStore {
                         && r.filename == filename
                         && std::path::Path::new(&r.saved_path).parent() == Some(save_dir)
                 })
-                .map(|r| {
+                .filter_map(|r| {
                     let priority = if receive_id.is_some() && r.receive_id.as_deref() == receive_id
                     {
                         0
                     } else if r.receive_id.is_none() {
                         1
                     } else {
-                        2
+                        // Receipt belongs to a different receive attempt — never reuse.
+                        return None;
                     };
-                    (priority, r.saved_path.clone())
+                    Some((priority, r.saved_path.clone()))
                 })
                 .collect()
         };
@@ -1042,6 +1073,94 @@ mod tests {
         assert!(
             updated.seq > plain.seq,
             "attaching receive_id must advance seq so incremental cursors observe it"
+        );
+    }
+
+    /// Finding #5: `saved_landing_to_ack` must exclude receipts already bound
+    /// to a different `receive_id` instead of returning an old file for a new
+    /// receive attempt with the same filename.
+    #[test]
+    fn u1_f5_saved_landing_to_ack_excludes_other_receive_ids() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        ReceiptStore::reset_for_tests();
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-u1-f5-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("report.txt");
+        std::fs::write(&saved, b"old attempt").unwrap();
+
+        ReceiptStore::record_saved_with_receive_id(
+            "report.txt",
+            &saved.to_string_lossy(),
+            11,
+            None,
+            Some("old-attempt".into()),
+        );
+
+        // Different receive_id MUST NOT match the old attempt's receipt.
+        assert_eq!(
+            ReceiptStore::saved_landing_to_ack("report.txt", &dir, Some("new-attempt")),
+            None,
+            "new receive attempt must not acknowledge another attempt's saved receipt"
+        );
+        // Same receive_id still matches (idempotent retry).
+        assert_eq!(
+            ReceiptStore::saved_landing_to_ack("report.txt", &dir, Some("old-attempt")),
+            Some(saved.to_string_lossy().into_owned())
+        );
+        // Uncorrelated caller (None) also must not steal another attempt's receipt.
+        assert_eq!(
+            ReceiptStore::saved_landing_to_ack("report.txt", &dir, None),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finding #16 (backend): receipt sequence assignment and broadcast
+    /// emission share the same lock so concurrent writers always emit strictly
+    /// ascending `seq` values.
+    #[test]
+    fn u1_f16_receipt_broadcast_matches_monotonic_seq_order() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        ReceiptStore::reset_for_tests();
+        let mut rx = ReceiptStore::subscribe_global();
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10 {
+                    let name = format!("f-{t}-{i}.txt");
+                    let path = format!("/tmp/{name}");
+                    ReceiptStore::record_saved_with_receive_id(&name, &path, 1, None, None);
+                    ReceiptStore::attach_receive_id_to_saved(&name, &path, &format!("rid-{t}-{i}"));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let mut prev_seq = 0u64;
+        let mut received = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                ev.seq > prev_seq,
+                "out-of-order broadcast event: {} after {}",
+                ev.seq,
+                prev_seq
+            );
+            prev_seq = ev.seq;
+            received += 1;
+        }
+        assert_eq!(
+            received, 80,
+            "all 40 saves + 40 attaches must be observed in order"
         );
     }
 }

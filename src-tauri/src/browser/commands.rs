@@ -278,7 +278,7 @@ struct JobSlot {
 pub enum BeginResult {
     /// Already cancelled before pump picked it up; `emit` indicates whether
     /// `done_cancelled` still needs to be emitted.
-    Cancelled { emit: bool },
+    Cancelled { emit: bool, rev: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +286,7 @@ pub struct CancelOutcome {
     pub found: bool,
     /// True when the job was `Queued` and immediately flipped to `Cancelled`.
     pub cancelled_queued: bool,
+    pub rev: u64,
 }
 
 pub struct JobRegistry {
@@ -325,6 +326,7 @@ impl JobRegistry {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0),
             destination_changed: false,
+            rev: 1,
         };
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         map.insert(
@@ -362,7 +364,7 @@ impl JobRegistry {
     pub fn begin_or_cancelled(
         &self,
         id: u64,
-    ) -> Result<(CopyRequest, CancellationToken), Option<BeginResult>> {
+    ) -> Result<(CopyRequest, CancellationToken, u64), Option<BeginResult>> {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(slot) = map.get_mut(&id) else {
             return Err(None);
@@ -374,15 +376,26 @@ impl JobRegistry {
             }
             let emit = !slot.cancel_emitted;
             slot.cancel_emitted = true;
-            return Err(Some(BeginResult::Cancelled { emit }));
+            if emit {
+                slot.snap.rev = slot.snap.rev.saturating_add(1);
+            }
+            return Err(Some(BeginResult::Cancelled {
+                emit,
+                rev: slot.snap.rev,
+            }));
         }
         slot.snap.state = JobState::Running;
-        Ok((slot.snap.request.clone(), slot.cancel.clone()))
+        slot.snap.rev = slot.snap.rev.saturating_add(1);
+        Ok((
+            slot.snap.request.clone(),
+            slot.cancel.clone(),
+            slot.snap.rev,
+        ))
     }
 
     #[cfg(test)]
     pub fn begin(&self, id: u64) -> Option<(CopyRequest, CancellationToken)> {
-        self.begin_or_cancelled(id).ok()
+        self.begin_or_cancelled(id).ok().map(|(r, c, _)| (r, c))
     }
 
     /// Cancel a queued or running job. Queued jobs flip straight to
@@ -401,17 +414,20 @@ impl JobRegistry {
                     slot.snap.file.clear();
                     if !slot.cancel_emitted {
                         slot.cancel_emitted = true;
+                        slot.snap.rev = slot.snap.rev.saturating_add(1);
                         cancelled_queued = true;
                     }
                 }
                 CancelOutcome {
                     found: true,
                     cancelled_queued,
+                    rev: slot.snap.rev,
                 }
             }
             None => CancelOutcome {
                 found: false,
                 cancelled_queued: false,
+                rev: 0,
             },
         }
     }
@@ -421,16 +437,19 @@ impl JobRegistry {
         self.cancel_with_outcome(id).found
     }
 
-    pub fn update_progress(&self, id: u64, pct: u8, rate: String, file: String) {
+    pub fn update_progress(&self, id: u64, pct: u8, rate: String, file: String) -> u64 {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(slot) = map.get_mut(&id) {
             slot.snap.pct = pct;
             slot.snap.rate = rate;
             slot.snap.file = file;
+            slot.snap.rev = slot.snap.rev.saturating_add(1);
+            return slot.snap.rev;
         }
+        0
     }
 
-    pub fn finish_done(&self, id: u64, skipped: u32) {
+    pub fn finish_done(&self, id: u64, skipped: u32) -> u64 {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(slot) = map.get_mut(&id) {
             slot.snap.state = JobState::Done;
@@ -438,10 +457,13 @@ impl JobRegistry {
             slot.snap.skipped = skipped;
             slot.snap.destination_changed = true;
             slot.snap.file.clear();
+            slot.snap.rev = slot.snap.rev.saturating_add(1);
+            return slot.snap.rev;
         }
+        0
     }
 
-    pub fn finish_failed(&self, id: u64, err: &BrowserError, cancelled: bool) {
+    pub fn finish_failed(&self, id: u64, err: &BrowserError, cancelled: bool) -> u64 {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(slot) = map.get_mut(&id) {
             slot.snap.state = if cancelled {
@@ -454,7 +476,10 @@ impl JobRegistry {
             slot.snap.names = err.names.clone();
             slot.snap.destination_changed = err.destination_changed.unwrap_or(false);
             slot.snap.file.clear();
+            slot.snap.rev = slot.snap.rev.saturating_add(1);
+            return slot.snap.rev;
         }
+        0
     }
 
     pub fn snapshots(&self) -> Vec<CopyJobSnapshot> {
@@ -622,7 +647,7 @@ async fn open_side(
     if target == LOCAL_TARGET {
         return Ok(OwnedSide::Local);
     }
-    let user = state.ctx.resolve_user(target, as_user)?;
+    let user = state.ctx.resolve_user(target, as_user).await?;
     let meta = state.peers.meta(target).await;
     let ts_keys = meta
         .as_ref()
@@ -669,33 +694,37 @@ async fn open_side(
 }
 
 async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
-    let (req, cancel) = match state.jobs.begin_or_cancelled(id) {
-        Ok(pair) => pair,
-        Err(Some(BeginResult::Cancelled { emit })) => {
+    let (req, cancel, start_rev) = match state.jobs.begin_or_cancelled(id) {
+        Ok(triple) => triple,
+        Err(Some(BeginResult::Cancelled { emit, rev })) => {
             if emit {
-                let _ = app.emit(COPY_EVENT, CopyEvent::done_cancelled(id));
+                let _ = app.emit(COPY_EVENT, CopyEvent::done_cancelled(id).with_rev(rev));
             }
             return;
         }
         Err(None) => return,
     };
-    let _ = app.emit(COPY_EVENT, CopyEvent::start(id, req.names.len() as u32));
+    let _ = app.emit(
+        COPY_EVENT,
+        CopyEvent::start(id, req.names.len() as u32).with_rev(start_rev),
+    );
 
     let result = execute_copy(app, state, id, &req, &cancel).await;
     match result {
         Ok(skipped) => {
-            state.jobs.finish_done(id, skipped);
-            let _ = app.emit(COPY_EVENT, CopyEvent::done_ok(id, skipped));
+            let rev = state.jobs.finish_done(id, skipped);
+            let _ = app.emit(COPY_EVENT, CopyEvent::done_ok(id, skipped).with_rev(rev));
             // M2a: desktop notification when the job settles done.
             notify_finish(app, state, id);
         }
         Err(e) => {
             let cancelled = transfer::is_cancelled(&e) || cancel.is_cancelled();
-            state.jobs.finish_failed(id, &e, cancelled);
+            let rev = state.jobs.finish_failed(id, &e, cancelled);
             let event = if cancelled {
                 CopyEvent::done_cancelled_with_changed(id, e.destination_changed.unwrap_or(false))
+                    .with_rev(rev)
             } else {
-                CopyEvent::done_err(id, &e)
+                CopyEvent::done_err(id, &e).with_rev(rev)
             };
             let _ = app.emit(COPY_EVENT, event);
             if !cancelled {
@@ -714,35 +743,54 @@ async fn execute_copy(
     req: &CopyRequest,
     cancel: &CancellationToken,
 ) -> Result<u32, BrowserError> {
-    // Resolve both sides (accounts pinned from the request — never re-read).
-    let src_side = open_side(state, &req.src_target, req.src_user.as_deref()).await?;
-    // Same host + same account: one connection serves both sides (the
-    // plugin's same-host copy rule; two accounts are refused in preflight).
+    if cancel.is_cancelled() {
+        return Err(BrowserError::other("Cancelled").with_destination_changed(false));
+    }
+    // Finding #19: observe cancellation during endpoint preparation so a
+    // cancelled job stops before connecting/probing remote hosts.
+    let src_side = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(BrowserError::other("Cancelled").with_destination_changed(false));
+        }
+        res = open_side(state, &req.src_target, req.src_user.as_deref()) => res?,
+    };
     let dst_same_as_src = req.dst_target == req.src_target
         && req.dst_user == req.src_user
         && req.dst_target != LOCAL_TARGET;
     let dst_side = if dst_same_as_src {
         None
     } else {
-        match open_side(state, &req.dst_target, req.dst_user.as_deref()).await {
+        let open_dst = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(BrowserError::other("Cancelled").with_destination_changed(false))
+            }
+            res = open_side(state, &req.dst_target, req.dst_user.as_deref()) => res,
+        };
+        match open_dst {
             Ok(side) => Some(side),
             Err(e) => {
-                // One-side open failure (M2a: e.g. the destination's auth is
-                // refused while the source connected fine): close the source
-                // session before propagating — no leaked connections, and
-                // nothing was staged anywhere yet, so no partial destination
-                // can exist.
                 close_side(src_side).await;
                 return Err(e);
             }
         }
     };
 
-    // Sources never need a Windows helper. Same-host copies borrow the source
-    // connection but MUST still prove it in its destination role.
     if let OwnedSide::Remote(remote) = dst_side.as_ref().unwrap_or(&src_side) {
         if remote.windows {
-            attach_windows_agent(state, &req.dst_target, &remote.transport).await;
+            let cancelled = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => true,
+                _ = attach_windows_agent(state, &req.dst_target, &remote.transport) => false,
+            };
+            if cancelled {
+                close_side(src_side).await;
+                if let Some(dst) = dst_side {
+                    close_side(dst).await;
+                }
+                return Err(BrowserError::other("Cancelled").with_destination_changed(false));
+            }
         }
     }
     let result = run_with_sides(app, state, id, req, cancel, &src_side, dst_side.as_ref()).await;
@@ -832,7 +880,9 @@ async fn run_with_sides(
         .cloned()
         .collect();
     if !check_names.is_empty() {
-        let clash = transfer::existing_names(&dst_ref, &req.dst_dir, &check_names).await?;
+        let clash =
+            transfer::existing_names_cancellable(&dst_ref, &req.dst_dir, &check_names, cancel)
+                .await?;
         if !clash.is_empty() {
             return Err(
                 BrowserError::exists(clash, &req.dst_dir, false).with_destination_changed(false)
@@ -843,8 +893,11 @@ async fn run_with_sides(
     let jobs = Arc::clone(&state.jobs);
     let app2 = app.clone();
     let emit: Arc<dyn Fn(u8, String, String) + Send + Sync> = Arc::new(move |pct, file, rate| {
-        jobs.update_progress(id, pct, rate.clone(), file.clone());
-        let _ = app2.emit(COPY_EVENT, CopyEvent::progress(id, pct, rate, file));
+        let rev = jobs.update_progress(id, pct, rate.clone(), file.clone());
+        let _ = app2.emit(
+            COPY_EVENT,
+            CopyEvent::progress(id, pct, rate, file).with_rev(rev),
+        );
     });
 
     let outcome = transfer::run_copy(req, &src_ref, &dst_ref, cancel.clone(), emit).await?;
@@ -893,7 +946,7 @@ async fn probe_impl(
             format!("{host:?} is not a usable host name"),
         ));
     }
-    let user = state.ctx.resolve_user(host, as_user)?;
+    let user = state.ctx.resolve_user(host, as_user).await?;
     if use_cache {
         if let Some(mut info) = state.probes.get(host, &user) {
             // Listings may have cached OS/home without probing the helper. Never
@@ -949,7 +1002,7 @@ pub async fn browser_ls(
             format!("{target:?} is not a usable host name"),
         ));
     }
-    let user = state.ctx.resolve_user(&target, as_user.as_deref())?;
+    let user = state.ctx.resolve_user(&target, as_user.as_deref()).await?;
     let home_hint = state
         .probes
         .get(&target, &user)
@@ -1025,7 +1078,10 @@ pub async fn browser_cancel_copy(
     let outcome = state.jobs.cancel_with_outcome(job_id);
     if outcome.found {
         if outcome.cancelled_queued {
-            let _ = app.emit(COPY_EVENT, CopyEvent::done_cancelled(job_id));
+            let _ = app.emit(
+                COPY_EVENT,
+                CopyEvent::done_cancelled(job_id).with_rev(outcome.rev),
+            );
         }
         Ok(())
     } else {
@@ -1251,9 +1307,12 @@ pub async fn browser_delete(
     if target == LOCAL_TARGET {
         return local_delete(&paths);
     }
-    // Fresh probe: the guard needs THIS machine's current home (never a
-    // cached one — invariant §4.10 "home probed fresh per delete").
-    let probe = probe_impl(&state, &target, as_user.as_deref(), false).await?;
+    // Finding #33: resolve optional account ONCE at command entry and pin BOTH
+    // the fresh home probe and the mutation transport to that exact account,
+    // verifying account equality so a concurrent saved-account change cannot
+    // mix Alice's home guard with Bob's delete transport.
+    let pinned_user = state.ctx.resolve_user(&target, as_user.as_deref()).await?;
+    let probe = probe_impl(&state, &target, Some(&pinned_user), false).await?;
     if !probe.posix && !probe.win_agent {
         return Err(win_agent::unavailable());
     }
@@ -1262,7 +1321,14 @@ pub async fn browser_delete(
     } else {
         vec![probe.home.clone()]
     };
-    let transport = open_remote_mut(&state, &target, as_user.as_deref()).await?;
+    let transport = open_remote_mut(&state, &target, Some(&probe.user)).await?;
+    if transport.user() != probe.user {
+        let _ = Box::new(transport).close().await;
+        return Err(BrowserError::new(
+            ErrorKind::Account,
+            "Delete account changed between probe and mutation; aborted safely",
+        ));
+    }
     let windows = transport.flavor().is_windows();
     if windows {
         attach_windows_agent(&state, &target, &transport).await;
@@ -1339,25 +1405,19 @@ pub async fn browser_delete(
                 }
             }
         }
-        let mut done = 0usize;
+        // Finding #32: pre-validate the COMPLETE deletion plan before any
+        // mutation so an unsafe child name anywhere in the tree refuses with
+        // literally zero deletions; then execute post-order while tracking
+        // actual partial deletions (top-level AND nested children).
+        let mut plan: Vec<DeleteStep> = Vec::new();
         for p in &resolved {
-            remote_delete_one(&transport, p, 0).await.map_err(|mut e| {
-                e.message = format!(
-                    "{}{}",
-                    e.message,
-                    if done == 0 {
-                        String::new()
-                    } else {
-                        format!(" The {done} before it were deleted.")
-                    }
-                );
-                e
-            })?;
-            done += 1;
+            plan_remote_delete(&transport, p, 0, &mut plan).await?;
         }
+        let mut deleted_ops = 0usize;
+        execute_remote_delete_plan(&transport, &plan, &mut deleted_ops).await?;
         Ok(DeleteOutcome {
             trashed: false,
-            done,
+            done: resolved.len(),
         })
     }
     .await;
@@ -1379,12 +1439,20 @@ async fn resolve_parent(t: &RusshTransport, path: &str) -> Result<String, Browse
     Ok(transfer::join_remote(&real_parent, &name))
 }
 
-/// Recursive SFTP delete. Links are removed AS LINKS (never descended);
-/// depth-bounded; unknown/special nodes are attempted as files.
-async fn remote_delete_one(
-    t: &RusshTransport,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeleteStep {
+    File(String),
+    Dir(String),
+}
+
+/// Phase 1 of recursive SFTP delete (Finding #32): recursively inspect and
+/// validate EVERY descendant name before any removal occurs, producing a
+/// post-order deletion plan (children before parent directories).
+async fn plan_remote_delete(
+    t: &dyn SftpTransport,
     path: &str,
     depth: usize,
+    out: &mut Vec<DeleteStep>,
 ) -> Result<(), BrowserError> {
     if depth > crate::browser::MAX_DEPTH {
         return Err(BrowserError::other("nested too deeply to delete safely"));
@@ -1393,11 +1461,11 @@ async fn remote_delete_one(
         return Ok(()); // already gone
     };
     if st.is_symlink || !st.is_dir {
-        return t.remove_file(path).await;
+        out.push(DeleteStep::File(path.to_string()));
+        return Ok(());
     }
-    for child in t.read_dir(path).await? {
-        // B3: remote rule — a lossy-decoded (U+FFFD) name is a guess; refuse
-        // the whole delete rather than act on or around it.
+    let children = t.read_dir(path).await?;
+    for child in &children {
         if !listing::safe_remote_name(&child.name) {
             return Err(BrowserError::new(
                 ErrorKind::Denied,
@@ -1406,14 +1474,41 @@ async fn remote_delete_one(
                 ),
             ));
         }
-        Box::pin(remote_delete_one(
-            t,
-            &transfer::join_remote(path, &child.name),
-            depth + 1,
-        ))
-        .await?;
     }
-    t.remove_dir(path).await
+    for child in children {
+        let child_path = transfer::join_remote(path, &child.name);
+        Box::pin(plan_remote_delete(t, &child_path, depth + 1, out)).await?;
+    }
+    out.push(DeleteStep::Dir(path.to_string()));
+    Ok(())
+}
+
+/// Phase 2 of recursive SFTP delete (Finding #32): execute the pre-validated
+/// post-order plan while tracking actual completed removals across both
+/// top-level items and nested children so runtime failures never falsely claim
+/// nothing was deleted.
+async fn execute_remote_delete_plan(
+    t: &dyn SftpTransport,
+    plan: &[DeleteStep],
+    deleted_ops: &mut usize,
+) -> Result<(), BrowserError> {
+    for step in plan {
+        let res = match step {
+            DeleteStep::File(p) => t.remove_file(p).await,
+            DeleteStep::Dir(p) => t.remove_dir(p).await,
+        };
+        if let Err(mut e) = res {
+            if *deleted_ops > 0 {
+                e.message = format!(
+                    "{} ({} item(s) had already been deleted before this error.)",
+                    e.message, *deleted_ops
+                );
+            }
+            return Err(e);
+        }
+        *deleted_ops += 1;
+    }
+    Ok(())
 }
 
 /// W5 hardening (M1 gap 12): the string-based home-equivalence guard can be
@@ -1702,7 +1797,15 @@ async fn download_to(
     dest: &Path,
     size: u64,
 ) -> Result<(), BrowserError> {
-    let mut reader = t.open_read(remote).await?;
+    let reader = t.open_read(remote).await?;
+    download_reader_to(reader, dest, size).await
+}
+
+async fn download_reader_to(
+    mut reader: Box<dyn crate::browser::transport::RemoteReader>,
+    dest: &Path,
+    size: u64,
+) -> Result<(), BrowserError> {
     // Exclusive create, 0600: a fresh copy, never overwriting anything and
     // never executable.
     let mut opts = std::fs::OpenOptions::new();
@@ -1725,18 +1828,28 @@ async fn download_to(
             }
             let n = reader.read(&mut buf[..want]).await?;
             if n == 0 {
-                break;
+                return Err(BrowserError::other(format!(
+                    "download truncated: expected {size} bytes, got {done}"
+                )));
             }
             std::io::Write::write_all(&mut out, &buf[..n])
                 .map_err(|e| BrowserError::other(format!("download write: {e}")))?;
             done += n as u64;
         }
+        if done != size {
+            return Err(BrowserError::other(format!(
+                "download size mismatch: expected {size} bytes, got {done}"
+            )));
+        }
+        std::io::Write::flush(&mut out)
+            .map_err(|e| BrowserError::other(format!("download flush: {e}")))?;
         Ok::<(), BrowserError>(())
     }
     .await;
+    drop(out);
     let close = reader.close().await;
-    if r.is_err() {
-        let _ = std::fs::remove_file(dest); // never leave a partial download
+    if r.is_err() || close.is_err() {
+        let _ = std::fs::remove_file(dest); // Finding #31: never leave a partial/unverified cache file
     }
     r?;
     close?;
@@ -1892,7 +2005,7 @@ async fn open_remote_mut(
             format!("{target:?} is not a usable host name"),
         ));
     }
-    let user = state.ctx.resolve_user(target, as_user)?;
+    let user = state.ctx.resolve_user(target, as_user).await?;
     let meta = state.peers.meta(target).await;
     let ts_keys = meta.map(|m| m.ssh_host_keys).unwrap_or_default();
     state.ctx.open(target, &user, ts_keys).await
@@ -2753,7 +2866,10 @@ mod tests {
         assert!(!snap.destination_changed);
         assert_eq!(
             reg.begin_or_cancelled(q_id).unwrap_err(),
-            Some(BeginResult::Cancelled { emit: false }),
+            Some(BeginResult::Cancelled {
+                emit: false,
+                rev: outcome.rev,
+            }),
             "already-emitted queued cancel must never start or double-emit"
         );
 
@@ -2790,5 +2906,265 @@ mod tests {
         let snap_done = reg.snapshot(j_done).unwrap();
         assert_eq!(snap_done.state, JobState::Done);
         assert!(snap_done.destination_changed);
+    }
+
+    // ------------------------------------------------------------------
+    // U3 planned integration tests (#31, #32, #40-backend)
+    // ------------------------------------------------------------------
+
+    /// Finding #31: `download_to` rejects early EOF before the advertised size
+    /// AND removes the cached file when either reading or `reader.close()` fails.
+    #[tokio::test]
+    async fn u3_f31_download_to_rejects_short_eof_and_close_failure() {
+        struct ShortReader(bool);
+        #[async_trait::async_trait]
+        impl crate::browser::transport::RemoteReader for ShortReader {
+            async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+                if !self.0 {
+                    self.0 = true;
+                    buf[..3].copy_from_slice(b"abc");
+                    Ok(3)
+                } else {
+                    Ok(0)
+                }
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        struct FailCloseReader(bool);
+        #[async_trait::async_trait]
+        impl crate::browser::transport::RemoteReader for FailCloseReader {
+            async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+                if !self.0 {
+                    self.0 = true;
+                    buf[..4].copy_from_slice(b"1234");
+                    Ok(4)
+                } else {
+                    Ok(0)
+                }
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Err(BrowserError::other("simulated close failure"))
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("taildrop-u3-f31-{}", transfer::new_stage_tag()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Short EOF: advertised 10 bytes, got 3 -> error + cache file removed.
+        let p1 = dir.join("short.bin");
+        let err1 = download_reader_to(Box::new(ShortReader(false)), &p1, 10)
+            .await
+            .expect_err("early EOF must fail download_reader_to");
+        assert!(err1.message.contains("truncated"), "{err1:?}");
+        assert!(
+            !p1.exists(),
+            "partial cache file must be removed on short EOF"
+        );
+
+        // Close failure: full bytes read, close fails -> error + cache file removed.
+        let p2 = dir.join("badclose.bin");
+        let err2 = download_reader_to(Box::new(FailCloseReader(false)), &p2, 4)
+            .await
+            .expect_err("close failure must fail download_reader_to");
+        assert!(err2.message.contains("close failure"), "{err2:?}");
+        assert!(
+            !p2.exists(),
+            "cache file must be removed when reader close fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finding #32: recursive SFTP delete pre-validates the complete tree
+    /// before removing any file (so an unsafe child name leaves earlier good
+    /// children untouched), and runtime errors during execution accurately
+    /// report partial child removals.
+    #[tokio::test]
+    async fn u3_f32_recursive_delete_prevalidates_and_tracks_partial_removals() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DeleteTestTransport {
+            exts: std::collections::BTreeMap<String, String>,
+            children: Vec<crate::browser::transport::RemoteNode>,
+            fail_on_remove: Option<String>,
+            removed_calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SftpTransport for DeleteTestTransport {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                Ok(p.to_string())
+            }
+            async fn read_dir(
+                &self,
+                p: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                if p == "/dir" {
+                    Ok(self.children.clone())
+                } else {
+                    Ok(vec![])
+                }
+            }
+            async fn stat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.lstat(p).await
+            }
+            async fn lstat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                let mut n = crate::browser::transport::RemoteNode::empty();
+                n.is_unknown = false;
+                if p == "/dir" {
+                    n.is_dir = true;
+                } else {
+                    n.is_regular = true;
+                }
+                Ok(Some(n))
+            }
+            async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn remove_file(&self, p: &str) -> Result<(), BrowserError> {
+                if self.fail_on_remove.as_deref() == Some(p) {
+                    return Err(BrowserError::new(
+                        ErrorKind::Denied,
+                        "denied on second child",
+                    ));
+                }
+                self.removed_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+                self.removed_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn open_read(
+                &self,
+                _: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                Err(BrowserError::other("no"))
+            }
+            async fn create_exclusive(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                Err(BrowserError::other("no"))
+            }
+            async fn set_attrs(
+                &self,
+                _: &str,
+                _: Option<u32>,
+                _: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            fn has_hardlink(&self) -> bool {
+                false
+            }
+            fn has_posix_rename(&self) -> bool {
+                false
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                &self.exts
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let make_file_node = |name: &str| {
+            let mut n = crate::browser::transport::RemoteNode::empty();
+            n.name = name.to_string();
+            n.is_regular = true;
+            n.is_unknown = false;
+            n
+        };
+
+        // Part A: good child listed BEFORE unsafe U+FFFD child -> plan refuses with 0 removals!
+        let t_unsafe = DeleteTestTransport {
+            exts: Default::default(),
+            children: vec![
+                make_file_node("good.txt"),
+                make_file_node("bad\u{FFFD}name"),
+            ],
+            fail_on_remove: None,
+            removed_calls: AtomicUsize::new(0),
+        };
+        let mut plan = Vec::new();
+        let err = plan_remote_delete(&t_unsafe, "/dir", 0, &mut plan)
+            .await
+            .expect_err("unsafe child name must fail pre-validation");
+        assert_eq!(err.kind, ErrorKind::Denied, "{err:?}");
+        assert!(err.message.contains("nothing was deleted"), "{err:?}");
+        assert_eq!(
+            t_unsafe.removed_calls.load(Ordering::SeqCst),
+            0,
+            "zero files may be removed when whole-tree validation refuses"
+        );
+
+        // Part B: runtime failure on 2nd child reports that 1 item was already deleted.
+        let t_partial = DeleteTestTransport {
+            exts: Default::default(),
+            children: vec![make_file_node("first.txt"), make_file_node("second.txt")],
+            fail_on_remove: Some("/dir/second.txt".to_string()),
+            removed_calls: AtomicUsize::new(0),
+        };
+        let mut plan2 = Vec::new();
+        plan_remote_delete(&t_partial, "/dir", 0, &mut plan2)
+            .await
+            .unwrap();
+        let mut deleted_ops = 0usize;
+        let err2 = execute_remote_delete_plan(&t_partial, &plan2, &mut deleted_ops)
+            .await
+            .expect_err("second child failure must propagate");
+        assert_eq!(deleted_ops, 1);
+        assert!(
+            err2.message.contains("1 item(s) had already been deleted"),
+            "partial deletion count must be surfaced: {err2:?}"
+        );
+    }
+
+    /// Finding #40 (backend): `JobRegistry` advances `rev` monotonically on
+    /// every state/progress mutation and stamps `CopyEvent::with_rev`.
+    #[test]
+    fn u3_f40_job_registry_monotonic_revisions() {
+        let reg = JobRegistry::new();
+        let (id, _) = reg.create(req("local", "h", &["a.txt"]));
+        let r1 = reg.snapshot(id).unwrap().rev;
+        let (_, _, r2) = reg.begin_or_cancelled(id).unwrap();
+        let r3 = reg.update_progress(id, 40, "1 MB/s".into(), "a.txt".into());
+        let r4 = reg.update_progress(id, 80, "2 MB/s".into(), "a.txt".into());
+        let r5 = reg.finish_done(id, 0);
+        assert!(
+            r1 < r2 && r2 < r3 && r3 < r4 && r4 < r5,
+            "revs must strictly increase: {r1},{r2},{r3},{r4},{r5}"
+        );
+        assert_eq!(reg.snapshot(id).unwrap().rev, r5);
+        let ev = CopyEvent::progress(id, 80, "2 MB/s".into(), "a.txt".into()).with_rev(r4);
+        assert_eq!(ev.rev, Some(r4));
     }
 }

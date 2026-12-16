@@ -1,10 +1,11 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { TransferReceipt, ReceiptPage, StagingRecoveryFoundEvent, AppSettings } from "../types";
 import { mergeReceipts, isTransferReceipt, isStagingRecoveryEvent } from "../lib/receipts";
 import { logger } from "../lib/logger";
+import type { IncomingBridge } from "./useIncomingFiles";
 import { toErrorMsg } from "../lib/toErrorMsg";
 
 const RECEIPT_PAGE_LIMIT = 50;
@@ -20,6 +21,7 @@ export type StagingOpErrors = Record<string, string>;
 
 export interface UseReceiptsOptions {
   settings: AppSettings;
+  incomingBridgeRef?: RefObject<IncomingBridge | null>;
 }
 
 export interface UseReceiptsResult {
@@ -53,7 +55,7 @@ export interface UseReceiptsResult {
  *   forces the client to keep paging until backlog is drained.
  * - `staging-recovery-found` fires at startup for preserved staging dirs.
  */
-export function useReceipts({ settings }: UseReceiptsOptions): UseReceiptsResult {
+export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions): UseReceiptsResult {
   const [receipts, setReceipts] = useState<TransferReceipt[]>([]);
   const [stagingDirs, setStagingDirs] = useState<StagingRecoveryFoundEvent | null>(null);
   const [stagingOps, setStagingOps] = useState<StagingOps>({});
@@ -178,11 +180,9 @@ export function useReceipts({ settings }: UseReceiptsOptions): UseReceiptsResult
         return;
       }
       const receipt = event.payload;
-      setReceipts((prev) => {
-        // Dedupe: if we already have this ID, replace it (e.g. failed → salvaged)
-        const filtered = prev.filter((r) => r.id !== receipt.id);
-        return [...filtered, receipt].sort((a, b) => a.seq - b.seq);
-      });
+      setReceipts((prev) => mergeReceipts(prev, {
+        receipts: [receipt], nextSinceSeq: receipt.seq, hasMore: false, reset: false,
+      }));
     });
 
     const unlistenStaging = listen<unknown>("staging-recovery-found", (event) => {
@@ -351,13 +351,15 @@ export function useReceipts({ settings }: UseReceiptsOptions): UseReceiptsResult
       // Retry re-invokes accept_file which the backend handles idempotently
       // via acknowledge_already_received (TD05-A).
       // Use the configured save directory, not the default Downloads fallback.
-      await invoke("accept_file", { name, saveDir: settings.saveDirectory });
+      const run = () => invoke<string>("accept_file", { name, saveDir: settings.saveDirectory });
+      const bridge = incomingBridgeRef?.current;
+      await (bridge ? bridge.runAccept(name, run) : run());
       await replayReceipts();
     } catch (e) {
       logger.error("useReceipts", "retry inbox failed:", toErrorMsg(e));
       throw e;
     }
-  }, [replayReceipts, settings.saveDirectory]);
+  }, [incomingBridgeRef, replayReceipts, settings.saveDirectory]);
 
   const showInFolder = useCallback(async (path: string) => {
     try {

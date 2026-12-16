@@ -97,21 +97,75 @@ fn accept_lock(name: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
         .clone()
 }
 
+/// Maximum response body accepted from LocalAPI control/listing endpoints
+/// (status, file list, DELETE). Prevents unbounded memory growth if a
+/// misbehaving daemon streams indefinitely (Finding #14).
+#[allow(dead_code)]
+const MAX_LOCALAPI_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default per-request deadline for LocalAPI status/listing/DELETE endpoints
+/// (Finding #14).
+#[allow(dead_code)]
+const LOCALAPI_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Returns true only when `path` has no directory entry at all — including
+/// dangling symlinks (Finding #15). `Path::exists()` follows symlinks and
+/// reports `false` for a dangling symlink, while `create_new` fails with
+/// `AlreadyExists`, which previously caused an infinite reservation loop.
+fn path_slot_is_free(path: &std::path::Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Deterministic candidate path for suffix attempt `attempt` (0 = original name,
+/// 1..1000 = `stem (n).ext`, >= 1000 = unique timestamp tag).
+fn candidate_save_path(dir: &std::path::Path, name: &str, attempt: u32) -> std::path::PathBuf {
+    if attempt == 0 {
+        return dir.join(name);
+    }
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str());
+    if attempt < 1000 {
+        let new_name = match ext {
+            Some(e) => format!("{} ({}).{}", stem, attempt, e),
+            None => format!("{} ({})", stem, attempt),
+        };
+        dir.join(new_name)
+    } else {
+        let fallback_name = match ext {
+            Some(e) => format!("{}-{:016x}.{}", stem, timestamp_tag(), e),
+            None => format!("{}-{:016x}", stem, timestamp_tag()),
+        };
+        dir.join(fallback_name)
+    }
+}
+
 /// Reserve a unique output path in `dir` with an exclusive create (`O_EXCL`),
-/// retrying with the next unique suffix when the name is taken. This closes
-/// the check-then-create race where `unique_save_path` picked a free name and
-/// `File::create` then TRUNCATED whoever created it in between. The returned
-/// file is empty; callers stream content into it and must remove it on failure.
+/// advancing suffix indices monotonically whenever `AlreadyExists` is hit
+/// (Finding #15). Treats dangling symlinks as occupied via `symlink_metadata`,
+/// so reservation never stalls on an unusable link. The returned file is empty;
+/// callers stream content into it and must remove it on failure.
 fn reserve_unique_file(
     dir: &std::path::Path,
     name: &str,
 ) -> Result<(std::fs::File, std::path::PathBuf), String> {
-    let mut candidate = dir.join(name);
+    let mut attempt: u32 = 0;
     loop {
+        while attempt < 1000 && !path_slot_is_free(&candidate_save_path(dir, name, attempt)) {
+            attempt += 1;
+        }
+        let candidate = candidate_save_path(dir, name, attempt);
         match std::fs::File::create_new(&candidate) {
             Ok(file) => return Ok((file, candidate)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                candidate = unique_save_path(dir, name);
+                attempt = attempt.saturating_add(1);
             }
             Err(e) => {
                 return Err(format!(
@@ -122,6 +176,31 @@ fn reserve_unique_file(
             }
         }
     }
+}
+
+/// Sync the parent directory so an atomic rename is durable across crashes
+/// (Finding #1). Best-effort no-op on Windows where directory handles cannot be
+/// opened for `sync_all`.
+#[allow(dead_code)]
+fn sync_parent_dir(dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let dir_file = std::fs::File::open(dir).map_err(|e| {
+            format!(
+                "Failed to open directory '{}' for sync: {}",
+                dir.display(),
+                e
+            )
+        })?;
+        dir_file
+            .sync_all()
+            .map_err(|e| format!("Failed to sync directory '{}': {}", dir.display(), e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 /// Whether an I/O error means "rename across filesystems" (EXDEV on Unix,
@@ -137,24 +216,44 @@ fn is_cross_device(e: &std::io::Error) -> bool {
 }
 
 /// Move `src` into `dir` under `name`, NEVER overwriting an existing file.
-/// The destination is first reserved with an exclusive create (so concurrent
-/// movers get the next unique suffix), then `src` is renamed over our own
-/// reservation — atomic on both Unix and Windows. When the staging and save
-/// directories live on different filesystems, the bytes are copied into an
-/// exclusively-created temp file inside `dir` and atomically renamed onto
-/// the reservation path, then the source is deleted.
-/// Returns the path the content actually landed at.
+/// Delegates to [`move_file_into_dir_cancellable`] with no cancellation flag.
 fn move_file_into_dir(
     src: &std::path::Path,
     dir: &std::path::Path,
     name: &str,
 ) -> Result<std::path::PathBuf, String> {
+    move_file_into_dir_cancellable(src, dir, name, None)
+}
+
+/// Cancellation-aware variant of [`move_file_into_dir`] (Finding #12). Checks
+/// `cancel` before reserving and on every 64 KiB chunk of cross-device fallback
+/// copies so a timed-out accept cannot publish a file after reporting failure.
+fn move_file_into_dir_cancellable(
+    src: &std::path::Path,
+    dir: &std::path::Path,
+    name: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<std::path::PathBuf, String> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
+        return Err("accept_file cancelled".to_string());
+    }
     let (placeholder, dest) = reserve_unique_file(dir, name)?;
     // Windows cannot replace an open file — close our reservation first.
     // The name stays reserved on disk until the rename replaces it.
     drop(placeholder);
+    if is_cancelled() {
+        let _ = std::fs::remove_file(&dest);
+        return Err("accept_file cancelled".to_string());
+    }
     match std::fs::rename(src, &dest) {
-        Ok(()) => Ok(dest),
+        Ok(()) => {
+            let _ = sync_parent_dir(dir);
+            Ok(dest)
+        }
         Err(e) if is_cross_device(&e) => {
             // EXDEV fallback: copy into an exclusively-created temp file in
             // `dir` (same filesystem, so the final rename is atomic), then
@@ -168,12 +267,28 @@ fn move_file_into_dir(
                     .map_err(|e| format!("Failed to read '{}': {}", src.display(), e))?;
                 let mut output = std::fs::File::create_new(&tmp)
                     .map_err(|e| format!("Failed to create '{}': {}", tmp.display(), e))?;
-                std::io::copy(&mut input, &mut output)
-                    .map_err(|e| format!("Failed to copy '{}': {}", src.display(), e))?;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    if is_cancelled() {
+                        return Err("accept_file cancelled".to_string());
+                    }
+                    let n = input
+                        .read(&mut buf)
+                        .map_err(|e| format!("Failed to copy '{}': {}", src.display(), e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    output
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("Failed to copy '{}': {}", src.display(), e))?;
+                }
                 output
                     .sync_all()
                     .map_err(|e| format!("Failed to flush '{}': {}", tmp.display(), e))?;
                 drop(output); // Windows cannot move a file that is still open
+                if is_cancelled() {
+                    return Err("accept_file cancelled".to_string());
+                }
                 std::fs::rename(&tmp, &dest).map_err(|e| {
                     format!(
                         "Failed to rename '{}' to '{}': {}",
@@ -182,6 +297,7 @@ fn move_file_into_dir(
                         e
                     )
                 })?;
+                let _ = sync_parent_dir(dir);
                 Ok(())
             })();
             match copy_result {
@@ -290,8 +406,27 @@ fn accept_file_inner_with_id(
     name: &str,
     save_dir: &str,
     run_get: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    retain_staging_for_salvage: bool,
+    receive_id: Option<&str>,
+) -> Result<String, String> {
+    accept_file_inner_cancellable(
+        name,
+        save_dir,
+        run_get,
+        retain_staging_for_salvage,
+        receive_id,
+        None,
+    )
+}
+
+#[allow(dead_code)] // Only used on macOS/Windows & tests
+fn accept_file_inner_cancellable(
+    name: &str,
+    save_dir: &str,
+    run_get: impl FnOnce(&std::path::Path) -> Result<(), String>,
     _retain_staging_for_salvage: bool,
     receive_id: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, String> {
     // Sanitize filename to prevent path traversal
     let safe_name = std::path::Path::new(name)
@@ -392,7 +527,7 @@ fn accept_file_inner_with_id(
                 None => continue,
             };
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            match move_file_into_dir(&path, save_dir_path, &file_name) {
+            match move_file_into_dir_cancellable(&path, save_dir_path, &file_name, cancel) {
                 Ok(dest) => {
                     // TD-05/TD05-A: every landed file records its OWN receipt
                     // — collateral files too, and with NO suppression: a new
@@ -941,36 +1076,16 @@ fn timestamp_tag() -> u64 {
 /// Generate a unique save path to avoid overwriting existing files.
 /// e.g. "file.txt" -> "file (1).txt" -> "file (2).txt"; after 999 conflicts,
 /// a unique timestamp suffix is appended to guarantee uniqueness.
+/// Finding #15: uses `symlink_metadata` so dangling symlinks count as occupied.
+#[cfg_attr(not(test), allow(dead_code))]
 fn unique_save_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-    let base = dir.join(name);
-    if !base.exists() {
-        return base;
-    }
-    let stem = std::path::Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
-    let ext = std::path::Path::new(name)
-        .extension()
-        .and_then(|s| s.to_str());
-
-    for i in 1..1000 {
-        let new_name = match ext {
-            Some(e) => format!("{} ({}).{}", stem, i, e),
-            None => format!("{} ({})", stem, i),
-        };
-        let path = dir.join(&new_name);
-        if !path.exists() {
+    for attempt in 0..1000 {
+        let path = candidate_save_path(dir, name, attempt);
+        if path_slot_is_free(&path) {
             return path;
         }
     }
-    // After 999 conflicts, append a unique timestamp suffix to guarantee
-    // uniqueness instead of silently overwriting (which would lose data).
-    let fallback_name = match ext {
-        Some(e) => format!("{}-{:016x}.{}", stem, timestamp_tag(), e),
-        None => format!("{}-{:016x}", stem, timestamp_tag()),
-    };
-    dir.join(fallback_name)
+    candidate_save_path(dir, name, 1000)
 }
 
 // ============================================================
@@ -992,10 +1107,20 @@ fn unique_save_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 // exercised by the shared tests below.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_command_with_cap(
-    mut command: std::process::Command,
+    command: std::process::Command,
     cap: std::time::Duration,
 ) -> Result<std::process::Output, String> {
+    run_command_with_cap_cancellable(command, cap, None)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn run_command_with_cap_cancellable(
+    mut command: std::process::Command,
+    cap: std::time::Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<std::process::Output, String> {
     use std::io::Read;
+    use std::sync::atomic::Ordering;
 
     command
         .stdout(std::process::Stdio::piped())
@@ -1035,11 +1160,16 @@ pub(crate) fn run_command_with_cap(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                let cancelled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
+                if cancelled || std::time::Instant::now() >= deadline {
                     log::warn!(
-                        "TD-07: command {:?} exceeded {:?}s cap — terminating",
+                        "TD-07: command {:?} {} — terminating",
                         command.get_program(),
-                        cap
+                        if cancelled {
+                            "cancelled"
+                        } else {
+                            "exceeded cap"
+                        }
                     );
                     let _ = child.kill();
                     let _ = child.wait(); // reap
@@ -1047,11 +1177,18 @@ pub(crate) fn run_command_with_cap(
                                           // join so no thread leaks.
                     let _ = stdout_handle.map(|h| h.join());
                     let _ = stderr_handle.map(|h| h.join());
-                    return Err(format!(
-                        "command '{}' timed out after {:?} (process terminated)",
-                        command.get_program().to_string_lossy(),
-                        cap
-                    ));
+                    return Err(if cancelled {
+                        format!(
+                            "command '{}' cancelled (process terminated)",
+                            command.get_program().to_string_lossy()
+                        )
+                    } else {
+                        format!(
+                            "command '{}' timed out after {:?} (process terminated)",
+                            command.get_program().to_string_lossy(),
+                            cap
+                        )
+                    });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -1159,18 +1296,31 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    read_http_download_async_with_idle(reader, writer, std::time::Duration::from_secs(30))
+        .await
+        .map(|_| ())
+}
+
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+async fn read_http_download_async_with_idle<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: std::time::Duration,
+) -> Result<u64, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut header_buf: Vec<u8> = Vec::new();
     let mut temp_buf = [0u8; 4096];
     let header_end = loop {
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            reader.read(&mut temp_buf),
-        )
-        .await
-        .map_err(|_| "Timeout reading response headers".to_string())?
-        .map_err(|e| format!("Failed to read response: {}", e))?;
+        let n = tokio::time::timeout(idle_timeout, reader.read(&mut temp_buf))
+            .await
+            .map_err(|_| "Timeout reading response headers".to_string())?
+            .map_err(|e| format!("Failed to read response: {}", e))?;
         if n == 0 {
             return Err("Connection closed before headers received".to_string());
         }
@@ -1191,15 +1341,12 @@ where
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     if status_code != 200 {
-        // Drain the error body until connection close (HTTP/1.0) so
-        // diagnostics aren't truncated by the header read buffer, capped to
-        // avoid unbounded memory growth on a misbehaving server.
         let mut err_body = header_buf[header_end + 4..].to_vec();
         loop {
-            let n = reader.read(&mut temp_buf).await;
-            let n = match n {
-                Ok(n) => n,
-                Err(e) => return Err(format!("Failed to read error body: {}", e)),
+            let n = match tokio::time::timeout(idle_timeout, reader.read(&mut temp_buf)).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(format!("Failed to read error body: {}", e)),
+                Err(_) => break,
             };
             if n == 0 {
                 break;
@@ -1218,8 +1365,6 @@ where
 
     let advertised = parse_content_length(&headers)?;
 
-    // Body bytes that arrived in the same read as the header terminator are
-    // the start of the body, not headers — write them first.
     let mut written: u64 = 0;
     let body_start = header_end + 4;
     if body_start < header_buf.len() {
@@ -1231,9 +1376,9 @@ where
         written += prefix.len() as u64;
     }
     loop {
-        let n = reader
-            .read(&mut temp_buf)
+        let n = tokio::time::timeout(idle_timeout, reader.read(&mut temp_buf))
             .await
+            .map_err(|_| "Timeout reading response body".to_string())?
             .map_err(|e| format!("Failed to read response body: {}", e))?;
         if n == 0 {
             break;
@@ -1245,7 +1390,303 @@ where
         written += n as u64;
     }
 
-    validate_received_length(advertised, written)
+    // Finding #1: drain Tokio's buffered/background file writes before
+    // checking length or returning success.
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("Failed to flush downloaded file: {}", e))?;
+
+    validate_received_length(advertised, written)?;
+    Ok(written)
+}
+
+/// Async twin of [`reserve_unique_file`] (Finding #15).
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+async fn reserve_unique_file_async(
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<(tokio::fs::File, std::path::PathBuf), String> {
+    let mut attempt: u32 = 0;
+    loop {
+        while attempt < 1000 && !path_slot_is_free(&candidate_save_path(dir, name, attempt)) {
+            attempt += 1;
+        }
+        let candidate = candidate_save_path(dir, name, attempt);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt = attempt.saturating_add(1);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create file '{}': {}",
+                    candidate.display(),
+                    e
+                ))
+            }
+        }
+    }
+}
+
+/// Durable async receive pipeline (Findings #1 & #13): receives into a private
+/// `0600` temp file in `dir_path`, awaits `flush` + `sync_all` + on-disk length
+/// verification, atomically publishes onto an exclusively reserved unique name,
+/// and syncs `dir_path` BEFORE calling `on_published` (`DELETE`). Ownership of
+/// `tmp_path` lives outside the timed I/O future so timeouts always clean up
+/// and record a failed receipt.
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+async fn receive_http_stream_durable_async<R, F, Fut>(
+    dir_path: &std::path::Path,
+    safe_name: &str,
+    receive_id: Option<String>,
+    idle_timeout: std::time::Duration,
+    overall_cap: std::time::Duration,
+    mut reader: R,
+    on_published: F,
+) -> Result<String, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let tmp_path = dir_path.join(format!(".taildrop-recv-{:016x}", timestamp_tag()));
+    let mut tmp_opts = tokio::fs::OpenOptions::new();
+    tmp_opts.write(true).create_new(true).mode(0o600);
+    let mut tmp_file = match tmp_opts.open(&tmp_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!(
+                "Failed to create temporary receive file '{}': {}",
+                tmp_path.display(),
+                e
+            );
+            crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                safe_name,
+                &msg,
+                crate::receipts::ReceiptStore::classify_recovery(&msg),
+                receive_id,
+            );
+            return Err(msg);
+        }
+    };
+
+    let io_result: Result<u64, String> = match tokio::time::timeout(overall_cap, async {
+        let expected =
+            read_http_download_async_with_idle(&mut reader, &mut tmp_file, idle_timeout).await?;
+        tmp_file
+            .flush()
+            .await
+            .map_err(|e| format!("Failed to flush temporary file: {}", e))?;
+        tmp_file
+            .sync_all()
+            .await
+            .map_err(|e| format!("Failed to sync temporary file: {}", e))?;
+        let actual = tmp_file
+            .metadata()
+            .await
+            .map_err(|e| format!("Failed to stat temporary file: {}", e))?
+            .len();
+        if actual != expected {
+            return Err(format!(
+                "Truncated write: expected {} bytes on disk, got {}",
+                expected, actual
+            ));
+        }
+        Ok(expected)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err("accept_file timed out".to_string()),
+    };
+
+    drop(tmp_file);
+
+    let verified_bytes = match io_result {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                safe_name,
+                &e,
+                crate::receipts::ReceiptStore::classify_recovery(&e),
+                receive_id,
+            );
+            return Err(e);
+        }
+    };
+
+    let (placeholder, save_path) = match reserve_unique_file_async(dir_path, safe_name).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                safe_name,
+                &e,
+                crate::receipts::ReceiptStore::classify_recovery(&e),
+                receive_id,
+            );
+            return Err(e);
+        }
+    };
+    drop(placeholder);
+
+    if let Err(e) = tokio::fs::rename(&tmp_path, &save_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&save_path).await;
+        let msg = format!(
+            "Failed to publish '{}' to '{}': {}",
+            tmp_path.display(),
+            save_path.display(),
+            e
+        );
+        crate::receipts::ReceiptStore::record_failed_with_receive_id(
+            safe_name,
+            &msg,
+            crate::receipts::ReceiptStore::classify_recovery(&msg),
+            receive_id,
+        );
+        return Err(msg);
+    }
+
+    let dir_for_sync = dir_path.to_path_buf();
+    let sync_res = tokio::task::spawn_blocking(move || sync_parent_dir(&dir_for_sync))
+        .await
+        .map_err(|e| format!("Parent directory sync task failed: {}", e))
+        .and_then(|r| r);
+    if let Err(e) = sync_res {
+        crate::receipts::ReceiptStore::record_failed_with_receive_id(
+            safe_name,
+            &e,
+            crate::receipts::ReceiptStore::classify_recovery(&e),
+            receive_id,
+        );
+        return Err(e);
+    }
+
+    on_published().await;
+
+    crate::receipts::ReceiptStore::record_saved_with_receive_id(
+        safe_name,
+        &save_path.to_string_lossy(),
+        verified_bytes,
+        None,
+        receive_id,
+    );
+    Ok(save_path.to_string_lossy().to_string())
+}
+
+#[allow(dead_code)]
+type CoalesceTx = tokio::sync::broadcast::Sender<Result<Vec<u8>, String>>;
+
+/// Coalesces concurrent inbox listing/drain calls for the same key so
+/// overlapping polls and focus catch-ups share a single active operation
+/// instead of piling up blocked handles (Finding #11).
+#[allow(dead_code)]
+struct IncomingCoalescer {
+    inflight: std::sync::Mutex<HashMap<String, CoalesceTx>>,
+}
+
+#[allow(dead_code)]
+impl IncomingCoalescer {
+    fn new() -> Self {
+        Self {
+            inflight: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn run<F, Fut>(&self, key: &str, op: F) -> Result<Vec<u8>, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+    {
+        let existing = {
+            let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(tx) = map.get(key) {
+                Some(tx.subscribe())
+            } else {
+                let (tx, _) = tokio::sync::broadcast::channel(1);
+                map.insert(key.to_string(), tx);
+                None
+            }
+        };
+
+        if let Some(mut rx) = existing {
+            return match rx.recv().await {
+                Ok(res) => res,
+                Err(_) => Err("Coalesced incoming files request dropped".to_string()),
+            };
+        }
+
+        struct Guard<'a> {
+            coalescer: &'a IncomingCoalescer,
+            key: String,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let mut map = self
+                    .coalescer
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                map.remove(&self.key);
+            }
+        }
+        let _guard = Guard {
+            coalescer: self,
+            key: key.to_string(),
+        };
+
+        let result = op().await;
+        let tx = {
+            let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(key)
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(result.clone());
+        }
+        result
+    }
+}
+
+/// Bounded synchronous stream reader with overall wall-clock deadline and
+/// maximum byte cap (Finding #14 for Unix control/listing/DELETE sockets).
+#[cfg(unix)]
+#[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
+fn read_bounded_sync<R: std::io::Read>(
+    reader: &mut R,
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err("Timeout reading response".to_string());
+        }
+        let n = reader.read(&mut buf).map_err(|e| format!("read: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(format!(
+                "Response body exceeded maximum allowed size ({} bytes)",
+                max_bytes
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
 }
 
 /// Synchronous counterpart of [`read_http_download_async`] used by the macOS
@@ -1256,17 +1697,32 @@ where
 /// Wired into the macOS socket download path; also compiled and unit-tested
 /// on Linux so the framing logic is exercised on every Unix CI target.
 #[cfg(unix)]
-#[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_http_download_sync<R: std::io::Read>(
     reader: &mut R,
     file: &mut std::fs::File,
 ) -> Result<(), String> {
-    // `Read` is in the trait bound; only `Write` is needed by the body.
+    read_http_download_sync_cancellable(reader, file, None).map(|_| ())
+}
+
+#[cfg(unix)]
+#[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
+fn read_http_download_sync_cancellable<R: std::io::Read>(
+    reader: &mut R,
+    file: &mut std::fs::File,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<u64, String> {
     use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
 
     let mut header_buf: Vec<u8> = Vec::with_capacity(8192);
     let mut temp_buf = [0u8; 8192];
     let header_end = loop {
+        if is_cancelled() {
+            return Err("accept_file timed out".to_string());
+        }
         let n = reader
             .read(&mut temp_buf)
             .map_err(|e| format!("read headers: {}", e))?;
@@ -1290,11 +1746,11 @@ fn read_http_download_sync<R: std::io::Read>(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     if status_code != 200 {
-        // Drain the rest of the error body until connection close so the
-        // diagnostic isn't truncated by the 8 KB header buffer, capped to
-        // avoid unbounded memory growth on a misbehaving server.
         let mut err_body = header_buf[header_end + 4..].to_vec();
         loop {
+            if is_cancelled() {
+                break;
+            }
             let n = reader
                 .read(&mut temp_buf)
                 .map_err(|e| format!("read error body: {}", e))?;
@@ -1318,12 +1774,18 @@ fn read_http_download_sync<R: std::io::Read>(
     let mut written: u64 = 0;
     let body_start = header_end + 4;
     if body_start < header_buf.len() {
+        if is_cancelled() {
+            return Err("accept_file timed out".to_string());
+        }
         let prefix: &[u8] = &header_buf[body_start..];
         file.write_all(prefix)
             .map_err(|e| format!("write body to file: {}", e))?;
         written += prefix.len() as u64;
     }
     loop {
+        if is_cancelled() {
+            return Err("accept_file timed out".to_string());
+        }
         let n = reader
             .read(&mut temp_buf)
             .map_err(|e| format!("read body: {}", e))?;
@@ -1335,11 +1797,25 @@ fn read_http_download_sync<R: std::io::Read>(
         written += n as u64;
     }
 
-    // Flush to disk before reporting success so the caller's path points at
-    // durable content (and, with TD-02, at *complete* content).
-    file.sync_all().map_err(|e| format!("sync file: {}", e))?;
+    if is_cancelled() {
+        return Err("accept_file timed out".to_string());
+    }
 
-    validate_received_length(advertised, written)
+    file.flush().map_err(|e| format!("flush file: {}", e))?;
+    file.sync_all().map_err(|e| format!("sync file: {}", e))?;
+    let actual = file
+        .metadata()
+        .map_err(|e| format!("stat file: {}", e))?
+        .len();
+    if actual != written {
+        return Err(format!(
+            "Truncated write: expected {} bytes on disk, got {}",
+            written, actual
+        ));
+    }
+
+    validate_received_length(advertised, written)?;
+    Ok(written)
 }
 
 // ============================================================
@@ -1348,10 +1824,9 @@ fn read_http_download_sync<R: std::io::Read>(
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
-    use super::{unique_save_path, url_encode};
+    use super::url_encode;
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
-    use hyper::body::Buf;
     use hyper::Request;
     use hyper_util::client::legacy::Client;
     use hyper_util::rt::TokioExecutor;
@@ -1364,17 +1839,20 @@ mod platform {
 
     async fn read_body(resp: hyper::Response<hyper::body::Incoming>) -> Result<Vec<u8>, String> {
         let status = resp.status();
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| format!("Failed to read response body: {}", e))?
-            .aggregate();
-
+        let mut body = resp.into_body();
         let mut buf = Vec::new();
-        let mut reader = body.reader();
-        std::io::Read::read_to_end(&mut reader, &mut buf)
-            .map_err(|e| format!("Failed to read body bytes: {}", e))?;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| format!("Failed to read response body: {}", e))?;
+            if let Ok(data) = frame.into_data() {
+                if buf.len().saturating_add(data.len()) > super::MAX_LOCALAPI_BODY_BYTES {
+                    return Err(format!(
+                        "Tailscale API response exceeded maximum allowed size ({} bytes)",
+                        super::MAX_LOCALAPI_BODY_BYTES
+                    ));
+                }
+                buf.extend_from_slice(&data);
+            }
+        }
 
         if !status.is_success() {
             return Err(format!(
@@ -1393,11 +1871,15 @@ mod platform {
             .header("Host", super::LOCALAPI_HOST)
             .body(Full::new(Bytes::new()))
             .map_err(|e| format!("Failed to build request: {}", e))?;
-        let resp = make_client()
-            .request(req)
-            .await
-            .map_err(|e| format!("Failed to connect to Tailscale daemon: {}", e))?;
-        read_body(resp).await
+        tokio::time::timeout(super::LOCALAPI_REQUEST_TIMEOUT, async {
+            let resp = make_client()
+                .request(req)
+                .await
+                .map_err(|e| format!("Failed to connect to Tailscale daemon: {}", e))?;
+            read_body(resp).await
+        })
+        .await
+        .map_err(|_| format!("Tailscale API GET '{}' timed out", path))?
     }
 
     async fn delete_request(path: &str) -> Result<Vec<u8>, String> {
@@ -1408,11 +1890,15 @@ mod platform {
             .header("Host", super::LOCALAPI_HOST)
             .body(Full::new(Bytes::new()))
             .map_err(|e| format!("Failed to build request: {}", e))?;
-        let resp = make_client()
-            .request(req)
-            .await
-            .map_err(|e| format!("Failed to connect to Tailscale daemon: {}", e))?;
-        read_body(resp).await
+        tokio::time::timeout(super::LOCALAPI_REQUEST_TIMEOUT, async {
+            let resp = make_client()
+                .request(req)
+                .await
+                .map_err(|e| format!("Failed to connect to Tailscale daemon: {}", e))?;
+            read_body(resp).await
+        })
+        .await
+        .map_err(|_| format!("Tailscale API DELETE '{}' timed out", path))?
     }
 
     pub async fn fetch_status_json() -> Result<Vec<u8>, String> {
@@ -1635,81 +2121,6 @@ mod platform {
         }
     }
 
-    /// Async twin of the shared `reserve_unique_file`: reserves a unique
-    /// output path with an exclusive create, retrying with the next unique
-    /// suffix when the name is taken. Never truncates an existing file.
-    async fn reserve_unique_file_async(
-        dir: &std::path::Path,
-        name: &str,
-    ) -> Result<(tokio::fs::File, std::path::PathBuf), String> {
-        let mut candidate = dir.join(name);
-        loop {
-            match tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-                .await
-            {
-                Ok(file) => return Ok((file, candidate)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    candidate = unique_save_path(dir, name);
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to create file '{}': {}",
-                        candidate.display(),
-                        e
-                    ))
-                }
-            }
-        }
-    }
-
-    /// Stream a GET response from the Tailscale localapi directly to a file on disk.
-    /// Avoids buffering the entire response in memory (fixes OOM for large incoming files).
-    ///
-    /// Uses HTTP/1.0 with `Connection: close`. HTTP/1.0 prevents the daemon from
-    /// using chunked Transfer-Encoding, so the body is delivered as raw bytes
-    /// terminated by connection close — no chunked-framing decoder is needed. The
-    /// response headers are read first (up to the `\r\n\r\n` boundary), then the
-    /// body is streamed to disk in fixed-size chunks. This is consistent with the
-    /// macOS `try_socket_get`/`try_socket_delete` helpers. (The Linux upload path
-    /// `stream_file_to_socket` uses HTTP/1.1 instead, because PUT uploads require
-    /// `Content-Length`, which needs HTTP/1.1.)
-    ///
-    /// `file` is the caller's exclusively-created destination (see
-    /// `reserve_unique_file_async`); on failure the caller removes the partial.
-    async fn stream_get_to_file(api_path: &str, file: &mut tokio::fs::File) -> Result<(), String> {
-        use tokio::io::AsyncWriteExt;
-        use tokio::net::UnixStream;
-
-        let mut stream = UnixStream::connect(SOCKET_PATH)
-            .await
-            .map_err(|e| format!("Failed to connect to Tailscale daemon: {}", e))?;
-
-        let request = format!(
-            "GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            api_path,
-            super::LOCALAPI_HOST
-        );
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            stream.write_all(request.as_bytes()),
-        )
-        .await
-        .map_err(|_| "Timeout writing GET request to Tailscale daemon".to_string())?
-        .map_err(|e| format!("Failed to write request: {}", e))?;
-
-        // Shared framing enforces the advertised Content-Length (TD-02): a
-        // connection that closes before the full body arrives is an error,
-        // so the caller never deletes the inbox entry for a truncated file
-        // nor reports it as successfully received.
-        super::read_http_download_async(&mut stream, file).await?;
-
-        let _ = stream.shutdown().await;
-        Ok(())
-    }
-
     /// Streams file from disk to socket instead of loading entire file into memory.
     /// Uses the peer's stable node ID (peer_id) for the localapi path.
     pub async fn send_file(
@@ -1750,78 +2161,77 @@ mod platform {
         }
     }
 
-    /// Accept an incoming file. Streams response directly to disk instead of
-    /// buffering in memory (fixes OOM for large incoming files).
-    /// Sanitizes filename to prevent path traversal.
+    /// Accept an incoming file (Findings #1 & #13):
+    /// Receives into a private temp file, flushes + syncs + checks exact disk
+    /// length, atomically publishes and syncs the parent dir BEFORE issuing
+    /// `DELETE`, and uses a progress-aware idle timeout with guaranteed cleanup
+    /// and failure-receipt recording outside the timed future.
     pub async fn accept_file(
         name: &str,
         save_dir: &str,
         receive_id: Option<&str>,
     ) -> Result<String, String> {
-        let name = name.to_string();
-        let save_dir = save_dir.to_string();
-        let receive_id = receive_id.map(str::to_string);
-        // Single outer timeout bounds the whole operation (matches the upload
-        // path's adaptive timeout and macOS/Windows' 120s wrapper).
-        tokio::time::timeout(std::time::Duration::from_secs(120), async {
-            let safe_name = std::path::Path::new(&name)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| "Invalid filename".to_string())?;
-            let api_path = format!("/localapi/v0/files/{}", url_encode(&name));
-            let dir_path = std::path::Path::new(&save_dir);
-            tokio::fs::create_dir_all(dir_path).await.map_err(|e| {
-                format!(
-                    "Cannot create save directory '{}': {}",
-                    dir_path.display(),
-                    e
-                )
-            })?;
-            let (mut file, save_path) = reserve_unique_file_async(dir_path, safe_name).await?;
-            if let Err(e) = stream_get_to_file(&api_path, &mut file).await {
-                // Remove the partial download so a half-written file doesn't
-                // linger under the reserved name.
-                let _ = tokio::fs::remove_file(&save_path).await;
-                // TD-05: failed accept must leave a durable receipt — the
-                // socket path never drained the inbox (DELETE only happens
-                // after success), so an inbox retry is valid recovery.
-                crate::receipts::ReceiptStore::record_failed_with_receive_id(
-                    safe_name,
-                    &e,
-                    crate::receipts::ReceiptStore::classify_recovery(&e),
-                    receive_id.clone(),
-                );
-                return Err(e);
-            }
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
 
-            // Delete from pending after successful download. Surface failures
-            // so stale entries don't silently linger in the pending list.
-            let delete_path = format!("/localapi/v0/files/{}", url_encode(&name));
-            if let Err(e) = delete_request(&delete_path).await {
-                log::warn!(
-                    "Failed to delete pending file '{}' from Tailscale: {}",
-                    name,
-                    e
-                );
-            }
+        let safe_name = std::path::Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid filename".to_string())?
+            .to_string();
+        let dir_path = std::path::PathBuf::from(save_dir);
+        tokio::fs::create_dir_all(&dir_path).await.map_err(|e| {
+            format!(
+                "Cannot create save directory '{}': {}",
+                dir_path.display(),
+                e
+            )
+        })?;
 
-            log::debug!("Accepted file '{}' to '{}'", name, save_path.display());
-            let size = tokio::fs::metadata(&save_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            // TD-05: durable receipt with the actual landing path.
-            crate::receipts::ReceiptStore::record_saved_with_receive_id(
-                safe_name,
-                &save_path.to_string_lossy(),
-                size,
-                None,
-                receive_id,
-            );
-            Ok(save_path.to_string_lossy().to_string())
-        })
+        let api_path = format!("/localapi/v0/files/{}", url_encode(name));
+        let mut stream = tokio::time::timeout(
+            super::LOCALAPI_REQUEST_TIMEOUT,
+            UnixStream::connect(SOCKET_PATH),
+        )
         .await
-        .map_err(|_| "accept_file timed out".to_string())?
+        .map_err(|_| "Timeout connecting to Tailscale daemon".to_string())?
+        .map_err(|e| format!("Failed to connect to Tailscale daemon: {}", e))?;
+
+        let request = format!(
+            "GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            api_path,
+            super::LOCALAPI_HOST
+        );
+        tokio::time::timeout(
+            super::LOCALAPI_REQUEST_TIMEOUT,
+            stream.write_all(request.as_bytes()),
+        )
+        .await
+        .map_err(|_| "Timeout writing GET request to Tailscale daemon".to_string())?
+        .map_err(|e| format!("Failed to write request: {}", e))?;
+
+        let name_owned = name.to_string();
+        let delete_path = format!("/localapi/v0/files/{}", url_encode(name));
+        let res = super::receive_http_stream_durable_async(
+            &dir_path,
+            &safe_name,
+            receive_id.map(str::to_string),
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(3600),
+            &mut stream,
+            move || async move {
+                if let Err(e) = delete_request(&delete_path).await {
+                    log::warn!(
+                        "Failed to delete pending file '{}' from Tailscale: {}",
+                        name_owned,
+                        e
+                    );
+                }
+            },
+        )
+        .await;
+        let _ = stream.shutdown().await;
+        res
     }
 }
 
@@ -1873,7 +2283,7 @@ mod platform {
     /// so read_to_end will read the complete response body without needing to
     /// parse chunked Transfer-Encoding.
     fn try_socket_get(path: &str) -> Result<Vec<u8>, super::SocketGetError> {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::os::unix::net::UnixStream;
 
         let mut stream = UnixStream::connect(SOCKET_PATH)
@@ -1892,10 +2302,12 @@ mod platform {
             .write_all(req.as_bytes())
             .map_err(|e| super::SocketGetError::Other(format!("write: {}", e)))?;
 
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .map_err(|e| super::SocketGetError::Other(format!("read: {}", e)))?;
+        let response = super::read_bounded_sync(
+            &mut stream,
+            super::MAX_LOCALAPI_BODY_BYTES,
+            std::time::Instant::now() + super::LOCALAPI_REQUEST_TIMEOUT,
+        )
+        .map_err(super::SocketGetError::Other)?;
 
         let header_end = response
             .windows(4)
@@ -1956,47 +2368,67 @@ mod platform {
     /// shared `reserve_unique_file`); on failure the caller removes the
     /// partial file — including the empty reservation when falling back to
     /// the CLI, so the CLI path gets a clean shot at the original name.
-    fn try_socket_get_to_file(
+    fn try_socket_get_to_file_cancellable(
+        socket_path: &str,
         path: &str,
         file: &mut std::fs::File,
-    ) -> Result<(), super::SocketGetError> {
+        cancel: &std::sync::atomic::AtomicBool,
+        active_stream: &std::sync::Mutex<Option<std::os::unix::net::UnixStream>>,
+    ) -> Result<u64, super::SocketGetError> {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
+        use std::sync::atomic::Ordering;
 
-        let mut stream = UnixStream::connect(SOCKET_PATH)
+        if cancel.load(Ordering::Acquire) {
+            return Err(super::SocketGetError::Other(
+                "accept_file timed out".to_string(),
+            ));
+        }
+
+        let mut stream = UnixStream::connect(socket_path)
             .map_err(|e| super::SocketGetError::Connect(format!("connect: {}", e)))?;
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(30)))
             .map_err(|e| super::SocketGetError::Other(format!("timeout: {}", e)))?;
+        if let Ok(cloned) = stream.try_clone() {
+            let mut slot = active_stream.lock().unwrap_or_else(|p| p.into_inner());
+            *slot = Some(cloned);
+        }
+        // Re-check after registering the stream in case timeout fired concurrently.
+        if cancel.load(Ordering::Acquire) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            let mut slot = active_stream.lock().unwrap_or_else(|p| p.into_inner());
+            *slot = None;
+            return Err(super::SocketGetError::Other(
+                "accept_file timed out".to_string(),
+            ));
+        }
 
         let req = format!(
             "GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
             path,
             super::LOCALAPI_HOST
         );
-        stream
+        let result = stream
             .write_all(req.as_bytes())
-            .map_err(|e| super::SocketGetError::Other(format!("write: {}", e)))?;
+            .map_err(|e| super::SocketGetError::Other(format!("write: {}", e)))
+            .and_then(|()| {
+                super::read_http_download_sync_cancellable(&mut stream, file, Some(cancel))
+                    .map_err(super::SocketGetError::Other)
+            });
 
-        // Shared framing enforces the advertised Content-Length (TD-02): a
-        // connection that closes before the full body arrives is an error,
-        // so the caller never deletes the inbox entry for a truncated file
-        // nor reports it as successfully received. The sync variant also
-        // fsyncs before reporting success.
-        super::read_http_download_sync(&mut stream, file).map_err(super::SocketGetError::Other)
+        {
+            let mut slot = active_stream.lock().unwrap_or_else(|p| p.into_inner());
+            *slot = None;
+        }
+        result
     }
 
-    /// Best-effort DELETE of a pending file via the Tailscale Unix socket.
-    ///
-    /// Returns `Ok(())` only when the daemon responds with HTTP 200. Any other
-    /// status (or a transport error) is surfaced as `Err` so the caller's
-    /// `log::warn!` fires — matching the Linux [`delete_request`](super::delete_request)
-    /// behaviour where HTTP errors are propagated, not silently discarded.
-    fn try_socket_delete(path: &str) -> Result<(), String> {
-        use std::io::{Read, Write};
+    fn try_socket_delete_at(socket_path: &str, path: &str) -> Result<(), String> {
+        use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let mut stream = UnixStream::connect(SOCKET_PATH).map_err(|e| format!("connect: {}", e))?;
+        let mut stream = UnixStream::connect(socket_path).map_err(|e| format!("connect: {}", e))?;
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|e| format!("timeout: {}", e))?;
@@ -2010,14 +2442,11 @@ mod platform {
             .write_all(req.as_bytes())
             .map_err(|e| format!("write: {}", e))?;
 
-        // DELETE responses are tiny (a short status line at most), so reading
-        // the full response into memory is fine. HTTP/1.0 closes the
-        // connection at end of body, so read_to_end captures everything
-        // without needing to parse chunked encoding.
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .map_err(|e| format!("read: {}", e))?;
+        let response = super::read_bounded_sync(
+            &mut stream,
+            super::MAX_LOCALAPI_BODY_BYTES,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )?;
 
         let header_end = response
             .windows(4)
@@ -2155,155 +2584,262 @@ mod platform {
         .map_err(|e| format!("Task panicked: {}", e))?
     }
 
-    /// Accept an incoming file. Tries the Unix socket first (streams large
-    /// files efficiently into an exclusively-reserved path), then falls back
-    /// to the `tailscale file get` CLI — but **only** when the socket itself
-    /// is unavailable (the App Store install case). HTTP-level errors from
-    /// the daemon (404, 5xx, …) are propagated to the caller rather than
-    /// masked by the CLI, which would otherwise download *every* pending
-    /// file into `save_dir`. Uses the shared helpers with path traversal
-    /// sanitization and staging-directory semantics for the CLI path.
+    /// Cancellable macOS accept worker with awaited settlement (Finding #12).
+    /// Receives socket transfers into a private temp file, verifies durability
+    /// and cancellation before atomic publish + `DELETE`, and on deadline expiry
+    /// signals cancellation, shuts down any active socket, and awaits the worker
+    /// until it exits so no post-timeout file publication or `DELETE` can occur.
+    pub(super) async fn accept_file_with_socket_and_deadline(
+        socket_path: &str,
+        name: &str,
+        save_dir: &str,
+        receive_id: Option<&str>,
+        deadline: std::time::Duration,
+    ) -> Result<String, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let socket_path = socket_path.to_string();
+        let name = name.to_string();
+        let save_dir = save_dir.to_string();
+        let receive_id = receive_id.map(str::to_string);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active_stream: Arc<Mutex<Option<std::os::unix::net::UnixStream>>> =
+            Arc::new(Mutex::new(None));
+
+        let cancel_worker = Arc::clone(&cancel);
+        let stream_worker = Arc::clone(&active_stream);
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let safe_name = std::path::Path::new(&name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "Invalid filename".to_string())?;
+            let dir_path = std::path::Path::new(&save_dir);
+            std::fs::create_dir_all(dir_path).map_err(|e| {
+                format!(
+                    "Cannot create save directory '{}': {}",
+                    dir_path.display(),
+                    e
+                )
+            })?;
+            let api_path = format!("/localapi/v0/files/{}", super::url_encode(&name));
+            let tmp_path = dir_path.join(format!(".taildrop-recv-{:016x}", super::timestamp_tag()));
+            let mut tmp_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    format!(
+                        "Failed to create temporary receive file '{}': {}",
+                        tmp_path.display(),
+                        e
+                    )
+                })?;
+
+            match try_socket_get_to_file_cancellable(
+                &socket_path,
+                &api_path,
+                &mut tmp_file,
+                &cancel_worker,
+                &stream_worker,
+            ) {
+                Ok(verified_bytes) => {
+                    drop(tmp_file);
+                    if cancel_worker.load(Ordering::Acquire) {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        let msg = "accept_file timed out".to_string();
+                        crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                            safe_name,
+                            &msg,
+                            crate::receipts::ReceiptStore::classify_recovery(&msg),
+                            receive_id,
+                        );
+                        return Err(msg);
+                    }
+                    let (placeholder, save_path) =
+                        match super::reserve_unique_file(dir_path, safe_name) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                                    safe_name,
+                                    &e,
+                                    crate::receipts::ReceiptStore::classify_recovery(&e),
+                                    receive_id,
+                                );
+                                return Err(e);
+                            }
+                        };
+                    drop(placeholder);
+                    if cancel_worker.load(Ordering::Acquire) {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        let _ = std::fs::remove_file(&save_path);
+                        let msg = "accept_file timed out".to_string();
+                        crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                            safe_name,
+                            &msg,
+                            crate::receipts::ReceiptStore::classify_recovery(&msg),
+                            receive_id,
+                        );
+                        return Err(msg);
+                    }
+                    if let Err(e) = std::fs::rename(&tmp_path, &save_path) {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        let _ = std::fs::remove_file(&save_path);
+                        let msg = format!(
+                            "Failed to publish '{}' to '{}': {}",
+                            tmp_path.display(),
+                            save_path.display(),
+                            e
+                        );
+                        crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                            safe_name,
+                            &msg,
+                            crate::receipts::ReceiptStore::classify_recovery(&msg),
+                            receive_id,
+                        );
+                        return Err(msg);
+                    }
+                    if let Err(e) = super::sync_parent_dir(dir_path) {
+                        crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                            safe_name,
+                            &e,
+                            crate::receipts::ReceiptStore::classify_recovery(&e),
+                            receive_id,
+                        );
+                        return Err(e);
+                    }
+
+                    let delete_path = format!("/localapi/v0/files/{}", super::url_encode(&name));
+                    if let Err(e) = try_socket_delete_at(&socket_path, &delete_path) {
+                        log::warn!(
+                            "Failed to delete pending file '{}' from Tailscale: {}",
+                            name,
+                            e
+                        );
+                    }
+                    crate::receipts::ReceiptStore::record_saved_with_receive_id(
+                        safe_name,
+                        &save_path.to_string_lossy(),
+                        verified_bytes,
+                        None,
+                        receive_id,
+                    );
+                    Ok(save_path.to_string_lossy().to_string())
+                }
+                Err(super::SocketGetError::Connect(socket_err)) => {
+                    drop(tmp_file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    if cancel_worker.load(Ordering::Acquire) {
+                        let msg = "accept_file timed out".to_string();
+                        crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                            safe_name,
+                            &msg,
+                            crate::receipts::ReceiptStore::classify_recovery(&msg),
+                            receive_id,
+                        );
+                        return Err(msg);
+                    }
+                    log::debug!(
+                        "macOS: socket unavailable ({}), falling back to CLI",
+                        socket_err
+                    );
+                    if let Some(recorded) =
+                        super::acknowledge_already_received(&name, &save_dir, receive_id.as_deref())
+                    {
+                        return Ok(recorded);
+                    }
+                    super::accept_file_inner_cancellable(
+                        &name,
+                        &save_dir,
+                        |staging| {
+                            let mut cmd = Command::new(find_tailscale().unwrap_or("tailscale"));
+                            cmd.args(["file", "get", "--wait=false", &staging.to_string_lossy()]);
+                            let output = super::run_command_with_cap_cancellable(
+                                cmd,
+                                deadline
+                                    .saturating_sub(std::time::Duration::from_secs(5))
+                                    .max(std::time::Duration::from_secs(1)),
+                                Some(&cancel_worker),
+                            )
+                            .map_err(|e| format!("Failed to run tailscale file get: {}", e))?;
+                            if !output.status.success() {
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                return Err(format!("tailscale file get failed: {}", stderr));
+                            }
+                            Ok(())
+                        },
+                        false,
+                        receive_id.as_deref(),
+                        Some(&cancel_worker),
+                    )
+                    .inspect_err(|e| {
+                        crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                            safe_name,
+                            e,
+                            crate::receipts::ReceiptStore::classify_recovery(e),
+                            receive_id.clone(),
+                        );
+                    })
+                }
+                Err(super::SocketGetError::Other(http_err)) => {
+                    drop(tmp_file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    let err_msg = if cancel_worker.load(Ordering::Acquire) {
+                        "accept_file timed out".to_string()
+                    } else {
+                        http_err
+                    };
+                    log::debug!(
+                        "macOS: socket accept failed ({}), not falling back to CLI",
+                        err_msg
+                    );
+                    crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                        safe_name,
+                        &err_msg,
+                        crate::receipts::ReceiptStore::classify_recovery(&err_msg),
+                        receive_id,
+                    );
+                    Err(err_msg)
+                }
+            }
+        });
+
+        tokio::select! {
+            res = &mut handle => {
+                res.map_err(|e| format!("Task panicked: {}", e))?
+            }
+            _ = tokio::time::sleep(deadline) => {
+                // Finding #12: signal cancellation, shut down the active socket
+                // immediately, and AWAIT worker settlement before returning so
+                // the worker cannot publish or DELETE after terminal timeout.
+                cancel.store(true, Ordering::Release);
+                if let Some(stream) = active_stream.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                match handle.await {
+                    Ok(worker_res) => worker_res,
+                    Err(e) => Err(format!("Task panicked after timeout: {}", e)),
+                }
+            }
+        }
+    }
+
     pub async fn accept_file(
         name: &str,
         save_dir: &str,
         receive_id: Option<&str>,
     ) -> Result<String, String> {
-        let name = name.to_string();
-        let save_dir = save_dir.to_string();
-        let receive_id = receive_id.map(str::to_string);
-        tokio::time::timeout(
+        accept_file_with_socket_and_deadline(
+            SOCKET_PATH,
+            name,
+            save_dir,
+            receive_id,
             std::time::Duration::from_secs(120),
-            tokio::task::spawn_blocking(move || {
-                let safe_name = std::path::Path::new(&name)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| "Invalid filename".to_string())?;
-                let dir_path = std::path::Path::new(&save_dir);
-                std::fs::create_dir_all(dir_path).map_err(|e| {
-                    format!(
-                        "Cannot create save directory '{}': {}",
-                        dir_path.display(),
-                        e
-                    )
-                })?;
-                let api_path = format!("/localapi/v0/files/{}", super::url_encode(&name));
-                let (mut file, save_path) = super::reserve_unique_file(dir_path, safe_name)?;
-
-                // Try the socket first (streams large files without buffering).
-                match try_socket_get_to_file(&api_path, &mut file) {
-                    Ok(()) => {
-                        // Best-effort delete of the pending file from the daemon.
-                        let delete_path =
-                            format!("/localapi/v0/files/{}", super::url_encode(&name));
-                        if let Err(e) = try_socket_delete(&delete_path) {
-                            log::warn!(
-                                "Failed to delete pending file '{}' from Tailscale: {}",
-                                name,
-                                e
-                            );
-                        }
-                        // TD-05: durable receipt with the actual landing path
-                        // (the socket path is the common macOS case — this
-                        // receipt was missing, so most macOS users never saw
-                        // "Saved / Show in folder").
-                        let size = std::fs::metadata(&save_path).map(|m| m.len()).unwrap_or(0);
-                        crate::receipts::ReceiptStore::record_saved_with_receive_id(
-                            safe_name,
-                            &save_path.to_string_lossy(),
-                            size,
-                            None,
-                            receive_id.clone(),
-                        );
-                        Ok(save_path.to_string_lossy().to_string())
-                    }
-                    Err(super::SocketGetError::Connect(socket_err)) => {
-                        // The Unix socket is missing/inaccessible (e.g. App
-                        // Store install) — fall back to the `tailscale file
-                        // get` CLI. Remove our empty reservation first so the
-                        // CLI path can claim the original name.
-                        let _ = std::fs::remove_file(&save_path);
-                        log::debug!(
-                            "macOS: socket unavailable ({}), falling back to CLI",
-                            socket_err
-                        );
-                        // TD05-A: acknowledgement fast path — if this exact
-                        // landing is already recorded (the auto-receive poll
-                        // drained it), return it WITHOUT invoking the CLI:
-                        // acknowledging must not re-drain the inbox.
-                        if let Some(recorded) = super::acknowledge_already_received(
-                            &name,
-                            &save_dir,
-                            receive_id.as_deref(),
-                        ) {
-                            return Ok(recorded);
-                        }
-                        // accept_file_inner records exactly one receipt for
-                        // the requested file AND every landed collateral file
-                        // (single authoritative recording point — TD05-A).
-                        super::accept_file_inner_with_id(
-                            &name,
-                            &save_dir,
-                            |staging| {
-                                // --wait=false: don't block if the inbox is empty
-                                // (the file may have already been consumed by the
-                                // auto-receive poll on macOS).
-                                // TD-07: capped under the 120s outer wrapper.
-                                let output = tailscale_cmd_capped(
-                                    &["file", "get", "--wait=false", &staging.to_string_lossy()],
-                                    std::time::Duration::from_secs(110),
-                                )
-                                .map_err(|e| format!("Failed to run tailscale file get: {}", e))?;
-                                if !output.status.success() {
-                                    let stderr = String::from_utf8_lossy(&output.stderr);
-                                    return Err(format!("tailscale file get failed: {}", stderr));
-                                }
-                                Ok(())
-                            },
-                            false,
-                            receive_id.as_deref(),
-                        )
-                        .inspect_err(|e| {
-                            // Failure receipts stay here (one recording point
-                            // per outcome; the helper records successes).
-                            crate::receipts::ReceiptStore::record_failed_with_receive_id(
-                                safe_name,
-                                e,
-                                crate::receipts::ReceiptStore::classify_recovery(e),
-                                receive_id.clone(),
-                            );
-                        })
-                    }
-                    Err(super::SocketGetError::Other(http_err)) => {
-                        // The socket connected but the request failed (HTTP
-                        // 4xx/5xx, transport failure mid-response, disk write
-                        // error, …). Remove the partial download and propagate
-                        // the real error instead of falling back to the CLI —
-                        // otherwise a transient daemon error would cause
-                        // `tailscale file get` to download every pending file
-                        // into save_dir.
-                        let _ = std::fs::remove_file(&save_path);
-                        log::debug!(
-                            "macOS: socket accept failed with HTTP/transport error ({}), \
-                             not falling back to CLI",
-                            http_err
-                        );
-                        // TD-05: failed accept leaves a durable receipt; the
-                        // inbox entry survives (no DELETE ran), so retry from
-                        // inbox is valid recovery.
-                        crate::receipts::ReceiptStore::record_failed_with_receive_id(
-                            safe_name,
-                            &http_err,
-                            crate::receipts::ReceiptStore::classify_recovery(&http_err),
-                            receive_id,
-                        );
-                        Err(http_err)
-                    }
-                }
-            }),
         )
         .await
-        .map_err(|_| "accept_file timed out".to_string())?
-        .map_err(|e| format!("Task panicked: {}", e))?
     }
 }
 
@@ -2426,89 +2962,125 @@ mod platform {
     /// Named pipe path for the Tailscale daemon's local API on Windows.
     const PIPE_PATH: &str = r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled";
 
-    /// Try an HTTP/1.0 GET via the Tailscale named pipe.
-    /// Uses HTTP/1.0 which guarantees non-chunked responses and connection close,
-    /// so read_to_end will read the complete response body without needing to
-    /// parse chunked Transfer-Encoding.
-    fn try_pipe_get(path: &str) -> Result<Vec<u8>, super::SocketGetError> {
-        use std::fs::OpenOptions;
-        use std::io::{Read, Write};
+    /// Cancellable async HTTP/1.0 GET via the Tailscale named pipe (Finding #11).
+    /// Uses Tokio's overlapped named-pipe client so dropping the timed future
+    /// cancels/closes the underlying pipe immediately with zero leaked blocking
+    /// threads, and caps the response body size.
+    async fn try_pipe_get_async(path: &str) -> Result<Vec<u8>, super::SocketGetError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
 
-        let mut pipe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(PIPE_PATH)
-            .map_err(|e| super::SocketGetError::Connect(format!("open pipe: {}", e)))?;
+        const ERROR_PIPE_BUSY: i32 = 231;
 
-        let req = format!(
-            "GET {} HTTP/1.0\r\nHost: {}\r\n\r\n",
-            path,
-            super::LOCALAPI_HOST
-        );
-        pipe.write_all(req.as_bytes())
-            .map_err(|e| super::SocketGetError::Other(format!("write: {}", e)))?;
-
-        let mut response = Vec::new();
-        pipe.read_to_end(&mut response)
-            .map_err(|e| super::SocketGetError::Other(format!("read: {}", e)))?;
-
-        let header_end = response
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| super::SocketGetError::Other("Invalid HTTP response".to_string()))?;
-
-        let headers = String::from_utf8_lossy(&response[..header_end]);
-        let status_line = headers.lines().next().unwrap_or("");
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        if status_code != 200 {
-            // 401/403 means the pipe connected but the daemon rejected our
-            // request due to permissions (non-admin process). The CLI bypasses
-            // this because tailscale.exe has its own auth, so treat these as
-            // Connect errors to trigger the CLI fallback.
-            let err_type = if status_code == 401 || status_code == 403 {
-                super::SocketGetError::Connect
-            } else {
-                super::SocketGetError::Other
+        let io = async {
+            let mut pipe = loop {
+                match ClientOptions::new().open(PIPE_PATH) {
+                    Ok(client) => break client,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(e) => {
+                        return Err(super::SocketGetError::Connect(format!("open pipe: {}", e)));
+                    }
+                }
             };
-            return Err(err_type(format!("HTTP error: {}", status_line)));
-        }
 
-        Ok(response[header_end + 4..].to_vec())
+            let req = format!(
+                "GET {} HTTP/1.0\r\nHost: {}\r\n\r\n",
+                path,
+                super::LOCALAPI_HOST
+            );
+            pipe.write_all(req.as_bytes())
+                .await
+                .map_err(|e| super::SocketGetError::Other(format!("write: {}", e)))?;
+
+            let mut response = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = pipe
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| super::SocketGetError::Other(format!("read: {}", e)))?;
+                if n == 0 {
+                    break;
+                }
+                if response.len().saturating_add(n) > super::MAX_LOCALAPI_BODY_BYTES {
+                    return Err(super::SocketGetError::Other(format!(
+                        "Response body exceeded maximum allowed size ({} bytes)",
+                        super::MAX_LOCALAPI_BODY_BYTES
+                    )));
+                }
+                response.extend_from_slice(&buf[..n]);
+            }
+
+            let header_end = response
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(|| super::SocketGetError::Other("Invalid HTTP response".to_string()))?;
+
+            let headers = String::from_utf8_lossy(&response[..header_end]);
+            let status_line = headers.lines().next().unwrap_or("");
+            let status_code: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if status_code != 200 {
+                // 401/403 means the pipe connected but the daemon rejected our
+                // request due to permissions (non-admin process). The CLI bypasses
+                // this because tailscale.exe has its own auth, so treat these as
+                // Connect errors to trigger the CLI fallback.
+                let err_type = if status_code == 401 || status_code == 403 {
+                    super::SocketGetError::Connect
+                } else {
+                    super::SocketGetError::Other
+                };
+                return Err(err_type(format!("HTTP error: {}", status_line)));
+            }
+
+            Ok(response[header_end + 4..].to_vec())
+        };
+
+        tokio::time::timeout(super::LOCALAPI_REQUEST_TIMEOUT, io)
+            .await
+            .map_err(|_| super::SocketGetError::Other("pipe GET timed out".to_string()))?
     }
 
     pub async fn get_incoming_files(save_dir: &str) -> Result<Vec<u8>, String> {
-        let save_dir = save_dir.to_string();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            tokio::task::spawn_blocking(move || match try_pipe_get("/localapi/v0/files/") {
-                Ok(data) => {
-                    log::debug!("Windows: pipe file listing OK ({} bytes)", data.len());
-                    Ok(data)
+        static COALESCER: std::sync::LazyLock<super::IncomingCoalescer> =
+            std::sync::LazyLock::new(super::IncomingCoalescer::new);
+
+        let save_dir_owned = save_dir.to_string();
+        COALESCER
+            .run(save_dir, || async move {
+                match try_pipe_get_async("/localapi/v0/files/").await {
+                    Ok(data) => {
+                        log::debug!("Windows: pipe file listing OK ({} bytes)", data.len());
+                        Ok(data)
+                    }
+                    Err(super::SocketGetError::Connect(e)) => {
+                        log::debug!("Windows: pipe file listing failed (connect): {}", e);
+                        log::debug!(
+                            "Windows: falling back to CLI auto-receive to '{}'",
+                            save_dir_owned
+                        );
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            tokio::task::spawn_blocking(move || {
+                                try_cli_receive_files(&save_dir_owned)
+                            }),
+                        )
+                        .await
+                        .map_err(|_| "get_incoming_files timed out".to_string())?
+                        .map_err(|e| format!("Task panicked: {}", e))?
+                    }
+                    Err(super::SocketGetError::Other(e)) => {
+                        log::debug!("Windows: pipe file listing failed: {}", e);
+                        Err(e)
+                    }
                 }
-                Err(super::SocketGetError::Connect(e)) => {
-                    log::debug!("Windows: pipe file listing failed (connect): {}", e);
-                    log::debug!(
-                        "Windows: falling back to CLI auto-receive to '{}'",
-                        save_dir
-                    );
-                    try_cli_receive_files(&save_dir)
-                }
-                Err(super::SocketGetError::Other(e)) => {
-                    // TD-04: same as macOS — an HTTP/transport failure on the
-                    // listing call must propagate, not masquerade as an empty
-                    // inbox, or the failure banner can never trigger.
-                    log::debug!("Windows: pipe file listing failed: {}", e);
-                    Err(e)
-                }
-            }),
-        )
-        .await
-        .map_err(|_| "get_incoming_files timed out".to_string())?
-        .map_err(|e| format!("Task panicked: {}", e))?
+            })
+            .await
     }
 
     /// Accept an incoming file. Uses shared helper with path traversal
@@ -4365,6 +4937,346 @@ mod tests {
             "provably-empty staging must be cleaned up: '{}'",
             staging.display()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // U1 planned integration tests (#1, #11, #12, #13, #14, #15)
+    // ------------------------------------------------------------------
+
+    /// Findings #1 & #13: `read_http_download_async` must await and propagate
+    /// `flush()` errors, and `receive_http_stream_durable_async` must publish
+    /// durably before invoking DELETE and remove its temp file + record a
+    /// failed receipt on timeout without calling DELETE.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn u1_f1_f13_durable_async_receive_flush_publish_and_timeout_cleanup() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+
+        struct FailOnFlushWriter {
+            buf: Vec<u8>,
+        }
+        impl tokio::io::AsyncWrite for FailOnFlushWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.buf.extend_from_slice(data);
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::other(
+                    "simulated delayed EFBIG on flush",
+                )))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Part A (#1): flush failure must fail `read_http_download_async`.
+        let raw = b"HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\nABCDEF";
+        let mut cursor = std::io::Cursor::new(&raw[..]);
+        let mut bad_writer = FailOnFlushWriter { buf: Vec::new() };
+        let err = read_http_download_async(&mut cursor, &mut bad_writer)
+            .await
+            .expect_err("delayed flush failure must not report Ok");
+        assert!(
+            err.contains("flush") || err.contains("EFBIG"),
+            "unexpected error: {err}"
+        );
+
+        let _g = crate::receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::receipts::ReceiptStore::reset_for_tests();
+        let dir = temp_test_dir("u1_f1_f13_durable");
+
+        // Part B (#1): durable publish happens BEFORE on_published (DELETE).
+        let deleted_saw_published = Arc::new(AtomicBool::new(false));
+        let deleted_saw_published_c = Arc::clone(&deleted_saw_published);
+        let expected_final = dir.join("durable.bin");
+        let expected_final_c = expected_final.clone();
+        let landed = receive_http_stream_durable_async(
+            &dir,
+            "durable.bin",
+            Some("recv-u1-ok".into()),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(10),
+            std::io::Cursor::new(&raw[..]),
+            move || async move {
+                if let Ok(bytes) = std::fs::read(&expected_final_c) {
+                    if bytes == b"ABCDEF" {
+                        deleted_saw_published_c.store(true, Ordering::SeqCst);
+                    }
+                }
+            },
+        )
+        .await
+        .expect("durable receive must succeed");
+        assert_eq!(std::path::PathBuf::from(&landed), expected_final);
+        assert!(
+            deleted_saw_published.load(Ordering::SeqCst),
+            "file must already be durably published before DELETE runs"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".taildrop-recv-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp file must not linger after publish"
+        );
+
+        // Part C (#13): stalled body timeout cleans up temp file, skips DELETE,
+        // and records a failed receipt.
+        let (mut server_side, client_side) = tokio::io::duplex(256);
+        tokio::io::AsyncWriteExt::write_all(
+            &mut server_side,
+            b"HTTP/1.0 200 OK\r\nContent-Length: 100\r\n\r\npart",
+        )
+        .await
+        .unwrap();
+        let delete_called = Arc::new(AtomicBool::new(false));
+        let delete_called_c = Arc::clone(&delete_called);
+        let timeout_err = receive_http_stream_durable_async(
+            &dir,
+            "stalled.bin",
+            Some("recv-u1-timeout".into()),
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_secs(2),
+            client_side,
+            move || async move {
+                delete_called_c.store(true, Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect_err("stalled stream must time out");
+        drop(server_side);
+        assert!(
+            timeout_err.contains("Timeout") || timeout_err.contains("timed out"),
+            "{timeout_err}"
+        );
+        assert!(
+            !delete_called.load(Ordering::SeqCst),
+            "DELETE must never run on timeout"
+        );
+        assert!(
+            !dir.join("stalled.bin").exists(),
+            "partial file must never be published on timeout"
+        );
+        let temp_leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".taildrop-recv-")
+            })
+            .collect();
+        assert!(
+            temp_leftovers.is_empty(),
+            "temporary receive file must be cleaned up on timeout"
+        );
+        let receipts = crate::receipts::ReceiptStore::snapshot_for_tests();
+        assert!(
+            receipts.iter().any(|r| {
+                r.filename == "stalled.bin"
+                    && r.status == "failed"
+                    && r.receive_id.as_deref() == Some("recv-u1-timeout")
+            }),
+            "timeout must record a failed receipt: {receipts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finding #11: concurrent inbox listings on the same save_dir share a
+    /// single in-flight execution instead of piling up parallel requests.
+    #[tokio::test]
+    async fn u1_f11_incoming_coalescer_shares_single_inflight_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let coalescer = Arc::new(IncomingCoalescer::new());
+        let executions = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&coalescer);
+            let count = Arc::clone(&executions);
+            tasks.push(tokio::spawn(async move {
+                c.run("/tmp/inbox", move || async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    Ok(b"[]".to_vec())
+                })
+                .await
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap().unwrap(), b"[]".to_vec());
+        }
+        assert_eq!(
+            executions.load(Ordering::SeqCst),
+            1,
+            "concurrent callers must coalesce onto one in-flight call"
+        );
+    }
+
+    /// Finding #12: macOS socket accept deadline shuts down the owned socket
+    /// and awaits worker settlement before returning so the worker cannot
+    /// publish a file or issue DELETE after terminal timeout.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn u1_f12_macos_socket_accept_timeout_shuts_down_and_awaits_worker() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let _g = crate::receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::receipts::ReceiptStore::reset_for_tests();
+        let dir = temp_test_dir("u1_f12_macos_timeout");
+        let sock_path = std::path::PathBuf::from(format!(
+            "/tmp/td-f12-{}-{:x}.sock",
+            std::process::id(),
+            timestamp_tag()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let saw_delete = Arc::new(AtomicBool::new(false));
+        let saw_delete_c = Arc::clone(&saw_delete);
+        let server_done = Arc::new(AtomicBool::new(false));
+        let server_done_c = Arc::clone(&server_done);
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                if String::from_utf8_lossy(&req_buf[..n]).starts_with("DELETE ") {
+                    saw_delete_c.store(true, Ordering::SeqCst);
+                }
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 1000\r\n\r\npart");
+                let _ = stream.flush();
+                // Trickle slowly past the test deadline until client shuts down.
+                for _ in 0..40 {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                }
+            }
+            server_done_c.store(true, Ordering::SeqCst);
+        });
+
+        let err = platform::accept_file_with_socket_and_deadline(
+            sock_path.to_str().unwrap(),
+            "slow.bin",
+            dir.to_str().unwrap(),
+            Some("recv-u1-f12"),
+            std::time::Duration::from_millis(120),
+        )
+        .await
+        .expect_err("trickling transfer past deadline must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            !dir.join("slow.bin").exists(),
+            "timed-out accept must never publish the destination file"
+        );
+        let temp_leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".taildrop-recv-")
+            })
+            .collect();
+        assert!(
+            temp_leftovers.is_empty(),
+            "temp file must be removed on timeout"
+        );
+        assert!(
+            !saw_delete.load(Ordering::SeqCst),
+            "DELETE must never run after timeout"
+        );
+        let receipts = crate::receipts::ReceiptStore::snapshot_for_tests();
+        assert!(
+            receipts.iter().any(|r| {
+                r.filename == "slow.bin"
+                    && r.status == "failed"
+                    && r.receive_id.as_deref() == Some("recv-u1-f12")
+            }),
+            "macOS timeout must record a failed receipt: {receipts:?}"
+        );
+        let _ = server_thread.join();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finding #14: bounded response collection enforces max byte cap and deadline.
+    #[cfg(unix)]
+    #[test]
+    fn u1_f14_read_bounded_sync_enforces_size_and_deadline() {
+        let payload = vec![b'A'; 1024];
+        let mut cursor = std::io::Cursor::new(&payload[..]);
+        let size_err = read_bounded_sync(
+            &mut cursor,
+            256,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .expect_err("body exceeding max_bytes must fail");
+        assert!(size_err.contains("exceeded maximum"), "{size_err}");
+
+        let mut cursor2 = std::io::Cursor::new(&payload[..]);
+        let deadline_err = read_bounded_sync(
+            &mut cursor2,
+            4096,
+            std::time::Instant::now() - std::time::Duration::from_millis(1),
+        )
+        .expect_err("expired deadline must fail");
+        assert!(deadline_err.contains("Timeout"), "{deadline_err}");
+    }
+
+    /// Finding #15: dangling symlinks count as occupied in `unique_save_path`
+    /// and monotonic suffix reservation in both sync and async helpers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn u1_f15_dangling_symlink_skipped_by_unique_and_reserve() {
+        let dir = temp_test_dir("u1_f15_dangling");
+        std::os::unix::fs::symlink("/nonexistent/target/a", dir.join("report.txt")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target/b", dir.join("report (1).txt")).unwrap();
+
+        let unique = unique_save_path(&dir, "report.txt");
+        assert_eq!(unique, dir.join("report (2).txt"));
+
+        let (_f1, reserved_sync) = reserve_unique_file(&dir, "report.txt")
+            .expect("sync reserve must skip dangling symlinks");
+        assert_eq!(reserved_sync, dir.join("report (2).txt"));
+
+        let (_f2, reserved_async) = reserve_unique_file_async(&dir, "report.txt")
+            .await
+            .expect("async reserve must advance monotonically past occupied slots");
+        assert_eq!(reserved_async, dir.join("report (3).txt"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

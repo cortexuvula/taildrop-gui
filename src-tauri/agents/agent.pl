@@ -13,12 +13,15 @@
 #   1. This attribution header (Perl comments — semantically inert; the
 #      length-prefixed framing below measures THIS file as sent, so the
 #      header costs nothing on the wire beyond its bytes).
-#   The functional body — every line from "use strict; use warnings;" to the
-#   end of the file — is UNMODIFIED (byte-identical, sha256-pinned in
-#   THIRD_PARTY.md). taildrop-gui drives the `recv` verb (atomic no-replace
-#   placement + handle-bound stage cleanup); `send` and `rename` are vendored
-#   unmodified for protocol completeness but are not invoked by this app
-#   (source walks stay on SFTP; rename stays on its M1 tier).
+#   2. Transfer pipeline reliability fixes (Decision 1A, 2026-12-15):
+#      - Added `EINTR` to `use Errno` and looped `syswrite` in `cmd_recv` `F`
+#        handling, advancing by the actual byte count written, retrying `EINTR`,
+#        failing on zero-byte writes or errors, and verifying exact staged
+#        `stat($f)` byte length before `close` and placement (Finding #2).
+#      - Added an `END` block calling `drop_stage(@$UNDO) if $UNDO` so
+#        unexpected Perl exceptions (`die`) still clean up owned staging
+#        through held directory handles (Finding #21).
+#   The patched body is sha256-pinned in THIRD_PARTY.md and browser/agent.rs.
 #
 # Invocation framing (plugin-exact, AGENT_CMD; see browser/agent.rs):
 #   remote command = the FIXED string
@@ -32,7 +35,7 @@
 
 use strict; use warnings;
 use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_EXCL O_NOFOLLOW O_NONBLOCK :mode);
-use Errno qw(EEXIST ENOENT EINVAL ENOSYS);
+use Errno qw(EEXIST ENOENT EINVAL ENOSYS EINTR);
 use POSIX ();
 use Config;
 binmode STDIN; binmode STDOUT;
@@ -42,6 +45,7 @@ $SIG{PIPE} = 'DEFAULT';
 # destination folder it holds open; rm never follows a symlink).
 my $UNDO;
 sub bail { print STDERR $_[0], "\n"; drop_stage(@$UNDO) if $UNDO; exit($_[1] || 1) }
+END { drop_stage(@$UNDO) if $UNDO }
 $SIG{HUP} = $SIG{TERM} = sub { bail("stopped", 130) };
 sub field { local $/ = "\0"; my $f = <STDIN>; defined $f && chop($f) eq "\0" or bail("short input", 2); $f }
 sub rec { print @_ }
@@ -208,14 +212,26 @@ sub cmd_recv {
             my $h = open_dir_at($ph, $name) or bail("$p changed", 6);
             push @stack, [$p, $h, $ph, $m, $name, $mt];
         } elsif ($t eq "F") {
-            my $m = field(); my $mt = field(); my $left = field();
+            my $m = field(); my $mt = field(); my $expected = field();
+            my $left = $expected;
             sysopen(my $f, $name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or bail("Can't create $p ($!)", 1);
             while ($left > 0) {
                 my $n = read(STDIN, my $buf, $left < 262144 ? $left : 262144);
                 defined $n && $n > 0 or bail("short input", 2);
-                defined syswrite($f, $buf) or bail("Can't write $p ($!)", 1);
+                my $off = 0;
+                while ($off < $n) {
+                    my $w = syswrite($f, $buf, $n - $off, $off);
+                    if (!defined $w) {
+                        next if $! == EINTR;
+                        bail("Can't write $p ($!)", 1);
+                    }
+                    $w > 0 or bail("short write on $p", 1);
+                    $off += $w;
+                }
                 $left -= $n;
             }
+            my @st = stat($f) or bail("Can't stat $p ($!)", 1);
+            $st[7] == $expected or bail("short file $p (expected $expected, got $st[7])", 1);
             chmod($m & 0777, $f); utime($mt, $mt, $f);
             close($f) or bail("Can't write $p ($!)", 1);
         } elsif ($t eq "L") {

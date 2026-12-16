@@ -502,6 +502,10 @@ pub struct WinAgentSink {
     ch: Box<dyn ExecChannel>,
     agent: WinAgent,
     placed: bool,
+    /// Finding #8: `agent.cs` commits completed files/dirs incrementally
+    /// during streaming, so once any `D` or `F` record is transmitted, the
+    /// destination may have changed even if a later item fails or cancels.
+    mutated: bool,
     stdin_closed: bool,
     paths: HashMap<String, String>,
     records: HashSet<String>,
@@ -540,6 +544,7 @@ impl WinAgentSink {
             ch,
             agent,
             placed: false,
+            mutated: false,
             stdin_closed: false,
             paths: HashMap::new(),
             records: HashSet::new(),
@@ -612,6 +617,7 @@ impl CopySink for WinAgentSink {
         if mtime < 0 {
             return Err(BrowserError::other("negative Windows mtime"));
         }
+        self.mutated = true;
         self.write(&agent::d_record(rel, mode & 0o777, mtime)?)
             .await
     }
@@ -625,6 +631,7 @@ impl CopySink for WinAgentSink {
                 "Windows numeric field exceeds protocol limits",
             ));
         }
+        self.mutated = true;
         self.write(&agent::f_record(rel, meta.mode, meta.mtime, meta.size)?)
             .await?;
         self.remaining = Some(meta.size);
@@ -653,6 +660,9 @@ impl CopySink for WinAgentSink {
     async fn symlink(&mut self, rel: &str, _target: &str) -> Result<bool, BrowserError> {
         validate_relative(rel)?;
         Ok(false) // upstream C# has no L verb; walker counts skip.
+    }
+    fn may_have_changed_destination(&self) -> bool {
+        self.mutated || self.placed
     }
     async fn place(
         &mut self,

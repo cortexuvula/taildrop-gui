@@ -46,6 +46,16 @@ const RAW_TIMEOUT_SECS: u64 = 10;
 const BANNER_TIMEOUT: Duration = Duration::from_secs(8);
 /// Banner lines are ≤255 chars per RFC 4253; refuse longer ones.
 const BANNER_MAX: usize = 256;
+/// Max preliminary RFC 4253 informational lines before `SSH-` (Finding #35).
+const BANNER_MAX_LINES: usize = 64;
+/// Max total bytes read while scanning preliminary banner lines (Finding #35).
+const BANNER_MAX_TOTAL_BYTES: usize = 8192;
+/// Post-authentication SFTP channel/subsystem/init setup budget (Finding #26).
+const SFTP_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-exec channel open + exec request budget (Finding #26).
+const EXEC_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+/// Process deadline for `ssh -G` config lookup (Finding #27).
+const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Everything needed to open one transport. One connection per session —
 /// no multiplexing, so the Windows sshd shared-session stall class cannot
@@ -76,6 +86,99 @@ pub struct ConnectParams {
 /// connection, where the pinned host key (not the banner) is the trust
 /// anchor. The residual sniff-vs-connect window is inside one tailnet hop
 /// to the same pinned IP/name.
+/// Parse an SSH identification banner from `rd`, skipping RFC 4253 §4.2
+/// preliminary informational lines until a valid `SSH-` line appears
+/// (Finding #35), bounded by one overall deadline, line count, line length,
+/// and total byte cap.
+pub(crate) async fn read_ssh_banner<R: tokio::io::AsyncRead + Unpin>(
+    rd: &mut R,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<(ServerFlavor, String), BrowserError> {
+    let read = async {
+        let mut total_bytes = 0usize;
+        let mut lines = 0usize;
+        let mut last_line = String::new();
+        let mut byte = [0u8; 1];
+
+        loop {
+            let mut line = Vec::new();
+            loop {
+                let n = rd.read(&mut byte).await?;
+                if n == 0 {
+                    break;
+                }
+                total_bytes += 1;
+                if total_bytes > BANNER_MAX_TOTAL_BYTES {
+                    return Ok::<Result<String, String>, std::io::Error>(Err(
+                        "banner exceeded total byte limit".to_string(),
+                    ));
+                }
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if line.len() > BANNER_MAX {
+                    return Ok(Err("banner line exceeded 255 bytes".to_string()));
+                }
+            }
+            if line.is_empty() {
+                return Ok(Err(if last_line.is_empty() {
+                    "connection closed before SSH banner".to_string()
+                } else {
+                    last_line
+                }));
+            }
+            let text = String::from_utf8_lossy(&line)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string();
+            if text.starts_with("SSH-") {
+                return Ok(Ok(text));
+            }
+            last_line = text;
+            lines += 1;
+            if lines >= BANNER_MAX_LINES {
+                return Ok(Err(
+                    "too many preliminary lines before SSH banner".to_string()
+                ));
+            }
+        }
+    };
+
+    let banner_res = tokio::time::timeout(timeout, read)
+        .await
+        .map_err(|_| {
+            BrowserError::new(
+                ErrorKind::Unreachable,
+                format!("unreachable: {host}:{port} sent no SSH banner"),
+            )
+        })?
+        .map_err(|e| {
+            BrowserError::new(
+                ErrorKind::Unreachable,
+                format!("unreachable: banner read from {host}:{port} failed: {e}"),
+            )
+        })?;
+
+    let banner = match banner_res {
+        Ok(b) => b,
+        Err(detail) => {
+            return Err(BrowserError::new(
+                ErrorKind::Unsupported,
+                format!("{host}:{port} is not an SSH server (banner: {detail:?})"),
+            ));
+        }
+    };
+    let flavor = ServerFlavor::from_banner(&banner).ok_or_else(|| {
+        BrowserError::new(
+            ErrorKind::Unsupported,
+            format!("{host}:{port} is not an SSH server (banner: {banner:?})"),
+        )
+    })?;
+    Ok((flavor, banner))
+}
+
 pub async fn sniff_banner(host: &str, port: u16) -> Result<(ServerFlavor, String), BrowserError> {
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
         .await
@@ -92,70 +195,83 @@ pub async fn sniff_banner(host: &str, port: u16) -> Result<(ServerFlavor, String
             )
         })?;
     let (mut rd, _) = stream.into_split();
-    let mut buf: Vec<u8> = Vec::new();
-    let mut byte = [0u8; 1];
-    let read = async {
-        loop {
-            let n = rd.read(&mut byte).await?;
-            if n == 0 {
-                break;
-            }
-            buf.push(byte[0]);
-            if byte[0] == b'\n' {
-                break;
-            }
-            if buf.len() > BANNER_MAX {
-                break;
-            }
-        }
-        Ok::<(), std::io::Error>(())
-    };
-    tokio::time::timeout(BANNER_TIMEOUT, read)
-        .await
-        .map_err(|_| {
-            BrowserError::new(
-                ErrorKind::Unreachable,
-                format!("unreachable: {host}:{port} sent no SSH banner"),
-            )
-        })?
-        .map_err(|e| {
-            BrowserError::new(
-                ErrorKind::Unreachable,
-                format!("unreachable: banner read from {host}:{port} failed: {e}"),
-            )
-        })?;
-    let banner = String::from_utf8_lossy(&buf).trim_end().to_string();
-    let flavor = ServerFlavor::from_banner(&banner).ok_or_else(|| {
-        BrowserError::new(
-            ErrorKind::Unsupported,
-            format!("{host}:{port} is not an SSH server (banner: {banner:?})"),
-        )
-    })?;
-    Ok((flavor, banner))
+    read_ssh_banner(&mut rd, host, port, BANNER_TIMEOUT).await
 }
 
-/// The account plain `ssh HOST` would use (~/.ssh/config, else the local
-/// user). Port of ssh_config_user (bin/tailfiles:130-141): read-only,
-/// non-interactive, bounded. Falls back to $USER / $USERNAME.
-pub fn ssh_config_user(host: &str) -> Option<String> {
-    let out = std::process::Command::new("ssh")
-        .args(["-G", host])
-        .stdin(std::process::Stdio::null())
-        .output();
-    if let Ok(proc) = out {
-        let text = String::from_utf8_lossy(&proc.stdout);
-        for line in text.lines() {
-            if let Some(user) = line.strip_prefix("user ") {
-                if !user.is_empty() {
-                    return Some(user.to_string());
-                }
-            }
-        }
-    }
+fn local_env_user() -> Option<String> {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .ok()
         .filter(|u| !u.is_empty())
+}
+
+/// Async, process-bounded `ssh -G` account lookup (Finding #27): runs
+/// asynchronously on `tokio::process::Command` with a strict deadline, kills
+/// and reaps the child on timeout, checks exit status, and falls back to the
+/// local `$USER` / `$USERNAME`.
+pub(crate) async fn ssh_config_user_with_cmd(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Ok(mut child) = cmd.spawn() {
+        let mut stdout_pipe = child.stdout.take();
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout_pipe {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match out.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let take = n.min(65536usize.saturating_sub(buf.len()));
+                            buf.extend_from_slice(&tmp[..take]);
+                            if buf.len() >= 65536 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let status = child.wait().await;
+            (status, buf)
+        };
+        match tokio::time::timeout(timeout, read_out).await {
+            Ok((Ok(status), stdout)) if status.success() => {
+                let text = String::from_utf8_lossy(&stdout);
+                for line in text.lines() {
+                    if let Some(user) = line.strip_prefix("user ") {
+                        if !user.is_empty() {
+                            return Some(user.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                log::warn!(
+                    "browser session: `{program}` timed out after {:?} — terminating child",
+                    timeout
+                );
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+    }
+    local_env_user()
+}
+
+/// The account plain `ssh HOST` would use (~/.ssh/config, else the local
+/// user). Port of ssh_config_user (bin/tailfiles:130-141): read-only,
+/// non-interactive, bounded asynchronously (Finding #27).
+pub async fn ssh_config_user(host: &str) -> Option<String> {
+    ssh_config_user_with_cmd("ssh", &["-G", host], SSH_CONFIG_TIMEOUT).await
 }
 
 fn default_key_files() -> Vec<PathBuf> {
@@ -393,6 +509,11 @@ impl std::fmt::Debug for RusshTransport {
 pub struct RusshTransport {
     ssh: client::Handle<ClientHandler>,
     sftp: SftpSession,
+    /// Retained raw SFTP session when the server advertises
+    /// `posix-rename@openssh.com` (Finding #3: high-level `SftpSession` does
+    /// not expose extended `posix-rename`, whereas `RawSftpSession::extended`
+    /// sends it atomically).
+    raw: Option<RawSftpSession>,
     extensions: BTreeMap<String, String>,
     flavor: ServerFlavor,
     user: String,
@@ -619,37 +740,78 @@ pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserErr
         }
     }
 
-    // Raw channel first: retain the complete VERSION extension map, not just
-    // the features the high-level session knows (M0 pattern).
-    let channel = ssh
-        .channel_open_session()
-        .await
-        .map_err(|e| typed_or_recorded(&failure, e, "denied: channel open"))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|_| subsystem_refused())?;
-    let raw = RawSftpSession::new(channel.into_stream());
-    raw.set_timeout(RAW_TIMEOUT_SECS);
-    let version = raw.init().await.map_err(|_| subsystem_refused())?;
-    let mut extensions = BTreeMap::new();
-    for (k, v) in version.extensions {
-        extensions.insert(k, v);
-    }
-    let _ = raw.close_session();
+    // Findings #26 & #34: bound the complete post-authentication SFTP setup
+    // (raw VERSION probe + main SFTP session), preserve real init/transport
+    // error classifications instead of masking them as `subsystem_refused`,
+    // and disconnect cleanly on any setup failure or timeout.
+    let setup = tokio::time::timeout(SFTP_SETUP_TIMEOUT, async {
+        let channel = ssh
+            .channel_open_session()
+            .await
+            .map_err(|e| typed_or_recorded(&failure, e, "denied: channel open"))?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(classify_subsystem_err)?;
+        let raw = RawSftpSession::new(channel.into_stream());
+        raw.set_timeout(RAW_TIMEOUT_SECS);
+        let version = raw
+            .init()
+            .await
+            .map_err(|e| classify_sftp_init_err("sftp version init", e))?;
+        let mut extensions = BTreeMap::new();
+        for (k, v) in version.extensions {
+            extensions.insert(k, v);
+        }
+        let raw = if extensions.contains_key("posix-rename@openssh.com") {
+            raw.set_timeout(OP_TIMEOUT_SECS);
+            Some(raw)
+        } else {
+            let _ = raw.close_session();
+            None
+        };
 
-    let channel = ssh
-        .channel_open_session()
-        .await
-        .map_err(|e| typed_or_recorded(&failure, e, "denied: channel open"))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|_| subsystem_refused())?;
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|_| subsystem_refused())?;
-    sftp.set_timeout(OP_TIMEOUT_SECS);
+        let channel = ssh
+            .channel_open_session()
+            .await
+            .map_err(|e| typed_or_recorded(&failure, e, "denied: channel open"))?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(classify_subsystem_err)?;
+        let sftp = SftpSession::new(channel.into_stream())
+            .await
+            .map_err(|e| classify_sftp_init_err("sftp session init", e))?;
+        sftp.set_timeout(OP_TIMEOUT_SECS);
+        Ok::<
+            (
+                SftpSession,
+                Option<RawSftpSession>,
+                BTreeMap<String, String>,
+            ),
+            BrowserError,
+        >((sftp, raw, extensions))
+    })
+    .await;
+
+    let (sftp, raw, extensions) = match setup {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(err)) => {
+            let _ = ssh
+                .disconnect(Disconnect::ByApplication, "sftp setup failed", "en")
+                .await;
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = ssh
+                .disconnect(Disconnect::ByApplication, "sftp setup timed out", "en")
+                .await;
+            return Err(BrowserError::new(
+                ErrorKind::Unreachable,
+                format!("unreachable: SFTP setup on {host}:{port} timed out"),
+            ));
+        }
+    };
 
     log::info!(
         "browser session: {user}@{host} flavor={} auth={auth_method} extensions={:?}",
@@ -660,6 +822,7 @@ pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserErr
     Ok(RusshTransport {
         ssh,
         sftp,
+        raw,
         extensions,
         flavor,
         user,
@@ -667,6 +830,47 @@ pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserErr
         agent_cap: Mutex::new(None),
         win_agent: Mutex::new(None),
     })
+}
+
+/// Finding #34: reserve `subsystem_refused` (`Denied`) for an explicit
+/// subsystem rejection; transport disconnects/I/O failures classify as
+/// `Unreachable`.
+fn classify_subsystem_err(e: russh::Error) -> BrowserError {
+    match e {
+        russh::Error::Disconnect
+        | russh::Error::HUP
+        | russh::Error::InactivityTimeout
+        | russh::Error::KeepaliveTimeout
+        | russh::Error::IO(_) => BrowserError::new(
+            ErrorKind::Unreachable,
+            format!("unreachable: SFTP subsystem request interrupted: {e}"),
+        ),
+        _ => subsystem_refused(),
+    }
+}
+
+/// Finding #34: preserve real error + stage context during SFTP VERSION/init;
+/// timeouts and disconnects map to `Unreachable`, never `subsystem_refused`.
+pub(crate) fn classify_sftp_init_err(stage: &str, e: SftpClientError) -> BrowserError {
+    match e {
+        SftpClientError::Timeout => BrowserError::new(
+            ErrorKind::Unreachable,
+            format!("unreachable: {stage} timed out"),
+        ),
+        SftpClientError::IO(ref io_err) => BrowserError::new(
+            ErrorKind::Unreachable,
+            format!("unreachable: {stage} failed ({io_err})"),
+        ),
+        other => {
+            let msg = other.to_string();
+            let kind = match classify_message(&msg) {
+                ErrorKind::Denied => ErrorKind::Denied,
+                ErrorKind::Unreachable => ErrorKind::Unreachable,
+                _ => ErrorKind::Unreachable,
+            };
+            BrowserError::new(kind, format!("{stage}: {msg}"))
+        }
+    }
 }
 
 fn subsystem_refused() -> BrowserError {
@@ -757,6 +961,14 @@ impl RemoteReader for RusshReader {
         AsyncReadExt::read(&mut self.file, buf)
             .await
             .map_err(|e| BrowserError::new(classify_message(&e.to_string()), format!("read: {e}")))
+    }
+    async fn stat(&self) -> Result<Option<RemoteNode>, BrowserError> {
+        let meta = self
+            .file
+            .metadata()
+            .await
+            .map_err(|e| sftp_err("fstat", e))?;
+        Ok(Some(node_from(String::new(), &meta)))
     }
     async fn close(self: Box<Self>) -> Result<(), BrowserError> {
         self.file
@@ -881,14 +1093,33 @@ impl SftpTransport for RusshTransport {
             .map_err(|e| sftp_err("rename", e))
     }
 
-    async fn posix_rename(&self, _from: &str, _to: &str) -> Result<(), BrowserError> {
-        // Only via the raw extension path; the high-level rename is vanilla.
-        // Not used by M1 placement (hardlink tier or check-then-rename); kept
-        // so the Replace flow can opt into atomic replacement where the
-        // extension is advertised and consent is explicit.
-        Err(BrowserError::unsupported(
-            "posix_rename is not wired in M1 (use hardlink tier or consented replace)",
-        ))
+    async fn posix_rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+        let Some(raw) = &self.raw else {
+            return Err(BrowserError::unsupported(
+                "posix-rename@openssh.com is not advertised by this server",
+            ));
+        };
+        let from_len = u32::try_from(from.len())
+            .map_err(|_| BrowserError::other("posix_rename: source path too long"))?;
+        let to_len = u32::try_from(to.len())
+            .map_err(|_| BrowserError::other("posix_rename: destination path too long"))?;
+        let mut data = Vec::with_capacity(8 + from.len() + to.len());
+        data.extend_from_slice(&from_len.to_be_bytes());
+        data.extend_from_slice(from.as_bytes());
+        data.extend_from_slice(&to_len.to_be_bytes());
+        data.extend_from_slice(to.as_bytes());
+        match raw.extended("posix-rename@openssh.com", data).await {
+            Ok(russh_sftp::protocol::Packet::Status(s)) if s.status_code == StatusCode::Ok => {
+                Ok(())
+            }
+            Ok(russh_sftp::protocol::Packet::Status(s)) => {
+                Err(sftp_err("posix-rename", SftpClientError::Status(s)))
+            }
+            Ok(_) => Err(BrowserError::other(
+                "posix-rename: unexpected SFTP packet reply",
+            )),
+            Err(e) => Err(sftp_err("posix-rename", e)),
+        }
     }
 
     async fn hardlink(&self, from: &str, to: &str) -> Result<(), BrowserError> {
@@ -994,22 +1225,33 @@ impl SftpTransport for RusshTransport {
         &self,
         cmd: &str,
     ) -> Result<Box<dyn crate::browser::agent::ExecChannel>, BrowserError> {
-        // A dedicated session channel per exec (never multiplexed with the
-        // SFTP channel). Both failure shapes map to Unsupported so callers
-        // treat them uniformly: the probe degrades to SftpOnly, and the
-        // delete re-check falls back to the documented SFTP walk.
-        let channel =
-            self.ssh.channel_open_session().await.map_err(|e| {
+        // Finding #26: bound both `channel_open_session` and `exec` so a peer
+        // that answers keepalives but never confirms a session channel cannot
+        // stall probes or the serial copy pump indefinitely.
+        let channel = tokio::time::timeout(EXEC_OPEN_TIMEOUT, async {
+            let channel = self.ssh.channel_open_session().await.map_err(|e| {
                 BrowserError::unsupported(format!("denied: exec channel open: {e}"))
             })?;
-        channel
-            .exec(true, cmd)
-            .await
-            .map_err(|e| BrowserError::unsupported(format!("denied: exec request: {e}")))?;
+            channel
+                .exec(true, cmd)
+                .await
+                .map_err(|e| BrowserError::unsupported(format!("denied: exec request: {e}")))?;
+            Ok::<russh::Channel<client::Msg>, BrowserError>(channel)
+        })
+        .await
+        .map_err(|_| {
+            BrowserError::new(
+                ErrorKind::Unreachable,
+                "unreachable: timed out opening remote exec channel",
+            )
+        })??;
         Ok(Box::new(SshExecChannel::new(channel)))
     }
 
     async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+        if let Some(raw) = self.raw {
+            let _ = raw.close_session();
+        }
         let _ = self.sftp.close().await;
         let _ = self
             .ssh
@@ -1214,7 +1456,11 @@ impl SessionCtx {
     /// saved setting, else ssh's own config, else the local user. Port of
     /// `account()` (bin/tailfiles:143-168) — every child gets it explicitly
     /// so a mid-run config change can't switch accounts under a guard.
-    pub fn resolve_user(&self, host: &str, as_user: Option<&str>) -> Result<String, BrowserError> {
+    pub async fn resolve_user(
+        &self,
+        host: &str,
+        as_user: Option<&str>,
+    ) -> Result<String, BrowserError> {
         if let Some(u) = as_user {
             let u = u.trim();
             if !u.is_empty() {
@@ -1230,7 +1476,7 @@ impl SessionCtx {
         if let Some(u) = self.config.user_for(host) {
             return Ok(u);
         }
-        if let Some(u) = ssh_config_user(host) {
+        if let Some(u) = ssh_config_user(host).await {
             if crate::browser::valid_user(&u) {
                 return Ok(u);
             }
@@ -1835,5 +2081,98 @@ mod exec_status_loopback {
         assert_eq!(err.kind, crate::browser::ErrorKind::Unsupported);
         assert!(err.message.contains("refused the remote exec request"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // U3 planned integration tests (#26, #27, #34, #35)
+    // ------------------------------------------------------------------
+
+    /// Finding #35: `read_ssh_banner` skips RFC 4253 preliminary informational
+    /// lines until a valid `SSH-` identification arrives, and rejects streams
+    /// that exceed line/byte caps or time out.
+    #[tokio::test]
+    async fn u3_f35_read_ssh_banner_handles_preliminary_lines_and_bounds() {
+        let prelim =
+            b"Welcome to tailnet bastion\r\nAuthorized users only\r\nSSH-2.0-OpenSSH_9.6\r\n";
+        let mut cur = std::io::Cursor::new(&prelim[..]);
+        let (flavor, banner) = read_ssh_banner(&mut cur, "host", 22, Duration::from_secs(2))
+            .await
+            .expect("preliminary informational lines must be skipped");
+        assert_eq!(flavor, ServerFlavor::Openssh);
+        assert_eq!(banner, "SSH-2.0-OpenSSH_9.6");
+
+        // Exceeding max preliminary lines fails closed with Unsupported.
+        let mut spam = Vec::new();
+        for i in 0..70 {
+            spam.extend_from_slice(format!("banner line {i}\r\n").as_bytes());
+        }
+        spam.extend_from_slice(b"SSH-2.0-OpenSSH_9.6\r\n");
+        let mut cur_spam = std::io::Cursor::new(&spam[..]);
+        let err = read_ssh_banner(&mut cur_spam, "host", 22, Duration::from_secs(2))
+            .await
+            .expect_err("too many preliminary lines must be rejected");
+        assert_eq!(err.kind, crate::browser::ErrorKind::Unsupported, "{err:?}");
+    }
+
+    /// Finding #27: `ssh_config_user_with_cmd` enforces a strict process
+    /// deadline, kills and reaps a stalling helper, and falls back to local user.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn u3_f27_ssh_config_user_bounds_stalling_process_and_falls_back() {
+        let start = std::time::Instant::now();
+        let res =
+            ssh_config_user_with_cmd("sh", &["-c", "sleep 30"], Duration::from_millis(100)).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "stalling ssh -G must terminate promptly at deadline"
+        );
+        // Falls back to local env user (or None if unset), never hangs.
+        assert_eq!(res, local_env_user());
+
+        // Healthy output still parses `user <name>`.
+        let parsed = ssh_config_user_with_cmd(
+            "sh",
+            &["-c", "printf 'hostname foo\\nuser alice\\n'"],
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(parsed.as_deref(), Some("alice"));
+    }
+
+    /// Finding #34: SFTP init timeout / transport errors classify as
+    /// `Unreachable` with stage context instead of `subsystem_refused` (`Denied`).
+    #[test]
+    fn u3_f34_sftp_init_timeout_and_io_classify_as_unreachable() {
+        let e_to = classify_sftp_init_err("sftp version init", SftpClientError::Timeout);
+        assert_eq!(
+            e_to.kind,
+            crate::browser::ErrorKind::Unreachable,
+            "{e_to:?}"
+        );
+        assert!(e_to.message.contains("sftp version init"), "{e_to:?}");
+
+        let e_io = classify_sftp_init_err(
+            "sftp session init",
+            SftpClientError::IO("connection reset".to_string()),
+        );
+        assert_eq!(
+            e_io.kind,
+            crate::browser::ErrorKind::Unreachable,
+            "{e_io:?}"
+        );
+        assert!(e_io.message.contains("sftp session init"), "{e_io:?}");
+
+        let e_sub_disc = classify_subsystem_err(russh::Error::Disconnect);
+        assert_eq!(
+            e_sub_disc.kind,
+            crate::browser::ErrorKind::Unreachable,
+            "{e_sub_disc:?}"
+        );
+        let e_sub_ref = classify_subsystem_err(russh::Error::RequestDenied);
+        assert_eq!(
+            e_sub_ref.kind,
+            crate::browser::ErrorKind::Denied,
+            "{e_sub_ref:?}"
+        );
     }
 }

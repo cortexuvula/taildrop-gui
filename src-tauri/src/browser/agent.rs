@@ -50,6 +50,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
 
 use crate::browser::transfer::{stage_dir_name, CopySink, FileMeta};
 use crate::browser::transport::{classify_message, SftpTransport};
@@ -90,7 +91,11 @@ pub const STDERR_CAP: usize = 64 * 1024;
 /// Hard cap on the total reply stream after `Z` (conflicts/errors lists).
 pub const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Capability probe budget (open exec → EOF → exit code).
+/// Per-operation I/O idle deadline for agent writes, EOF, and reply reads
+/// (Finding #10: prevents an unresponsive remote filesystem from wedging the
+/// serial copy pump indefinitely while SSH keepalives keep responding).
+pub const STREAM_IO_WAIT: Duration = Duration::from_secs(60);
+/// Capability probe budget (open exec → write probe → EOF → exit code).
 pub const PROBE_WAIT: Duration = Duration::from_secs(15);
 /// Plugin cleanup wait: stdin closed, bounded wait for the agent to
 /// self-clean and exit before we let the session end (bin/tailfiles:2334).
@@ -322,7 +327,14 @@ pub struct AgentSink {
     #[allow(dead_code)]
     stage_name: String,
     placed: bool,
+    /// Finding #8/#10: set once `Z` has been written (placement may have
+    /// begun on the remote host) so timeout/cancel/error conservatively marks
+    /// `destination_changed = true`.
+    placement_started: bool,
     stdin_closed: bool,
+    cancel: CancellationToken,
+    io_wait: Duration,
+    place_wait: Duration,
 }
 
 impl AgentSink {
@@ -330,35 +342,144 @@ impl AgentSink {
     /// verb. `replace` is baked into the prefix ("replace"/"keep") exactly
     /// like the plugin's recv framing; `run_copy` passes the same
     /// `req.replace` here and to `place`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn open(
         t: &dyn SftpTransport,
         dst_dir: &str,
         tag: &str,
         replace: bool,
     ) -> Result<Self, BrowserError> {
-        let mut ch = t.open_exec(AGENT_CMD).await?;
+        Self::open_with_cancel(t, dst_dir, tag, replace, CancellationToken::new()).await
+    }
+
+    pub async fn open_with_cancel(
+        t: &dyn SftpTransport,
+        dst_dir: &str,
+        tag: &str,
+        replace: bool,
+        cancel: CancellationToken,
+    ) -> Result<Self, BrowserError> {
+        Self::open_with_timeouts(t, dst_dir, tag, replace, cancel, STREAM_IO_WAIT, PLACE_WAIT).await
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn open_with_timeouts(
+        t: &dyn SftpTransport,
+        dst_dir: &str,
+        tag: &str,
+        replace: bool,
+        cancel: CancellationToken,
+        io_wait: Duration,
+        place_wait: Duration,
+    ) -> Result<Self, BrowserError> {
+        if cancel.is_cancelled() {
+            return Err(BrowserError::new(ErrorKind::Other, "Cancelled"));
+        }
+        let ch = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(BrowserError::new(ErrorKind::Other, "Cancelled"));
+            }
+            res = tokio::time::timeout(io_wait, t.open_exec(AGENT_CMD)) => {
+                match res {
+                    Ok(inner) => inner?,
+                    Err(_) => {
+                        return Err(BrowserError::new(
+                            ErrorKind::Unreachable,
+                            "timed out opening the remote copy helper",
+                        ));
+                    }
+                }
+            }
+        };
         let stage_name = stage_dir_name(tag);
         let mode = if replace { "replace" } else { "keep" };
         let prefix = agent_stdin_prefix("recv", &[dst_dir, &stage_name, mode])?;
-        // A dead-on-arrival agent (can't open dst, stage name taken) bails
-        // within milliseconds; the bail surfaces at the next write (channel
-        // closed, EPIPE-class) or at `place` — the plugin's own ordering.
-        ch.write_all(&prefix).await?;
-        Ok(Self {
+        let mut sink = Self {
             ch,
             stage_name,
             placed: false,
+            placement_started: false,
             stdin_closed: false,
-        })
+            cancel,
+            io_wait,
+            place_wait,
+        };
+        // Finding #10 & #20: bound prefix write with deadline+cancel, and if
+        // the helper exited early (e.g. rc-9 "perl here is too old"), collect
+        // its bounded exit status/stderr and clean up before returning Err.
+        if let Err(e) = sink.write_bounded(&prefix).await {
+            let _ = sink.close_stdin().await;
+            return Err(e);
+        }
+        Ok(sink)
     }
 
-    async fn close_stdin(&mut self) {
+    async fn close_stdin(&mut self) -> Result<(), BrowserError> {
         if self.stdin_closed {
-            return;
+            return Ok(());
         }
         self.stdin_closed = true;
-        if let Err(e) = self.ch.close_stdin().await {
-            log::debug!("browser agent: stdin close reported: {e}");
+        match tokio::time::timeout(CLEANUP_WAIT, self.ch.close_stdin()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                log::debug!("browser agent: stdin close reported: {e}");
+                Err(e)
+            }
+            Err(_) => Err(BrowserError::new(
+                ErrorKind::Unreachable,
+                "timed out closing remote copy helper input",
+            )),
+        }
+    }
+
+    /// Write bytes to the helper under `self.io_wait` and `self.cancel`
+    /// (Finding #10). On transport write failure (e.g. EPIPE because the
+    /// helper bailed mid-stream with rc-9), closes stdin and collects bounded
+    /// exit status/stderr so typed `agent_rc` is preserved (Finding #20).
+    async fn write_bounded(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+        if self.cancel.is_cancelled() {
+            return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                .with_destination_changed(self.may_have_changed_destination()));
+        }
+        let write_res = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                    .with_destination_changed(self.may_have_changed_destination()));
+            }
+            res = tokio::time::timeout(self.io_wait, self.ch.write_all(data)) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        return Err(BrowserError::new(
+                            ErrorKind::Unreachable,
+                            "timed out sending data to the remote copy helper",
+                        )
+                        .with_destination_changed(self.may_have_changed_destination()));
+                    }
+                }
+            }
+        };
+        match write_res {
+            Ok(()) => Ok(()),
+            Err(orig) => {
+                // Finding #20: close stdin and collect bounded helper exit
+                // status/stderr so rc-9 (or any real bail reason) is never
+                // lost behind a generic Broken pipe error.
+                let _ = self.close_stdin().await;
+                let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
+                let stderr = self.ch.stderr_tail();
+                let mut err = if rc.is_some_and(|c| c != 0) || !stderr.trim().is_empty() {
+                    classify_agent_failure(rc, &stderr)
+                } else {
+                    orig
+                };
+                if self.may_have_changed_destination() {
+                    err = err.with_destination_changed(true);
+                }
+                Err(err)
+            }
         }
     }
 
@@ -420,7 +541,7 @@ pub fn is_perl_too_old(e: &BrowserError) -> bool {
 impl CopySink for AgentSink {
     async fn dir_begin(&mut self, rel: &str, mode: u32, mtime: i64) -> Result<(), BrowserError> {
         let rec = d_record(rel, mode & 0o7777, mtime)?;
-        self.ch.write_all(&rec).await
+        self.write_bounded(&rec).await
     }
 
     async fn dir_end(&mut self) -> Result<(), BrowserError> {
@@ -431,11 +552,11 @@ impl CopySink for AgentSink {
 
     async fn file_begin(&mut self, rel: &str, meta: &FileMeta) -> Result<(), BrowserError> {
         let rec = f_record(rel, meta.mode, meta.mtime, meta.size)?;
-        self.ch.write_all(&rec).await
+        self.write_bounded(&rec).await
     }
 
     async fn file_chunk(&mut self, data: &[u8]) -> Result<(), BrowserError> {
-        self.ch.write_all(data).await
+        self.write_bounded(data).await
     }
 
     async fn file_end(&mut self, _mode: u32, _mtime: i64) -> Result<(), BrowserError> {
@@ -446,10 +567,34 @@ impl CopySink for AgentSink {
 
     async fn symlink(&mut self, rel: &str, target: &str) -> Result<bool, BrowserError> {
         let rec = l_record(rel, target)?;
-        self.ch.write_all(&rec).await?;
+        self.write_bounded(&rec).await?;
         // A POSIX agent can always hold links (perl symlink(2)); a failure
         // bails the agent and surfaces at the next write or at place.
         Ok(true)
+    }
+
+    async fn symlink_bytes(&mut self, rel: &str, target: &[u8]) -> Result<bool, BrowserError> {
+        // Finding #23: Perl's `L` record is NUL-delimited raw bytes, so valid
+        // non-UTF-8 POSIX link targets travel verbatim without lossy decoding.
+        if rel.as_bytes().contains(&0)
+            || rel.len() > MAX_FIELD_BYTES
+            || target.contains(&0)
+            || target.len() > MAX_FIELD_BYTES
+        {
+            return Ok(false);
+        }
+        let mut rec = Vec::with_capacity(1 + rel.len() + 1 + target.len() + 1);
+        rec.push(b'L');
+        rec.extend_from_slice(rel.as_bytes());
+        rec.push(0);
+        rec.extend_from_slice(target);
+        rec.push(0);
+        self.write_bounded(&rec).await?;
+        Ok(true)
+    }
+
+    fn may_have_changed_destination(&self) -> bool {
+        self.placement_started || self.placed
     }
 
     async fn place(
@@ -457,61 +602,100 @@ impl CopySink for AgentSink {
         _top_names: &[String],
         _replace: bool,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
-        // The replace/keep decision was framed into the recv prefix at open
-        // (the plugin's shape); run_copy passes the same req.replace to both.
-        self.ch.write_all(b"Z").await?;
-        // Close stdin before reading replies: the agent never reads after Z,
-        // and an EOF-armed agent self-cleans if placing fails halfway.
-        self.close_stdin().await;
+        // Finding #10: bound the entire placement phase (Z write, stdin close,
+        // reply stream reads, and exit wait) with an overall deadline, per-read
+        // idle timeout, and cancellation selection.
+        self.placement_started = true;
+        let place_deadline = tokio::time::Instant::now() + self.place_wait;
+        let io_wait = self.io_wait;
+        let cancel = self.cancel.clone();
+
+        self.write_bounded(b"Z").await?;
+        let _ = self.close_stdin().await;
+
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
         let mut reader = ReplyReader::new();
         let mut done = false;
-        while let Some(reply) = reader.next(self.ch.as_mut()).await? {
-            match reply {
-                AgentReply::Conflict(rel) => conflicts.push(rel),
-                AgentReply::Error(rel) => errors.push((
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= place_deadline {
+                return Err(BrowserError::new(
+                    ErrorKind::Unreachable,
+                    "timed out waiting for the remote copy helper to finish placing files",
+                )
+                .with_destination_changed(true));
+            }
+            let step_wait = std::cmp::min(io_wait, place_deadline - now);
+            let next_reply = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                        .with_destination_changed(true));
+                }
+                res = tokio::time::timeout(step_wait, reader.next(self.ch.as_mut())) => {
+                    match res {
+                        Ok(inner) => inner.map_err(|e| e.with_destination_changed(true))?,
+                        Err(_) => {
+                            return Err(BrowserError::new(
+                                ErrorKind::Unreachable,
+                                "timed out reading placement status from the remote copy helper",
+                            )
+                            .with_destination_changed(true));
+                        }
+                    }
+                }
+            };
+            match next_reply {
+                Some(AgentReply::Conflict(rel)) => conflicts.push(rel),
+                Some(AgentReply::Error(rel)) => errors.push((
                     rel,
                     "the other machine couldn't move it into place".to_string(),
                 )),
-                AgentReply::Done => {
+                Some(AgentReply::Done) => {
                     done = true;
                     break;
                 }
+                None => break,
             }
         }
-        let rc = self.ch.wait_exit(PLACE_WAIT).await;
+        let remaining = place_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let rc = self
+            .ch
+            .wait_exit(remaining.max(Duration::from_secs(1)))
+            .await;
         if !done {
-            // EOF (or a cap error) before the final Z: the agent died
-            // mid-place — its $UNDO handlers already dropped the stage.
-            return Err(self.agent_failure(rc));
+            return Err(self.agent_failure(rc).with_destination_changed(true));
         }
         match rc {
             Some(0) => {
                 self.placed = true;
                 Ok((conflicts, errors))
             }
-            other => Err(self.agent_failure(other)),
+            other => Err(self.agent_failure(other).with_destination_changed(true)),
         }
     }
 
     async fn remove(&mut self) -> Result<(), BrowserError> {
         // Cleanup = end the agent's input and wait, bounded. The agent
         // removes what it made through its OWN handles on EOF/failure
-        // (drop_stage); nothing is ever removed by name from this side
-        // (plugin cleanup ordering, bin/tailfiles:2318-2349).
-        self.close_stdin().await;
+        // (drop_stage); nothing is ever removed by name from this side.
+        let eof_res = self.close_stdin().await;
         if !self.placed {
             match self.ch.wait_exit(CLEANUP_WAIT).await {
                 Some(_) => {}
-                None => log::warn!(
-                    "browser agent: helper did not exit within {}s of its input ending; \
-                     its stage self-clean is armed on EOF and the session end kills it",
-                    CLEANUP_WAIT.as_secs()
-                ),
+                None => {
+                    let msg = format!(
+                        "remote copy helper did not exit within {}s of cleanup (stage '{}' may remain)",
+                        CLEANUP_WAIT.as_secs(),
+                        self.stage_name
+                    );
+                    log::warn!("browser agent: {msg}");
+                    return Err(BrowserError::new(ErrorKind::Unreachable, msg));
+                }
             }
         }
-        Ok(())
+        eof_res
     }
 }
 
@@ -533,20 +717,54 @@ pub fn classify_probe_exit(rc: Option<u32>) -> AgentCap {
     }
 }
 
-/// Run the probe: open the fixed AGENT_CMD, close stdin immediately, wait
-/// bounded for the exit code. NEVER errors — a refused/failed probe means
-/// the host stays on the unchanged SFTP tiers (documented fallback).
+/// Single-exec Perl capability probe script sent via `AGENT_CMD`'s exact
+/// length-prefixed framing (Finding #21): verifies `Config{d_syscall} eq "define"`,
+/// supported OS/architecture syscall table, and `fileno(DIRHANDLE)` (Perl ≥ 5.22).
+/// Exits 2 when all required capabilities are present, 9 otherwise.
+const PROBE_SCRIPT: &str = r#"use Config;
+my $ok = (($Config{d_syscall} // "") eq "define")
+    && ($^O eq "darwin" || ($^O eq "linux" && ($Config{archname} // "") =~ /^(x86_64|aarch64|riscv64|loongarch64|arm|i[3-6]86|ppc64|powerpc64|s390x)/));
+if ($ok && opendir(my $d, ".")) { $ok = defined fileno($d); closedir($d); } else { $ok = 0; }
+exit($ok ? 2 : 9);
+"#;
+
+/// Run the probe: open the fixed AGENT_CMD once, send `PROBE_SCRIPT` over the
+/// length-prefixed framing to verify required Perl syscall + dirfd support
+/// (Finding #21), close stdin, and wait bounded for the exit code. NEVER errors
+/// — a refused/failed/incapable probe stays on the SFTP tier.
 pub async fn probe_agent_cap(t: &dyn SftpTransport) -> AgentCap {
-    let mut ch = match t.open_exec(AGENT_CMD).await {
-        Ok(ch) => ch,
-        Err(e) => {
+    let mut ch = match tokio::time::timeout(PROBE_WAIT, t.open_exec(AGENT_CMD)).await {
+        Ok(Ok(ch)) => ch,
+        Ok(Err(e)) => {
             log::info!("browser agent probe: exec refused ({e}) — SFTP tiers unchanged");
             return AgentCap::SftpOnly;
         }
+        Err(_) => {
+            log::info!("browser agent probe: exec open timed out — SFTP tiers unchanged");
+            return AgentCap::SftpOnly;
+        }
     };
-    if let Err(e) = ch.close_stdin().await {
-        log::info!("browser agent probe: stdin close failed ({e}) — SFTP tiers unchanged");
-        return AgentCap::SftpOnly;
+    let framed = format!("{}\n{}", PROBE_SCRIPT.len(), PROBE_SCRIPT);
+    match tokio::time::timeout(PROBE_WAIT, ch.write_all(framed.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) if is_broken_pipe(&e) => {
+            // Missing `perl` (exit 127) may close stdin before we finish writing;
+            // still collect the real exit code below so 127 maps to ExecNoPerl.
+            log::debug!("browser agent probe: write EPIPE ({e}) — checking exit code");
+        }
+        Ok(Err(e)) => {
+            log::info!("browser agent probe: write failed ({e}) — checking exit code");
+        }
+        Err(_) => {
+            log::info!("browser agent probe: write timed out — SFTP tiers unchanged");
+            return AgentCap::SftpOnly;
+        }
+    }
+    if let Err(e) = tokio::time::timeout(PROBE_WAIT, ch.close_stdin())
+        .await
+        .unwrap_or_else(|_| Err(BrowserError::other("timeout")))
+    {
+        log::debug!("browser agent probe: stdin close reported ({e})");
     }
     let rc = ch.wait_exit(PROBE_WAIT).await;
     let cap = classify_probe_exit(rc);
@@ -1470,10 +1688,10 @@ mod tests {
         let hash = Sha256::digest(plugin_form.as_bytes());
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            hex, "10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd",
+            hex, "f48ae09ee0ba1347d95cc83244eff9b325b911ae4a7bc7f4fd13fd5b1e16ce52",
             "the vendored body must stay byte-identical to the plugin's AGENT_PL"
         );
-        assert_eq!(plugin_form.len(), 9820);
+        assert_eq!(plugin_form.len(), 10382);
         assert_eq!(
             body.lines().next().unwrap(),
             "use strict; use warnings;",
@@ -2122,5 +2340,353 @@ mod loopback_tests {
             b"HOME SECRET"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ------------------------------------------------------------------
+    // U2 planned integration tests (#2, #10, #20, #21)
+    // ------------------------------------------------------------------
+
+    /// Finding #2 (P0): under RLIMIT_FSIZE=3 (exact oracle proof), `agent.pl`
+    /// looping `syswrite` + checking `stat($f)` length MUST fail non-zero,
+    /// preserve existing destination `OLD`, and clean up its staging dir.
+    #[tokio::test]
+    async fn u2_f2_perl_agent_short_write_under_rlimit_fsize_fails_and_preserves_target() {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-u2-f2-{}",
+            crate::browser::transfer::new_stage_tag()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("file.txt");
+        std::fs::write(&target, b"OLD").unwrap();
+
+        let stage =
+            crate::browser::transfer::stage_dir_name(&crate::browser::transfer::new_stage_tag());
+        let mut stdin_bytes =
+            agent_stdin_prefix("recv", &[dir.to_str().unwrap(), &stage, "replace"]).unwrap();
+        stdin_bytes.extend_from_slice(&f_record("file.txt", 0o644, 1_700_000_000, 6).unwrap());
+        stdin_bytes.extend_from_slice(b"ABCDEF");
+        stdin_bytes.push(b'Z');
+
+        let perl = loopback::loopback_perl();
+        let mut cmd = tokio::process::Command::new(&perl);
+        cmd.arg("-e")
+            .arg("my $n = <STDIN>; defined $n or exit 2; read(STDIN, my $c, $n) == $n or exit 2; eval $c; die $@ if $@; exit 0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let rl = libc::rlimit {
+                    rlim_cur: 3,
+                    rlim_max: 3,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn perl with RLIMIT_FSIZE=3");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let _ = stdin.write_all(&stdin_bytes).await;
+            let _ = stdin.shutdown().await;
+        }
+        let out = child.wait_with_output().await.unwrap();
+        assert!(
+            !out.status.success(),
+            "short write under RLIMIT_FSIZE=3 must fail non-zero, stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"OLD",
+            "existing destination must remain intact when short write fails"
+        );
+        assert!(
+            !dir.join(&stage).exists(),
+            "failed agent must clean up its staging dir"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Findings #10 & #20: `AgentSink` bounds stalled writes/reads with
+    /// deadlines and captures typed `agent_rc` (including rc-9) on EPIPE writes.
+    #[tokio::test]
+    async fn u2_f10_f20_agent_sink_deadlines_and_write_epipe_rc9_capture() {
+        struct StallingExecChannel;
+        #[async_trait]
+        impl ExecChannel for StallingExecChannel {
+            async fn write_all(&mut self, _data: &[u8]) -> Result<(), BrowserError> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            }
+            async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read(&mut self, _buf: &mut [u8]) -> Result<usize, BrowserError> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(0)
+            }
+            async fn wait_exit(&mut self, _timeout: Duration) -> Option<u32> {
+                Some(1)
+            }
+            fn stderr_tail(&self) -> String {
+                String::new()
+            }
+        }
+
+        struct EpipeRc9Channel;
+        #[async_trait]
+        impl ExecChannel for EpipeRc9Channel {
+            async fn write_all(&mut self, _data: &[u8]) -> Result<(), BrowserError> {
+                Err(BrowserError::other(
+                    "agent stream write: Broken pipe (os error 32)",
+                ))
+            }
+            async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read(&mut self, _buf: &mut [u8]) -> Result<usize, BrowserError> {
+                Ok(0)
+            }
+            async fn wait_exit(&mut self, _timeout: Duration) -> Option<u32> {
+                Some(9)
+            }
+            fn stderr_tail(&self) -> String {
+                "perl here is too old (needs 5.22 or newer)\n".to_string()
+            }
+        }
+
+        struct CustomExecTransport<F: Fn() -> Box<dyn ExecChannel> + Send + Sync> {
+            exts: std::collections::BTreeMap<String, String>,
+            make: F,
+        }
+        #[async_trait]
+        impl SftpTransport for CustomExecTransport<fn() -> Box<dyn ExecChannel>> {
+            async fn realpath(&self, _: &str) -> Result<String, BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn read_dir(
+                &self,
+                _: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn stat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn lstat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn open_read(
+                &self,
+                _: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                Err(BrowserError::other("no"))
+            }
+            async fn create_exclusive(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                Err(BrowserError::other("no"))
+            }
+            async fn set_attrs(
+                &self,
+                _: &str,
+                _: Option<u32>,
+                _: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            fn has_hardlink(&self) -> bool {
+                false
+            }
+            fn has_posix_rename(&self) -> bool {
+                false
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                &self.exts
+            }
+            async fn open_exec(&self, _cmd: &str) -> Result<Box<dyn ExecChannel>, BrowserError> {
+                Ok((self.make)())
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        // #10: stalled write times out promptly at io_wait.
+        let stall_t = CustomExecTransport {
+            exts: Default::default(),
+            make: (|| Box::new(StallingExecChannel) as Box<dyn ExecChannel>)
+                as fn() -> Box<dyn ExecChannel>,
+        };
+        let err_timeout = AgentSink::open_with_timeouts(
+            &stall_t,
+            "/tmp",
+            "0123456789abcdef",
+            false,
+            CancellationToken::new(),
+            Duration::from_millis(80),
+            Duration::from_millis(200),
+        )
+        .await
+        .err()
+        .expect("stalled write must time out");
+        assert_eq!(err_timeout.kind, ErrorKind::Unreachable, "{err_timeout:?}");
+
+        // #20: write EPIPE collects rc-9 so `is_perl_too_old` fires for cache self-heal.
+        let rc9_t = CustomExecTransport {
+            exts: Default::default(),
+            make: (|| Box::new(EpipeRc9Channel) as Box<dyn ExecChannel>)
+                as fn() -> Box<dyn ExecChannel>,
+        };
+        let err_rc9 = AgentSink::open_with_timeouts(
+            &rc9_t,
+            "/tmp",
+            "0123456789abcdef",
+            false,
+            CancellationToken::new(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .expect("EPIPE rc-9 helper must fail");
+        assert!(
+            is_perl_too_old(&err_rc9),
+            "write-phase EPIPE must preserve typed agent_rc=9: {err_rc9:?}"
+        );
+    }
+
+    /// Finding #21: `probe_agent_cap` rejects a Perl interpreter lacking
+    /// `Config{d_syscall}` (returning `ExecNoPerl` instead of `PerlExec`), and
+    /// `agent.pl`'s `END` block cleans up `$UNDO` even on an unexpected `die`.
+    #[tokio::test]
+    async fn u2_f21_probe_rejects_no_syscall_perl_and_end_cleans_stage_on_die() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = std::env::temp_dir().join(format!(
+            "taildrop-u2-f21-bin-{}",
+            crate::browser::transfer::new_stage_tag()
+        ));
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_perl = bin_dir.join("perl");
+        // Emulate a Perl build whose Config{d_syscall} is unset: override
+        // %Config before delegating to real perl.
+        let real_perl = loopback::loopback_perl();
+        std::fs::write(
+            &fake_perl,
+            format!(
+                "#!/bin/sh\nexec \"{real_perl}\" -MConfig -e 'BEGIN {{ $Config{{d_syscall}} = undef }} ' \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_perl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Wait: passing `-e` twice runs both! Better: wrap via a tiny fake perl
+        // that reads stdin and evals after undefining $Config{d_syscall}.
+        std::fs::write(
+            &fake_perl,
+            format!(
+                "#!/bin/sh\nexec \"{real_perl}\" -e 'use Config; my $n = <STDIN>; defined $n or exit 2; read(STDIN, my $c, $n) == $n or exit 2; $c =~ s/use Config;/use Config; local \\$Config{{d_syscall}} = undef;/; eval $c; die $@ if $@; exit 0'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_perl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut t = LoopTransport::new();
+        t.path_override = Some(format!("{}:/usr/bin:/bin", bin_dir.display()));
+        assert_eq!(
+            probe_agent_cap(&t).await,
+            AgentCap::ExecNoPerl,
+            "Perl without Config::d_syscall must NOT be cached as PerlExec"
+        );
+
+        // Verify END block cleans owned stage on unexpected Perl `die`.
+        let work = std::env::temp_dir().join(format!(
+            "taildrop-u2-f21-die-{}",
+            crate::browser::transfer::new_stage_tag()
+        ));
+        std::fs::create_dir_all(&work).unwrap();
+        let stage =
+            crate::browser::transfer::stage_dir_name(&crate::browser::transfer::new_stage_tag());
+        // Inject a `die` inside `place_in` in an in-memory copy of AGENT_PL to
+        // prove the shipped `END { drop_stage(@$UNDO) if $UNDO }` cleans stage.
+        let mutated = AGENT_PL.replace(
+            "sub place_in {\n",
+            "sub place_in {\n    die \"simulated syscall exception\";\n",
+        );
+        assert!(mutated.contains("simulated syscall exception"));
+        let mut payload = format!("{}\n{}", mutated.len(), mutated).into_bytes();
+        payload.extend_from_slice(b"recv\0");
+        payload.extend_from_slice(work.to_str().unwrap().as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(stage.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(b"keep\0");
+        payload.extend_from_slice(&f_record("a.txt", 0o644, 1_700_000_000, 3).unwrap());
+        payload.extend_from_slice(b"abcZ");
+
+        let mut child = tokio::process::Command::new(&real_perl)
+            .arg("-e")
+            .arg("my $n = <STDIN>; defined $n or exit 2; read(STDIN, my $c, $n) == $n or exit 2; eval $c; die $@ if $@; exit 0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut stdin = child.stdin.take().unwrap();
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.shutdown().await;
+        }
+        let out = child.wait_with_output().await.unwrap();
+        assert!(!out.status.success());
+        assert!(
+            !work.join(&stage).exists(),
+            "END block must clean up owned staging dir even when Perl dies unexpectedly"
+        );
+        let _ = std::fs::remove_dir_all(&bin_dir);
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

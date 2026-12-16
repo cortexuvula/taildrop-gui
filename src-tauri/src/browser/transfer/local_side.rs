@@ -132,6 +132,36 @@ struct RawName {
     text: Option<String>,
 }
 
+/// Reset thread-local `errno` to 0 before calling `libc::readdir` so a NULL
+/// return distinguishes genuine EOF (`errno == 0`) from an enumeration error
+/// like `EIO` (Finding #18).
+#[inline]
+unsafe fn clear_errno() {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        *libc::__error() = 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        *libc::__errno_location() = 0;
+    }
+}
+
+struct DirGuard(*mut libc::DIR);
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+/// Read directory entry names from a held `fd` via `fdopendir(dup(fd))`.
+/// Finding #18: resets/checks `errno` around `readdir` so I/O failures are
+/// propagated instead of returning a truncated partial listing, and always
+/// closes the directory stream via `DirGuard`.
 fn names_at(fd: RawFd) -> std::io::Result<Vec<RawName>> {
     unsafe {
         libc::lseek(fd, 0, libc::SEEK_SET);
@@ -146,10 +176,16 @@ fn names_at(fd: RawFd) -> std::io::Result<Vec<RawName>> {
         unsafe { libc::close(dup) };
         return Err(e);
     }
+    let dir_guard = DirGuard(dp);
     let mut out = Vec::new();
     loop {
-        let ent = unsafe { libc::readdir(dp) };
+        unsafe { clear_errno() };
+        let ent = unsafe { libc::readdir(dir_guard.0) };
         if ent.is_null() {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error().unwrap_or(0) != 0 {
+                return Err(e);
+            }
             break;
         }
         let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
@@ -165,19 +201,21 @@ fn names_at(fd: RawFd) -> std::io::Result<Vec<RawName>> {
             });
         }
     }
-    unsafe { libc::closedir(dp) }; // also closes dup
+    drop(dir_guard); // closes dp and dup
     out.sort_by(|a, b| a.raw.as_bytes().cmp(b.raw.as_bytes()));
     Ok(out)
 }
 
-fn readlink_at(fd: RawFd, name: &CStr) -> std::io::Result<String> {
+/// Read exact raw symlink target bytes without lossy UTF-8 decoding
+/// (Finding #23).
+fn readlink_at(fd: RawFd, name: &CStr) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     let n = unsafe { libc::readlinkat(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
     if n < 0 {
         return Err(std::io::Error::last_os_error());
     }
     buf.truncate(n as usize);
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
 }
 
 fn set_times(fd: RawFd, mtime: i64) {
@@ -195,19 +233,125 @@ fn set_times(fd: RawFd, mtime: i64) {
 // Pre-walk: total size for progress (plugin local_size)
 // ---------------------------------------------------------------------------
 
+/// Finding #30: resolve local directory identities `(st_dev, st_ino)` across
+/// `dst_dir` and all of its ancestors so symlinks, macOS APFS firmlinks
+/// (`/Users` vs `/System/Volumes/Data/Users`), and bind mounts cannot bypass
+/// the string-only copy-into-itself guard before staging is created.
+pub fn check_local_copy_into_self(
+    src_dir: &str,
+    dst_dir: &str,
+    names: &[String],
+) -> Result<(), BrowserError> {
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    let dst_meta = std::fs::metadata(dst_dir).map_err(|e| map_io(e, dst_dir))?;
+    if !dst_meta.is_dir() {
+        return Err(
+            BrowserError::new(ErrorKind::Other, format!("{dst_dir} is not a folder"))
+                .with_destination_changed(false),
+        );
+    }
+    let dst_id = (dst_meta.dev(), dst_meta.ino());
+
+    // Collect (dev, ino) of dst_dir and every ancestor (both as-written AND
+    // canonicalized, so symlinked intermediate parents AND firmlinks/bind mounts
+    // are all captured).
+    let mut dst_ancestors: HashSet<(u64, u64)> = HashSet::new();
+    dst_ancestors.insert(dst_id);
+    for root in [
+        Some(Path::new(dst_dir).to_path_buf()),
+        std::fs::canonicalize(dst_dir).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut cur: Option<&Path> = Some(root.as_path());
+        while let Some(p) = cur {
+            if let Ok(m) = std::fs::metadata(p) {
+                dst_ancestors.insert((m.dev(), m.ino()));
+            }
+            cur = p.parent();
+        }
+    }
+
+    if let Ok(src_meta) = std::fs::metadata(src_dir) {
+        if (src_meta.dev(), src_meta.ino()) == dst_id {
+            return Err(
+                BrowserError::new(ErrorKind::Other, "Can't copy a folder onto itself")
+                    .with_destination_changed(false),
+            );
+        }
+    }
+
+    let pfd = open_top(src_dir)?;
+    for n in names {
+        let c = cstr(n)?;
+        if let Ok(st) = statat(pfd.as_raw_fd(), &c, false) {
+            if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                #[allow(clippy::unnecessary_cast)]
+                let id = (st.st_dev as u64, st.st_ino as u64);
+                if dst_ancestors.contains(&id) {
+                    return Err(BrowserError::new(
+                        ErrorKind::Other,
+                        "Can't copy a folder into itself",
+                    )
+                    .with_destination_changed(false));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Pre-walked byte total for the progress denominator (the plugin's `T`
 /// record for local sources). Symlinks and specials contribute 0.
+#[allow(dead_code)]
 pub fn total_size(dir: &str, names: &[String]) -> Result<u64, BrowserError> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    total_size_cancellable(dir, names, &cancel)
+}
+
+/// Finding #19: cooperative-cancellation local inventory designed to run on
+/// `tokio::task::spawn_blocking` instead of blocking async executor workers.
+pub fn total_size_cancellable(
+    dir: &str,
+    names: &[String],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<u64, BrowserError> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Acquire) {
+        return Err(
+            BrowserError::new(ErrorKind::Other, "Cancelled").with_destination_changed(false)
+        );
+    }
     let pfd = open_top(dir)?;
     let mut total = 0u64;
     for n in names {
+        if cancel.load(Ordering::Acquire) {
+            return Err(
+                BrowserError::new(ErrorKind::Other, "Cancelled").with_destination_changed(false)
+            );
+        }
         let c = cstr(n)?;
-        total += size_at(pfd.as_raw_fd(), &c, 0)?;
+        total += size_at(pfd.as_raw_fd(), &c, 0, cancel)?;
     }
     Ok(total)
 }
 
-fn size_at(pfd: RawFd, name: &CStr, depth: usize) -> Result<u64, BrowserError> {
+fn size_at(
+    pfd: RawFd,
+    name: &CStr,
+    depth: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<u64, BrowserError> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Acquire) {
+        return Err(
+            BrowserError::new(ErrorKind::Other, "Cancelled").with_destination_changed(false)
+        );
+    }
     if depth > MAX_DEPTH {
         return Err(BrowserError::new(
             ErrorKind::Other,
@@ -226,7 +370,11 @@ fn size_at(pfd: RawFd, name: &CStr, depth: usize) -> Result<u64, BrowserError> {
         if let Some(fd) = open_dir_at(pfd, name).map_err(|e| map_io(e, "folder changed"))? {
             let mut total = 0u64;
             for entry in names_at(fd.as_raw_fd()).map_err(|e| map_io(e, "listing"))? {
-                total += size_at(fd.as_raw_fd(), &entry.raw, depth + 1)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                        .with_destination_changed(false));
+                }
+                total += size_at(fd.as_raw_fd(), &entry.raw, depth + 1, cancel)?;
             }
             return Ok(total);
         }
@@ -293,10 +441,12 @@ fn walk_at<'a>(
         let mut skipped = 0u32;
 
         if fmt == libc::S_IFLNK {
-            // Copied as a link, never followed.
+            // Copied as a link, never followed. Finding #23: preserve raw
+            // target bytes on byte-capable sinks; UTF-8 transports skip+count
+            // non-UTF-8 targets rather than corrupting them to U+FFFD.
             let target =
                 readlink_at(pfd, name).map_err(|e| map_io(e, &format!("{rel} (readlink)")))?;
-            if !sink.symlink(rel, &target).await? {
+            if !sink.symlink_bytes(rel, &target).await? {
                 skipped += 1;
             }
         } else if fmt == libc::S_IFDIR {
@@ -578,6 +728,7 @@ pub struct LocalSink {
     stack: Vec<StackEntry>,
     current: Option<OwnedFd>,
     renamer: Box<dyn RenameNoReplace>,
+    mutated: bool,
     removed: bool,
 }
 
@@ -646,6 +797,7 @@ impl LocalSink {
             }],
             current: None,
             renamer,
+            mutated: false,
             removed: false,
         })
     }
@@ -803,32 +955,60 @@ impl LocalSink {
 
     /// remove_at port: empty the stage through held fds only (depth-bounded),
     /// never by re-walking names from the parent.
-    fn remove_at(fd: RawFd, depth: usize) {
+    /// Finding #24: propagates traversal/unlink/rmdir failures instead of
+    /// silently swallowing them.
+    fn remove_at(fd: RawFd, depth: usize) -> std::io::Result<()> {
         if depth > MAX_DEPTH {
-            return;
+            return Err(std::io::Error::other("staging cleanup exceeded max depth"));
         }
-        let entries = match names_at(fd) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
+        let entries = names_at(fd)?;
+        let mut first_err: Option<std::io::Error> = None;
         for entry in entries {
             let st = match statat(fd, &entry.raw, false) {
                 Ok(st) => st,
-                Err(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
             };
             if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-                // Not the folder we examined (open failed/vanished) — leave it alone.
-                if let Ok(Some(child)) = open_dir_at(fd, &entry.raw) {
-                    Self::remove_at(child.as_raw_fd(), depth + 1);
-                    unsafe {
-                        libc::unlinkat(fd, entry.raw.as_ptr(), libc::AT_REMOVEDIR);
+                match open_dir_at(fd, &entry.raw) {
+                    Ok(Some(child)) => {
+                        if let Err(e) = Self::remove_at(child.as_raw_fd(), depth + 1) {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        if unsafe { libc::unlinkat(fd, entry.raw.as_ptr(), libc::AT_REMOVEDIR) }
+                            != 0
+                        {
+                            let e = std::io::Error::last_os_error();
+                            if e.kind() != std::io::ErrorKind::NotFound && first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
                 }
-            } else {
-                unsafe {
-                    libc::unlinkat(fd, entry.raw.as_ptr(), 0);
+            } else if unsafe { libc::unlinkat(fd, entry.raw.as_ptr(), 0) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::NotFound && first_err.is_none() {
+                    first_err = Some(e);
                 }
             }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -836,31 +1016,53 @@ impl LocalSink {
     /// NAME only while lstat(name) still matches the held fd's dev/ino. A
     /// planted lookalike (attacker removed our stage and symlinked the name)
     /// is NEVER touched.
+    /// Finding #24: propagates cleanup failures and marks `self.removed = true`
+    /// only after the stage directory is confirmed removed (or replaced).
     fn do_remove(&mut self) -> Result<(), BrowserError> {
         if self.removed {
             return Ok(());
         }
-        self.removed = true;
         // Drop any open file/dir stack entries first.
         self.current = None;
         while self.stack.len() > 1 {
             let _ = self.pop();
         }
-        Self::remove_at(self.sfd.as_raw_fd(), 0);
+        let stage_label = self.stage_name.to_string_lossy().into_owned();
+        let inner_err = Self::remove_at(self.sfd.as_raw_fd(), 0).err();
         let mine = fstat_fd(self.sfd.as_raw_fd()).ok();
-        let named = statat(self.dfd.as_raw_fd(), &self.stage_name, false).ok();
-        if let (Some(mine), Some(named)) = (mine, named) {
-            if (mine.st_dev, mine.st_ino) == (named.st_dev, named.st_ino) {
-                unsafe {
-                    libc::unlinkat(
-                        self.dfd.as_raw_fd(),
-                        self.stage_name.as_ptr(),
-                        libc::AT_REMOVEDIR,
-                    );
+        let named = statat(self.dfd.as_raw_fd(), &self.stage_name, false);
+        let mut root_err: Option<std::io::Error> = None;
+        match (mine, named) {
+            (Some(mine), Ok(named)) => {
+                if (mine.st_dev, mine.st_ino) == (named.st_dev, named.st_ino)
+                    && unsafe {
+                        libc::unlinkat(
+                            self.dfd.as_raw_fd(),
+                            self.stage_name.as_ptr(),
+                            libc::AT_REMOVEDIR,
+                        )
+                    } != 0
+                {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        root_err = Some(e);
+                    }
                 }
+                // else: the name is no longer our folder — leave it alone.
             }
-            // else: the name is no longer our folder — leave it alone.
+            (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            (_, Err(e)) => {
+                root_err = Some(e);
+            }
+            (None, Ok(_)) => {}
         }
+        if let Some(e) = root_err.or(inner_err) {
+            return Err(map_io(
+                e,
+                &format!("staging cleanup failed; retained '{stage_label}'"),
+            ));
+        }
+        self.removed = true;
         Ok(())
     }
 }
@@ -971,13 +1173,23 @@ impl CopySink for LocalSink {
     }
 
     async fn symlink(&mut self, rel: &str, target: &str) -> Result<bool, BrowserError> {
+        self.symlink_bytes(rel, target.as_bytes()).await
+    }
+
+    async fn symlink_bytes(&mut self, rel: &str, target: &[u8]) -> Result<bool, BrowserError> {
         let (pfd, name) = self.align(rel)?;
-        let t = cstr(target)?;
+        let Ok(t) = CString::new(target) else {
+            return Ok(false);
+        };
         if unsafe { libc::symlinkat(t.as_ptr(), pfd, name.as_ptr()) } != 0 {
             let e = std::io::Error::last_os_error();
             return Err(map_io(e, &format!("Couldn't write link {rel}")));
         }
         Ok(true)
+    }
+
+    fn may_have_changed_destination(&self) -> bool {
+        self.mutated
     }
 
     async fn place(
@@ -994,6 +1206,7 @@ impl CopySink for LocalSink {
         replace: bool,
         replace_allow: Option<&[String]>,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+        self.mutated = true;
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
         self.place_in(
@@ -1526,5 +1739,103 @@ mod tests {
         assert_eq!(outcome.bytes as usize, big.len());
         assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), big);
         assert!(stage_leftovers(&dst).is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // U2 planned integration tests (#18, #23, #24)
+    // ------------------------------------------------------------------
+
+    /// Finding #18: `names_at` returns an error on an invalid fd and cleanly
+    /// enumerates + closes directory streams on a valid fd.
+    #[test]
+    fn u2_f18_names_at_errors_on_bad_fd_and_lists_valid_dir() {
+        let err = names_at(-1).err().expect("invalid fd must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        let tmp = TmpDir::new("u2-f18");
+        std::fs::write(tmp.0.join("alpha.txt"), b"1").unwrap();
+        std::fs::write(tmp.0.join("beta.txt"), b"2").unwrap();
+        let dir_fd = open_top(tmp.0.to_str().unwrap()).unwrap();
+        let names = names_at(dir_fd.as_raw_fd()).unwrap();
+        let texts: Vec<_> = names.iter().filter_map(|n| n.text.clone()).collect();
+        assert_eq!(texts, vec!["alpha.txt", "beta.txt"]);
+    }
+
+    /// Finding #23: local-to-local copy preserves raw non-UTF-8 symlink target
+    /// bytes verbatim (never mangling `0xFF` into `EF BF BD`).
+    #[tokio::test]
+    async fn u2_f23_local_symlink_preserves_raw_non_utf8_target_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let src = TmpDir::new("u2-f23-src");
+        let dst = TmpDir::new("u2-f23-dst");
+        let raw_target: &[u8] = b"target-\xff-raw";
+        let link_src = src.0.join("raw.lnk");
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(raw_target), &link_src).unwrap();
+
+        let emit: Arc<dyn Fn(u8, String, String) + Send + Sync> = Arc::new(|_, _, _| {});
+        let outcome = transfer::run_copy(
+            &local_req(
+                src.0.to_str().unwrap(),
+                dst.0.to_str().unwrap(),
+                &["raw.lnk"],
+                false,
+            ),
+            &Side::Local,
+            &Side::Local,
+            CancellationToken::new(),
+            emit,
+        )
+        .await
+        .expect("local copy of raw-byte symlink must succeed");
+        assert_eq!(outcome.skipped, 0);
+        let copied_target = std::fs::read_link(dst.0.join("raw.lnk")).unwrap();
+        assert_eq!(
+            copied_target.as_os_str().as_bytes(),
+            raw_target,
+            "raw symlink target bytes must not be corrupted by lossy UTF-8 decoding"
+        );
+    }
+
+    /// Finding #24: `LocalSink::remove` propagates unlink/rmdir failures and
+    /// does not mark `removed = true` until removal is confirmed, allowing retry.
+    #[tokio::test]
+    async fn u2_f24_local_sink_remove_propagates_failure_and_allows_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dst = TmpDir::new("u2-f24-dst");
+        let tag = crate::browser::transfer::new_stage_tag();
+        let mut sink = LocalSink::open(dst.0.to_str().unwrap(), &tag).unwrap();
+        sink.file_begin(
+            "item.txt",
+            &FileMeta {
+                size: 3,
+                mode: 0o644,
+                mtime: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        sink.file_chunk(b"abc").await.unwrap();
+        sink.file_end(0o644, 1_700_000_000).await.unwrap();
+
+        let stage_path = dst.0.join(stage_dir_name(&tag));
+        // Make stage_path read-only so unlinking item.txt inside it fails with EACCES.
+        std::fs::set_permissions(&stage_path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = sink
+            .remove()
+            .await
+            .expect_err("cleanup must propagate EACCES instead of returning Ok");
+        assert!(
+            err.message.contains("retained"),
+            "error should report retained stage: {err:?}"
+        );
+        assert!(stage_path.exists(), "stage still exists on disk");
+
+        // Restore permissions and retry: must succeed now that `removed` wasn't prematurely set.
+        std::fs::set_permissions(&stage_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        sink.remove()
+            .await
+            .expect("retry after restoring perms must remove stage");
+        assert!(!stage_path.exists(), "retry must remove the stage dir");
     }
 }

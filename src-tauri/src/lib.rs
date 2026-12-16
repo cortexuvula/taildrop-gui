@@ -16,6 +16,11 @@ struct ReceiveSettings {
     /// read this field yet.
     #[allow(dead_code)]
     auto_accept: bool,
+    /// Finding #17: explicit validation error when the latest configured
+    /// `save_dir` failed validation. While `Some(err)`, destructive receives,
+    /// catch-up polls, and staging recovery MUST refuse to run instead of
+    /// silently creating or draining into a rejected path.
+    validation_error: Option<String>,
 }
 
 type SharedReceiveSettings = RwLock<ReceiveSettings>;
@@ -111,10 +116,23 @@ async fn send_file(
     result
 }
 
+/// Resolve and validate a save directory before any receive/drain/accept/recovery
+/// entry point executes (Finding #17). Refuses relative, missing, or unwritable
+/// paths without creating directories or touching the daemon inbox.
+async fn require_valid_save_dir(
+    save_dir: &str,
+    cached_error: Option<&str>,
+) -> Result<String, String> {
+    if let Some(err) = cached_error {
+        return Err(err.to_string());
+    }
+    validate_save_dir_path(save_dir).await
+}
+
 #[tauri::command]
 async fn get_incoming_files(save_dir: String) -> Result<Vec<tailscale::IncomingFile>, String> {
-    let dir = effective_save_dir(&save_dir);
-    tailscale::fetch_incoming_files(&dir.to_string_lossy()).await
+    let dir = require_valid_save_dir(&save_dir, None).await?;
+    tailscale::fetch_incoming_files(&dir).await
 }
 
 #[tauri::command]
@@ -123,9 +141,8 @@ async fn accept_file(
     save_dir: String,
     receive_id: Option<String>,
 ) -> Result<String, String> {
-    let dir = effective_save_dir(&save_dir);
-    tailscale::accept_incoming_file_with_id(&name, &dir.to_string_lossy(), receive_id.as_deref())
-        .await
+    let dir = require_valid_save_dir(&save_dir, None).await?;
+    tailscale::accept_incoming_file_with_id(&name, &dir, receive_id.as_deref()).await
 }
 
 #[tauri::command]
@@ -308,7 +325,7 @@ fn admit_receive_settings_revision(
 ///   under the commit lock so all effects are atomic with the re-check.
 /// - A superseded request is a silent no-op, including its return value.
 #[allow(clippy::too_many_arguments)]
-async fn apply_receive_settings_ordered<Fut, F, W, C>(
+async fn apply_receive_settings_ordered_with_validation<Fut, F, W, C>(
     save_dir: String,
     auto_accept: bool,
     validate: F,
@@ -318,14 +335,14 @@ async fn apply_receive_settings_ordered<Fut, F, W, C>(
 where
     Fut: std::future::Future<Output = Result<String, String>>,
     F: FnOnce() -> Fut,
-    W: FnOnce(&str, bool) -> bool,
+    W: FnOnce(&str, bool, &Result<String, String>) -> bool,
     C: FnOnce(Result<String, String>) -> Result<(), String>,
 {
     let validation = validate().await;
     // R1: check + store happen inside the writer's critical section — the
     // stored values and the freshness decision cannot be torn apart by a
     // newer submission between them.
-    let applied = write(&save_dir, auto_accept);
+    let applied = write(&save_dir, auto_accept, &validation);
     // R2: test hook — the terminal inserts a thread-local scheduler pause
     // here to validate the commit-phase re-check semantics. MUST remain
     // immediately after `write()` returns, before the commit call.
@@ -346,6 +363,31 @@ where
     commit(validation)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+async fn apply_receive_settings_ordered<Fut, F, W, C>(
+    save_dir: String,
+    auto_accept: bool,
+    validate: F,
+    write: W,
+    commit: C,
+) -> Result<(), String>
+where
+    Fut: std::future::Future<Output = Result<String, String>>,
+    F: FnOnce() -> Fut,
+    W: FnOnce(&str, bool) -> bool,
+    C: FnOnce(Result<String, String>) -> Result<(), String>,
+{
+    apply_receive_settings_ordered_with_validation(
+        save_dir,
+        auto_accept,
+        validate,
+        |dir, aa, _| write(dir, aa),
+        commit,
+    )
+    .await
+}
+
 /// Update the shared receive settings the background receive task reads.
 /// Ordering (A2): admit (revision, under the settings lock) → validate →
 /// (still latest?) → store → emit-on-failure → gate. Requests are ordered
@@ -357,7 +399,9 @@ where
 /// own emit only fires after [`RECEIVE_FAILURE_THRESHOLD`] consecutive fetch
 /// failures. `RECEIVE_READY` is then set unconditionally: it is
 /// set-once-never-cleared, and leaving it unset on a bad dir would deadlock
-/// the loop and silently kill receives.
+/// the loop; instead, Finding #17 records the explicit `validation_error`
+/// alongside `save_dir` so the receive loop and recovery commands refuse to
+/// drain or create rejected directories until a valid destination is stored.
 #[tauri::command]
 async fn set_receive_settings(
     state: tauri::State<'_, SharedReceiveSettings>,
@@ -372,23 +416,32 @@ async fn set_receive_settings(
     // commit re-check under the same lock.
     let revision = admit_receive_settings_revision(&state, &SETTINGS_REVISION);
     let validate_dir = save_dir.clone();
-    apply_receive_settings_ordered(
+    apply_receive_settings_ordered_with_validation(
         save_dir,
         auto_accept,
         || validate_save_dir_path(&validate_dir),
-        |dir, aa| {
+        |dir, aa, validation| {
             // R1: the ATOMIC writer section — the revision check and the
             // state write share ONE lock acquisition, so no other request's
-            // check/store can interleave between them. Values are stored even
-            // when validation fails so behavior matches the frontend-driven
-            // poll this replaces: an unusable dir surfaces as a persistent
-            // `incoming-files-error` event, not as a silent revert.
+            // check/store can interleave between them. Finding #17: store the
+            // canonical path when valid and clear `validation_error`, or
+            // record the explicit `validation_error` when rejected so no
+            // receive/recovery path can act on the rejected path.
             let mut settings = state
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let applied = settings_revision_outcome(&SETTINGS_REVISION, revision);
             if applied {
-                settings.save_dir = dir.to_string();
+                match validation {
+                    Ok(canonical) => {
+                        settings.save_dir = canonical.clone();
+                        settings.validation_error = None;
+                    }
+                    Err(err) => {
+                        settings.save_dir = dir.to_string();
+                        settings.validation_error = Some(err.clone());
+                    }
+                }
                 settings.auto_accept = aa;
             }
             applied
@@ -508,19 +561,19 @@ fn recover_staging_files_blocking(
 /// records a "salvaged" receipt with its actual landing path.
 #[tauri::command]
 async fn recover_staging_files(path: String) -> Result<Vec<String>, String> {
-    let save_dir_setting = {
+    let staging = receipts::validate_staging_path(&path)?;
+    let (raw_save_dir, cached_err) = {
         let app = APP_HANDLE.lock().unwrap_or_else(|p| p.into_inner()).clone();
         app.map(|app| {
             let state = app.state::<SharedReceiveSettings>();
             let settings = state.read().unwrap_or_else(|p| p.into_inner());
-            settings.save_dir.clone()
+            (settings.save_dir.clone(), settings.validation_error.clone())
         })
+        .expect("recover_staging_files called before app setup")
     };
+    let valid_dir = require_valid_save_dir(&raw_save_dir, cached_err.as_deref()).await?;
     tokio::task::spawn_blocking(move || {
-        let staging = receipts::validate_staging_path(&path)?;
-        let raw_save_dir = save_dir_setting.expect("recover_staging_files called before app setup");
-        let save_dir = effective_save_dir(&raw_save_dir);
-        recover_staging_files_blocking(&staging, &save_dir)
+        recover_staging_files_blocking(&staging, std::path::Path::new(&valid_dir))
     })
     .await
     .map_err(|e| format!("Failed to recover staging files: {}", e))?
@@ -624,16 +677,32 @@ async fn receive_loop(app: tauri::AppHandle) {
         while !RECEIVE_READY.load(std::sync::atomic::Ordering::Acquire) {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        let save_dir = {
+        let (save_dir, validation_error) = {
             let settings = app.state::<SharedReceiveSettings>();
             let settings = settings
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            settings.save_dir.clone()
+            (settings.save_dir.clone(), settings.validation_error.clone())
         };
-        let dir = effective_save_dir(&save_dir);
+        let validated_dir =
+            match require_valid_save_dir(&save_dir, validation_error.as_deref()).await {
+                Ok(dir) => dir,
+                Err(msg) => {
+                    // Finding #17: block destructive background polls when the
+                    // configured save directory is invalid; surface the error
+                    // immediately without creating directories or draining the inbox.
+                    if !error_emitted {
+                        error_emitted = true;
+                        if let Err(e) = app.emit("incoming-files-error", msg) {
+                            log::debug!("receive loop: emit incoming-files-error failed: {}", e);
+                        }
+                    }
+                    tokio::time::sleep(RECEIVE_IDLE_INTERVAL).await;
+                    continue;
+                }
+            };
 
-        match tailscale::fetch_incoming_files(&dir.to_string_lossy()).await {
+        match tailscale::fetch_incoming_files(&validated_dir).await {
             Ok(files) => {
                 let changed = incoming_lists_differ(&prev_files, &files);
                 if changed || error_emitted {
@@ -1007,6 +1076,7 @@ pub fn run() {
         .manage(RwLock::new(ReceiveSettings {
             save_dir: default_download_dir().to_string_lossy().to_string(),
             auto_accept: false,
+            validation_error: None,
         }))
         .setup(|app| {
             // The receive loop must live in Rust: WKWebView suspends DOM
@@ -1279,6 +1349,7 @@ mod tests {
         let state = Arc::new(RwLock::new(ReceiveSettings {
             save_dir: String::new(),
             auto_accept: false,
+            validation_error: None,
         }));
 
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1338,6 +1409,7 @@ mod tests {
         let state = Arc::new(RwLock::new(ReceiveSettings {
             save_dir: String::new(),
             auto_accept: false,
+            validation_error: None,
         }));
 
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1389,6 +1461,7 @@ mod tests {
         let state = Arc::new(RwLock::new(ReceiveSettings {
             save_dir: String::new(),
             auto_accept: false,
+            validation_error: None,
         }));
 
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1497,6 +1570,7 @@ mod tests {
         let admission_state = Arc::new(RwLock::new(ReceiveSettings {
             save_dir: String::new(),
             auto_accept: false,
+            validation_error: None,
         }));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let readies = Arc::new(AtomicU64::new(0));
@@ -1632,6 +1706,7 @@ mod tests {
         let admission_state = Arc::new(RwLock::new(ReceiveSettings {
             save_dir: String::new(),
             auto_accept: false,
+            validation_error: None,
         }));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let (a_paused_tx, a_paused_rx) = std::sync::mpsc::channel::<()>();
@@ -1751,6 +1826,7 @@ mod tests {
         let state = Arc::new(RwLock::new(ReceiveSettings {
             save_dir: String::new(),
             auto_accept: false,
+            validation_error: None,
         }));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1883,6 +1959,7 @@ mod tests {
         let state = Arc::new(RwLock::new(ReceiveSettings {
             save_dir: String::new(),
             auto_accept: false,
+            validation_error: None,
         }));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
@@ -2026,6 +2103,7 @@ mod tests {
         let state = Arc::new(RwLock::new(ReceiveSettings {
             save_dir: String::new(),
             auto_accept: false,
+            validation_error: None,
         }));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2217,6 +2295,7 @@ mod tests {
         let state = Arc::new(RwLock::new(ReceiveSettings {
             save_dir: String::new(),
             auto_accept: false,
+            validation_error: None,
         }));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2816,5 +2895,129 @@ mod tests {
             reaped,
             "detaching a launcher must still arrange to reap its exit status"
         );
+    }
+
+    /// Finding #17: invalid save directories (relative, missing, or carrying a
+    /// cached validation error) are explicitly rejected by `require_valid_save_dir`
+    /// without creating directories, and `set_receive_settings`'s ordered writer
+    /// stores `validation_error` explicitly alongside `save_dir`.
+    #[tokio::test]
+    async fn u1_f17_invalid_save_dir_blocked_without_creating_directory() {
+        let rel = format!(
+            "u1-f17-relative-inbox-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let rel_err = require_valid_save_dir(&rel, None)
+            .await
+            .expect_err("relative path must be rejected");
+        assert!(rel_err.contains("not an absolute path"), "{rel_err}");
+        assert!(
+            !std::path::Path::new(&rel).exists(),
+            "rejected relative path must never be created"
+        );
+
+        let valid_dir = std::env::temp_dir().join(format!(
+            "taildrop-u1-f17-valid-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        let valid_str = valid_dir.to_string_lossy().to_string();
+
+        // A cached validation error blocks even before touching disk.
+        let cached_err = require_valid_save_dir(&valid_str, Some("rejected earlier"))
+            .await
+            .expect_err("cached validation error must block receive/recovery");
+        assert_eq!(cached_err, "rejected earlier");
+
+        // Ordered writer records explicit validation_error on invalid path and
+        // clears it (with canonical path) once a valid path is submitted.
+        let state = Arc::new(RwLock::new(ReceiveSettings {
+            save_dir: String::new(),
+            auto_accept: false,
+            validation_error: None,
+        }));
+        let counter = Arc::new(AtomicU64::new(0));
+        let rev1 = admit_receive_settings_revision(&state, &counter);
+        let r1 = apply_receive_settings_ordered_with_validation(
+            rel.clone(),
+            false,
+            || validate_save_dir_path(&rel),
+            |dir, aa, validation| {
+                let mut s = state.write().unwrap();
+                let ok = settings_revision_outcome(&counter, rev1);
+                if ok {
+                    match validation {
+                        Ok(c) => {
+                            s.save_dir = c.clone();
+                            s.validation_error = None;
+                        }
+                        Err(e) => {
+                            s.save_dir = dir.to_string();
+                            s.validation_error = Some(e.clone());
+                        }
+                    }
+                    s.auto_accept = aa;
+                }
+                ok
+            },
+            |validation| validation.map(|_| ()),
+        )
+        .await;
+        assert!(r1.is_err());
+        let (saved_dir, saved_err) = {
+            let s = state.read().unwrap();
+            assert!(
+                s.validation_error.is_some(),
+                "invalid save_dir must install explicit validation_error"
+            );
+            (s.save_dir.clone(), s.validation_error.clone())
+        };
+        assert!(require_valid_save_dir(&saved_dir, saved_err.as_deref())
+            .await
+            .is_err());
+
+        let rev2 = admit_receive_settings_revision(&state, &counter);
+        let valid_for_check = valid_str.clone();
+        let r2 = apply_receive_settings_ordered_with_validation(
+            valid_str.clone(),
+            true,
+            || validate_save_dir_path(&valid_for_check),
+            |dir, aa, validation| {
+                let mut s = state.write().unwrap();
+                let ok = settings_revision_outcome(&counter, rev2);
+                if ok {
+                    match validation {
+                        Ok(c) => {
+                            s.save_dir = c.clone();
+                            s.validation_error = None;
+                        }
+                        Err(e) => {
+                            s.save_dir = dir.to_string();
+                            s.validation_error = Some(e.clone());
+                        }
+                    }
+                    s.auto_accept = aa;
+                }
+                ok
+            },
+            |validation| validation.map(|_| ()),
+        )
+        .await;
+        assert!(r2.is_ok());
+        let (saved_dir, saved_err) = {
+            let s = state.read().unwrap();
+            assert_eq!(s.validation_error, None);
+            (s.save_dir.clone(), s.validation_error.clone())
+        };
+        assert!(require_valid_save_dir(&saved_dir, saved_err.as_deref())
+            .await
+            .is_ok());
+        let _ = std::fs::remove_dir_all(&valid_dir);
     }
 }

@@ -12,7 +12,7 @@
 
 | File here | Source in `bin/tailfiles` | Fidelity |
 |---|---|---|
-| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Body byte-identical below the attribution header (the ONLY deviation; documented in the header). sha256 of the unmodified body: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes) |
+| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Patched under Decision 1A (2026-12-15): looped `syswrite` with `EINTR` retry + staged length check (Finding #2) and `END` stage-cleanup guard (Finding #21). Upstream unmodified sha256: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes); active patched body sha256: `f48ae09ee0ba1347d95cc83244eff9b325b911ae4a7bc7f4fd13fd5b1e16ce52` (10382 bytes). |
 | `posix_delete.sh` | runtime value of `POSIX_DELETE_SCRIPT`, lines ~2558–2573 (`POSIX_DELETE_CMD = "xargs -0 sh -c '%s' sh"`) | Byte-identical (633 bytes, single line, no single quotes); sha256 `b00c22f6f55502cac13983a040bfb6bd82b5851e63cf500b397ab9b5f50798ff`. A trailing newline is appended for file hygiene and trimmed at Rust embed time. |
 
 The fixed bootstrap command (`AGENT_CMD`, bin/tailfiles:1264–1265) is

@@ -117,6 +117,8 @@ export interface CopyJobSnapshot {
   names?: string[];
   /** Structured flag: true if destination writes occurred or may have occurred. */
   destinationChanged?: boolean;
+  /** Monotonic per-job revision incremented on every backend state/progress update. */
+  rev?: number;
   request: CopyRequest;
   created: number;
 }
@@ -125,6 +127,7 @@ export interface CopyJobSnapshot {
 export interface CopyEvent {
   jobId: number;
   event: "start" | "progress" | "done";
+  rev?: number;
   count?: number;
   pct?: number;
   rate?: string;

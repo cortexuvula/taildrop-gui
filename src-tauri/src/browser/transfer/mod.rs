@@ -96,6 +96,28 @@ pub trait CopySink: Send {
     /// Create a symlink inside staging. `Ok(false)` = destination can't hold
     /// links (skipped+counted, never a silent drop, never a hard failure).
     async fn symlink(&mut self, rel: &str, target: &str) -> Result<bool, BrowserError>;
+    /// Byte-preserving symlink variant for POSIX local sources (Finding #23).
+    /// Sinks backed by raw-byte POSIX APIs override this; UTF-8 transports
+    /// default to validating UTF-8 and returning `Ok(false)` (skip+count)
+    /// rather than silently mangling bytes with `U+FFFD`.
+    async fn symlink_bytes(&mut self, rel: &str, target: &[u8]) -> Result<bool, BrowserError> {
+        match std::str::from_utf8(target) {
+            Ok(s) => self.symlink(rel, s).await,
+            Err(_) => Ok(false),
+        }
+    }
+    /// True once this sink may have modified the destination directory (e.g.,
+    /// Windows helper streaming records that commit incrementally, or once
+    /// placement started) (Finding #8).
+    fn may_have_changed_destination(&self) -> bool {
+        false
+    }
+    /// When a replace commit failed after staging and the staging tree should
+    /// be retained for user recovery rather than deleted (Finding #3), returns
+    /// the staging path.
+    fn retained_stage_for_recovery(&self) -> Option<&str> {
+        None
+    }
     /// Move staged items into place. Returns (conflicts, errors) exactly as
     /// the plugin's place step: conflicts = existed-without-consent or
     /// kind-mismatch; errors = placement failures (non-atomic FS etc).
@@ -305,25 +327,39 @@ pub fn preflight_with_cap(
 /// case-insensitive volumes count case-variant clashes (bin/tailfiles:
 /// 2391-2398). Only the early answer; placement enforces it atomically.
 /// Skipped entirely when replace consent was given.
-pub async fn existing_names(
+/// Finding #19: cancellation-aware existence pre-check; checks `cancel` before
+/// each entry and selects cancellation against remote read-only I/O.
+pub async fn existing_names_cancellable(
     dst: &Side<'_>,
     dst_dir: &str,
     names: &[String],
+    cancel: &CancellationToken,
 ) -> Result<Vec<String>, BrowserError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_err().with_destination_changed(false));
+    }
     if let Side::Remote {
         transport,
         windows: true,
     } = dst
     {
-        return crate::browser::win_agent::exists(*transport, dst_dir, names).await;
+        return tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(cancelled_err().with_destination_changed(false)),
+            res = crate::browser::win_agent::exists(*transport, dst_dir, names) => res,
+        };
     }
     let mut clash = Vec::new();
     for n in names {
+        if cancel.is_cancelled() {
+            return Err(cancelled_err().with_destination_changed(false));
+        }
         let exists = match dst {
             Side::Local => {
                 #[cfg(unix)]
                 {
-                    std::fs::symlink_metadata(std::path::Path::new(dst_dir).join(n)).is_ok()
+                    let p = std::path::Path::new(dst_dir).join(n);
+                    tokio::fs::symlink_metadata(p).await.is_ok()
                 }
                 #[cfg(not(unix))]
                 {
@@ -332,7 +368,14 @@ pub async fn existing_names(
                 }
             }
             Side::Remote { transport, .. } => {
-                transport.lstat(&join_remote(dst_dir, n)).await?.is_some()
+                let target = join_remote(dst_dir, n);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(cancelled_err().with_destination_changed(false));
+                    }
+                    res = transport.lstat(&target) => res?.is_some(),
+                }
             }
         };
         if exists {
@@ -467,6 +510,193 @@ pub async fn run_copy(
     run_copy_single(req, src, dst, cancel, emit).await
 }
 
+/// Relative trailing path suffixes of `path` (e.g. `/a/b/c` -> `["", "c", "b/c", "a/b/c"]`)
+/// used by the remote distinct-realpath alias probe (Finding #30).
+fn remote_path_suffixes(path: &str) -> Vec<String> {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut out = Vec::with_capacity(segs.len() + 1);
+    out.push(String::new());
+    for i in (0..segs.len()).rev() {
+        out.push(segs[i..].join("/"));
+    }
+    out
+}
+
+/// Finding #30 (same-host remote alias check + planning):
+/// 1. Resolves `src_dir` and `dst_dir` via `realpath` and checks string containment.
+/// 2. On POSIX same-host remote copies, creates ONE exclusive random probe
+///    directory `.tailfiles-selfcheck-<16hex>` inside `dst_dir` (failing closed
+///    if creation fails), checks `lstat(join(src_item, suffix, probe))` across
+///    every suffix of `dst_dir` (catching distinct-realpath aliases like macOS
+///    APFS firmlinks `/Users` vs `/System/Volumes/Data/Users` and whole-tree
+///    bind mounts), and passes `probe_name` to `build_plan_cancellable` (catching
+///    mid-tree bind mounts).
+/// 3. Unconditionally removes the probe dir on EVERY exit path before returning.
+#[allow(clippy::too_many_arguments)]
+async fn plan_same_host_remote_checked(
+    req: &CopyRequest,
+    src_t: &dyn SftpTransport,
+    src_windows: bool,
+    dst_t: &dyn SftpTransport,
+    dst_windows: bool,
+    cancel: &CancellationToken,
+) -> Result<plan::CopyPlan, BrowserError> {
+    let src_real = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled_err().with_destination_changed(false)),
+        res = src_t.realpath(&req.src_dir) => res?,
+    };
+    let dst_real = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled_err().with_destination_changed(false)),
+        res = dst_t.realpath(&req.dst_dir) => res?,
+    };
+    if let Some(reason) = guards::copy_precondition_problem(
+        &req.src_target,
+        &req.dst_target,
+        &src_real,
+        &dst_real,
+        &req.names,
+        dst_windows,
+    ) {
+        return Err(BrowserError::new(ErrorKind::Other, reason).with_destination_changed(false));
+    }
+
+    if dst_windows {
+        return remote_side::build_plan_cancellable(
+            src_t,
+            &req.src_dir,
+            &req.names,
+            src_windows,
+            cancel,
+            None,
+        )
+        .await;
+    }
+
+    let probe_name = format!(".tailfiles-selfcheck-{}", new_stage_tag());
+    let probe_path = join_remote(&req.dst_dir, &probe_name);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled_err().with_destination_changed(false)),
+        res = dst_t.mkdir(&probe_path, 0o700) => {
+            res.map_err(|e| {
+                BrowserError::new(
+                    e.kind,
+                    format!("cannot verify destination folder identity: {e}"),
+                )
+                .with_destination_changed(false)
+            })?;
+        }
+    }
+
+    let plan_res: Result<plan::CopyPlan, BrowserError> = async {
+        // Direct same-directory alias check (e.g. /Users/a -> /System/Volumes/Data/Users/a).
+        let same_dir_probe = join_remote(&src_real, &probe_name);
+        let same_dir_hit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled_err().with_destination_changed(false)),
+            res = src_t.lstat(&same_dir_probe) => res,
+        };
+        match same_dir_hit {
+            Ok(Some(_)) => {
+                return Err(
+                    BrowserError::new(ErrorKind::Other, "Can't copy a folder onto itself")
+                        .with_destination_changed(false),
+                );
+            }
+            Ok(None) => {}
+            Err(e) if matches!(e.kind, ErrorKind::Notfound | ErrorKind::Denied) => {}
+            Err(e) => {
+                return Err(BrowserError::new(
+                    e.kind,
+                    format!("cannot verify copy-into-self guard: {e}"),
+                )
+                .with_destination_changed(false));
+            }
+        }
+
+        // Suffix checks across every trailing path component of dst_real / dst_dir.
+        let mut suffixes = remote_path_suffixes(&dst_real);
+        for s in remote_path_suffixes(&req.dst_dir) {
+            if !suffixes.contains(&s) {
+                suffixes.push(s);
+            }
+        }
+        for name in &req.names {
+            if cancel.is_cancelled() {
+                return Err(cancelled_err().with_destination_changed(false));
+            }
+            let src_item = join_remote(&src_real, name);
+            let st_opt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled_err().with_destination_changed(false)),
+                res = src_t.lstat(&src_item) => res?,
+            };
+            let Some(st) = st_opt else { continue };
+            if !st.is_dir || st.is_symlink {
+                continue;
+            }
+            for suffix in &suffixes {
+                if cancel.is_cancelled() {
+                    return Err(cancelled_err().with_destination_changed(false));
+                }
+                let candidate = if suffix.is_empty() {
+                    join_remote(&src_item, &probe_name)
+                } else {
+                    join_remote(&join_remote(&src_item, suffix), &probe_name)
+                };
+                let probe_check = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(cancelled_err().with_destination_changed(false)),
+                    res = src_t.lstat(&candidate) => res,
+                };
+                match probe_check {
+                    Ok(Some(_)) => {
+                        return Err(BrowserError::new(
+                            ErrorKind::Other,
+                            "Can't copy a folder into itself",
+                        )
+                        .with_destination_changed(false));
+                    }
+                    Ok(None) => {}
+                    Err(e) if matches!(e.kind, ErrorKind::Notfound | ErrorKind::Denied) => {}
+                    Err(e) => {
+                        return Err(BrowserError::new(
+                            e.kind,
+                            format!("cannot verify copy-into-self guard: {e}"),
+                        )
+                        .with_destination_changed(false));
+                    }
+                }
+            }
+        }
+
+        remote_side::build_plan_cancellable(
+            src_t,
+            &req.src_dir,
+            &req.names,
+            src_windows,
+            cancel,
+            Some(&probe_name),
+        )
+        .await
+    }
+    .await;
+
+    // Unconditional cleanup on every exit path (alias rejection, verification
+    // failure, planning failure, cancellation, and successful planning).
+    if let Err(e) = dst_t.remove_dir(&probe_path).await {
+        if e.kind != ErrorKind::Notfound {
+            log::warn!(
+                "browser copy: failed to remove self-check probe '{}': {e}",
+                probe_path
+            );
+        }
+    }
+    plan_res
+}
+
 async fn run_copy_single(
     req: &CopyRequest,
     src: &Side<'_>,
@@ -474,6 +704,9 @@ async fn run_copy_single(
     cancel: CancellationToken,
     emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
 ) -> Result<CopyOutcome, BrowserError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_err().with_destination_changed(false));
+    }
     let (windows, proven) = match dst {
         Side::Remote { transport, windows } => {
             (*windows, transport.win_agent().is_some_and(|a| a.proven()))
@@ -485,19 +718,86 @@ async fn run_copy_single(
     if windows {
         preflight_with_cap(req, true, proven)?;
     }
-    // ---- 1. Pre-walk for the progress total (plugin: local_size / T record)
-    let (total, remote_plan) = match src {
-        Side::Local => {
+
+    // Finding #30: resolved-identity local copy-into-itself check before any
+    // planning or staging dir creation.
+    if matches!((src, dst), (Side::Local, Side::Local)) {
+        #[cfg(unix)]
+        {
+            let src_dir = req.src_dir.clone();
+            let dst_dir = req.dst_dir.clone();
+            let names = req.names.clone();
+            tokio::task::spawn_blocking(move || {
+                local_side::check_local_copy_into_self(&src_dir, &dst_dir, &names)
+            })
+            .await
+            .map_err(|e| BrowserError::other(format!("local guard task failed: {e}")))??;
+        }
+    }
+
+    // ---- 1. Pre-walk for the progress total (Finding #19: cancellable & off-thread)
+    let (total, remote_plan) = match (src, dst) {
+        (Side::Local, _) => {
             #[cfg(unix)]
             {
-                (local_side::total_size(&req.src_dir, &req.names)?, None)
+                let src_dir = req.src_dir.clone();
+                let names = req.names.clone();
+                let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag_worker = Arc::clone(&cancel_flag);
+                let mut handle = tokio::task::spawn_blocking(move || {
+                    local_side::total_size_cancellable(&src_dir, &names, &flag_worker)
+                });
+                let total = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            &mut handle,
+                        )
+                        .await;
+                        return Err(cancelled_err().with_destination_changed(false));
+                    }
+                    res = &mut handle => {
+                        res.map_err(|e| BrowserError::other(format!("local inventory failed: {e}")))??
+                    }
+                };
+                (total, None)
             }
             #[cfg(not(unix))]
             return Err(local_unsupported());
         }
-        Side::Remote { transport, windows } => {
+        (
+            Side::Remote {
+                transport: src_t,
+                windows: src_win,
+            },
+            Side::Remote {
+                transport: dst_t,
+                windows: dst_win,
+            },
+        ) if req.src_target == req.dst_target => {
             let plan =
-                remote_side::build_plan(*transport, &req.src_dir, &req.names, *windows).await?;
+                plan_same_host_remote_checked(req, *src_t, *src_win, *dst_t, *dst_win, &cancel)
+                    .await?;
+            (plan.total, Some(plan))
+        }
+        (
+            Side::Remote {
+                transport,
+                windows: src_win,
+            },
+            _,
+        ) => {
+            let plan = remote_side::build_plan_cancellable(
+                *transport,
+                &req.src_dir,
+                &req.names,
+                *src_win,
+                &cancel,
+                None,
+            )
+            .await?;
             (plan.total, Some(plan))
         }
     };
@@ -531,11 +831,12 @@ async fn run_copy_single(
                 )
             } else if transport.agent_cap() == crate::browser::agent::AgentCap::PerlExec {
                 Box::new(
-                    crate::browser::agent::AgentSink::open(
+                    crate::browser::agent::AgentSink::open_with_cancel(
                         *transport,
                         &req.dst_dir,
                         &stage_tag,
                         req.replace,
+                        cancel.clone(),
                     )
                     .await?,
                 )
@@ -545,7 +846,9 @@ async fn run_copy_single(
         }
     };
 
-    // From here, EVERY exit path removes the stage before returning.
+    // From here, EVERY exit path removes the stage before returning unless
+    // the sink explicitly retained recoverable staging after a failed replace
+    // commit (Finding #3).
     let mut result = stream_place_aggregate(
         req,
         src,
@@ -557,11 +860,35 @@ async fn run_copy_single(
         emit,
     )
     .await;
-    if let Err(e) = sink.remove().await {
+    if let Err(ref mut err) = result {
+        if sink.may_have_changed_destination() {
+            err.destination_changed = Some(true);
+        }
+    }
+    if let Some(retained) = sink.retained_stage_for_recovery().map(str::to_string) {
+        log::warn!(
+            "browser copy: retaining recoverable staging '{}' after commit failure",
+            retained
+        );
+        if let Err(ref mut err) = result {
+            if !err.message.contains(&retained) {
+                err.message = format!(
+                    "{} (staged copy retained for recovery in '{}')",
+                    err.message, retained
+                );
+            }
+            err.destination_changed = Some(true);
+        }
+    } else if let Err(e) = sink.remove().await {
         log::warn!("browser copy: staging cleanup reported: {e}");
         if let Err(ref mut err) = result {
-            // Cleanup could not confirm removal of the staging folder inside dst_dir.
+            // Finding #24: cleanup could not confirm removal of the staging
+            // folder inside dst_dir — mark destination_changed and surface the
+            // retained-stage warning.
             err.destination_changed = Some(true);
+            if !err.message.contains("cleanup") && !err.message.contains("retained") {
+                err.message = format!("{} (staging cleanup incomplete: {})", err.message, e);
+            }
         }
     }
     result
@@ -597,14 +924,17 @@ async fn stream_place_aggregate(
         }
     };
     if cancel.is_cancelled() {
-        return Err(cancelled_err().with_destination_changed(false));
+        return Err(cancelled_err().with_destination_changed(sink.may_have_changed_destination()));
     }
 
     // ---- 4. Placement ----
     let (conflicts, errors) = sink
         .place_selective(&req.names, req.replace, req.replace_names.as_deref())
         .await
-        .map_err(|err| err.with_destination_changed(true))?;
+        .map_err(|err| {
+            let changed = err.destination_changed.unwrap_or(true);
+            err.with_destination_changed(changed)
+        })?;
     prog.flush();
 
     let placed_any = conflicts.len() + errors.len() < req.names.len();

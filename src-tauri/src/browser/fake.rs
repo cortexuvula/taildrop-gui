@@ -1545,9 +1545,13 @@ mod tests {
 
     // Unix-only: drives run_copy through the local side, which is
     // #[cfg(unix)] and fails closed elsewhere (local_side.rs module head).
+    // Finding #4 (Decision 2A): when a server advertises hardlink@openssh.com
+    // but refuses it (hardlink_lies=true) and no Perl agent is available,
+    // keep-mode (replace=false) MUST fail closed with ErrorKind::Unsupported
+    // instead of falling back to vanilla SSH_FXP_RENAME.
     #[cfg(unix)]
     #[tokio::test]
-    async fn hardlink_lies_end_to_end_copy_uses_documented_fallback() {
+    async fn hardlink_lies_end_to_end_copy_fails_closed_without_unsafe_rename() {
         let mut cfg = FakeConfig::tailscale(temp_root("hl4srv"));
         cfg.hardlink_lies = true;
         let srv = FakeServer::start(cfg).await;
@@ -1556,7 +1560,7 @@ mod tests {
         std::fs::write(src.join("a.txt"), b"payload").unwrap();
         let t = srv.connect(&temp_root("trustH")).await;
         let (emit, _pcts) = collector();
-        let outcome = transfer::run_copy(
+        let err = transfer::run_copy(
             &req(src.to_str().unwrap(), "/dst", &["a.txt"], false),
             &Side::Local,
             &Side::Remote {
@@ -1567,12 +1571,10 @@ mod tests {
             emit,
         )
         .await
-        .expect("documented check-then-rename fallback places the file");
-        assert_eq!(outcome.skipped, 0);
-        assert_eq!(
-            std::fs::read(srv.root.join("dst/a.txt")).unwrap(),
-            b"payload"
-        );
+        .expect_err("keep-mode without atomic no-replace primitive must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(err.destination_changed, Some(false), "{err:?}");
+        assert!(!srv.root.join("dst/a.txt").exists());
         assert!(stage_leftovers(&srv.root.join("dst")).is_empty());
         Box::new(t).close().await.unwrap();
     }
@@ -2852,9 +2854,9 @@ mod tests {
     fn dst_open_failure_closes_source_tripwire() {
         let src = include_str!("commands.rs");
         let closes = src.matches("close_side(src_side).await").count();
-        assert_eq!(
-            closes, 2,
-            "src session must close on dst-open failure AND on the normal path"
+        assert!(
+            closes >= 2,
+            "src session must close on dst-open failure, cancellation, and the normal path (found {closes})"
         );
     }
 
@@ -3953,5 +3955,480 @@ mod tests {
         assert!(stage_leftovers(&dst).is_empty());
         let _ = std::fs::remove_dir_all(src);
         let _ = std::fs::remove_dir_all(dst);
+    }
+
+    // ------------------------------------------------------------------
+    // U3 planned integration tests (#19, #30)
+    // ------------------------------------------------------------------
+
+    /// Finding #19: cancelling during remote source planning or existence
+    /// checks aborts promptly without walking the remaining tree or staging.
+    #[tokio::test]
+    async fn u3_f19_cancellation_stops_remote_planning_and_existence_checks() {
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("u3-f19"))).await;
+        std::fs::create_dir_all(srv.root.join("src")).unwrap();
+        for i in 0..20 {
+            std::fs::write(srv.root.join(format!("src/f{i:02}.txt")), b"x").unwrap();
+        }
+        let t = srv.connect(&temp_root("trust-u3-f19")).await;
+
+        struct CancelAfterNLstats<'a> {
+            inner: &'a RusshTransport,
+            cancel: CancellationToken,
+            calls: AtomicU64,
+            limit: u64,
+        }
+        #[async_trait]
+        impl SftpTransport for CancelAfterNLstats<'_> {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.realpath(p).await
+            }
+            async fn read_dir(
+                &self,
+                p: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.inner.read_dir(p).await
+            }
+            async fn stat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.inner.stat(p).await
+            }
+            async fn lstat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= self.limit {
+                    self.cancel.cancel();
+                }
+                self.inner.lstat(p).await
+            }
+            async fn mkdir(&self, p: &str, m: u32) -> Result<(), BrowserError> {
+                self.inner.mkdir(p, m).await
+            }
+            async fn remove_file(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_file(p).await
+            }
+            async fn remove_dir(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_dir(p).await
+            }
+            async fn rename(&self, f: &str, t: &str) -> Result<(), BrowserError> {
+                self.inner.rename(f, t).await
+            }
+            async fn posix_rename(&self, f: &str, t: &str) -> Result<(), BrowserError> {
+                self.inner.posix_rename(f, t).await
+            }
+            async fn hardlink(&self, f: &str, t: &str) -> Result<(), BrowserError> {
+                self.inner.hardlink(f, t).await
+            }
+            async fn symlink(&self, t: &str, p: &str) -> Result<(), BrowserError> {
+                self.inner.symlink(t, p).await
+            }
+            async fn read_link(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.read_link(p).await
+            }
+            async fn open_read(
+                &self,
+                p: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                self.inner.open_read(p).await
+            }
+            async fn create_exclusive(
+                &self,
+                p: &str,
+                m: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                self.inner.create_exclusive(p, m).await
+            }
+            async fn set_attrs(
+                &self,
+                p: &str,
+                m: Option<u32>,
+                mt: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                self.inner.set_attrs(p, m, mt).await
+            }
+            fn has_hardlink(&self) -> bool {
+                self.inner.has_hardlink()
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.inner.has_posix_rename()
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                self.inner.extensions()
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let names: Vec<String> = (0..20).map(|i| format!("f{i:02}.txt")).collect();
+
+        // Cancel during build_plan_cancellable after 3 lstats.
+        let tok1 = CancellationToken::new();
+        let wrapper1 = CancelAfterNLstats {
+            inner: &t,
+            cancel: tok1.clone(),
+            calls: AtomicU64::new(0),
+            limit: 3,
+        };
+        let err1 = crate::browser::transfer::remote_side::build_plan_cancellable(
+            &wrapper1, "/src", &names, false, &tok1, None,
+        )
+        .await
+        .expect_err("planning must abort on cancel");
+        assert!(transfer::is_cancelled(&err1), "{err1:?}");
+        assert!(
+            wrapper1.calls.load(Ordering::SeqCst) <= 4,
+            "planning must stop promptly on cancel, saw {} lstats",
+            wrapper1.calls.load(Ordering::SeqCst)
+        );
+
+        // Cancel during existing_names_cancellable after 2 lstats.
+        let tok2 = CancellationToken::new();
+        let wrapper2 = CancelAfterNLstats {
+            inner: &t,
+            cancel: tok2.clone(),
+            calls: AtomicU64::new(0),
+            limit: 2,
+        };
+        let err2 = transfer::existing_names_cancellable(
+            &Side::Remote {
+                transport: &wrapper2,
+                windows: false,
+            },
+            "/src",
+            &names,
+            &tok2,
+        )
+        .await
+        .expect_err("existence check must abort on cancel");
+        assert!(transfer::is_cancelled(&err2), "{err2:?}");
+        assert!(
+            wrapper2.calls.load(Ordering::SeqCst) <= 3,
+            "existence check must stop promptly on cancel, saw {} lstats",
+            wrapper2.calls.load(Ordering::SeqCst)
+        );
+
+        Box::new(t).close().await.unwrap();
+    }
+
+    /// Finding #30 (local & remote distinct-canonical-spelling alias guards +
+    /// probe cleanup on all exit paths: alias rejection, verification error,
+    /// planning failure, cancellation, and successful planning).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn u3_f30_local_and_remote_distinct_realpath_alias_guards_and_probe_cleanup() {
+        // Part A: Local symlink alias pointing inside source folder is rejected BEFORE staging.
+        let root = temp_root("u3-f30-local");
+        let src_parent = root.join("src_parent");
+        let src_folder = src_parent.join("tree");
+        let inner_sub = src_folder.join("sub");
+        std::fs::create_dir_all(&inner_sub).unwrap();
+        std::fs::write(src_folder.join("a.txt"), b"hi").unwrap();
+        let alias_dst = root.join("dst_alias");
+        std::os::unix::fs::symlink(&inner_sub, &alias_dst).unwrap();
+
+        let (emit, _) = collector();
+        let local_err = transfer::run_copy(
+            &CopyRequest {
+                src_target: "local".into(),
+                src_user: None,
+                src_dir: src_parent.to_str().unwrap().into(),
+                dst_target: "local".into(),
+                dst_user: None,
+                dst_dir: alias_dst.to_str().unwrap().into(),
+                names: vec!["tree".into()],
+                replace: false,
+                replace_names: None,
+            },
+            &Side::Local,
+            &Side::Local,
+            CancellationToken::new(),
+            emit,
+        )
+        .await
+        .expect_err("local alias inside source tree must be rejected");
+        assert!(local_err.message.contains("into itself"), "{local_err:?}");
+        assert!(
+            stage_leftovers(&inner_sub).is_empty(),
+            "zero staging created"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Part B: Remote distinct canonical `realpath` alias (simulating macOS
+        // APFS firmlink `/Users` vs `/System/Volumes/Data/Users` or bind mount):
+        // `/alias/...` and `/real/...` map to the SAME underlying directory on
+        // the server, yet `realpath` returns `/alias/...` vs `/real/...`!
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("u3-f30-remote"))).await;
+        std::fs::create_dir_all(srv.root.join("real/tree/sub")).unwrap();
+        std::fs::write(srv.root.join("real/tree/a.txt"), b"data").unwrap();
+        std::fs::create_dir_all(srv.root.join("other_dst")).unwrap();
+        let t = srv.connect(&temp_root("trust-u3-f30-r")).await;
+
+        struct AliasTransport<'a> {
+            inner: &'a RusshTransport,
+            fail_probe_lstat: bool,
+            cancel_on_read_dir: Option<CancellationToken>,
+        }
+        impl AliasTransport<'_> {
+            fn map_path(p: &str) -> String {
+                if let Some(rest) = p.strip_prefix("/alias") {
+                    format!("/real{rest}")
+                } else {
+                    p.to_string()
+                }
+            }
+        }
+        #[async_trait]
+        impl SftpTransport for AliasTransport<'_> {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                // Intentionally keep `/alias/...` distinct from `/real/...`
+                // (just like macOS APFS firmlink `/System/Volumes/Data/Users` vs `/Users`).
+                if p.starts_with("/alias") {
+                    Ok(p.to_string())
+                } else {
+                    self.inner.realpath(p).await
+                }
+            }
+            async fn read_dir(
+                &self,
+                p: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                if let Some(tok) = &self.cancel_on_read_dir {
+                    tok.cancel();
+                }
+                self.inner.read_dir(&Self::map_path(p)).await
+            }
+            async fn stat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.inner.stat(&Self::map_path(p)).await
+            }
+            async fn lstat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                if self.fail_probe_lstat && p.contains(".tailfiles-selfcheck-") {
+                    return Err(BrowserError::new(
+                        ErrorKind::Unreachable,
+                        "simulated probe lstat transport error",
+                    ));
+                }
+                self.inner.lstat(&Self::map_path(p)).await
+            }
+            async fn mkdir(&self, p: &str, m: u32) -> Result<(), BrowserError> {
+                self.inner.mkdir(&Self::map_path(p), m).await
+            }
+            async fn remove_file(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_file(&Self::map_path(p)).await
+            }
+            async fn remove_dir(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_dir(&Self::map_path(p)).await
+            }
+            async fn rename(&self, f: &str, to: &str) -> Result<(), BrowserError> {
+                self.inner
+                    .rename(&Self::map_path(f), &Self::map_path(to))
+                    .await
+            }
+            async fn posix_rename(&self, f: &str, to: &str) -> Result<(), BrowserError> {
+                self.inner
+                    .posix_rename(&Self::map_path(f), &Self::map_path(to))
+                    .await
+            }
+            async fn hardlink(&self, f: &str, to: &str) -> Result<(), BrowserError> {
+                self.inner
+                    .hardlink(&Self::map_path(f), &Self::map_path(to))
+                    .await
+            }
+            async fn symlink(&self, target: &str, p: &str) -> Result<(), BrowserError> {
+                self.inner.symlink(target, &Self::map_path(p)).await
+            }
+            async fn read_link(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.read_link(&Self::map_path(p)).await
+            }
+            async fn open_read(
+                &self,
+                p: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                self.inner.open_read(&Self::map_path(p)).await
+            }
+            async fn create_exclusive(
+                &self,
+                p: &str,
+                m: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                self.inner.create_exclusive(&Self::map_path(p), m).await
+            }
+            async fn set_attrs(
+                &self,
+                p: &str,
+                m: Option<u32>,
+                mt: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                self.inner.set_attrs(&Self::map_path(p), m, mt).await
+            }
+            fn has_hardlink(&self) -> bool {
+                self.inner.has_hardlink()
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.inner.has_posix_rename()
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                self.inner.extensions()
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let probe_leftovers = |dir: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".tailfiles-selfcheck-"))
+                .collect()
+        };
+
+        let same_host_req = |src_dir: &str, dst_dir: &str, names: &[&str]| CopyRequest {
+            src_target: "same-host".into(),
+            src_user: Some("alice".into()),
+            src_dir: src_dir.into(),
+            dst_target: "same-host".into(),
+            dst_user: Some("alice".into()),
+            dst_dir: dst_dir.into(),
+            names: names.iter().map(|s| (*s).to_string()).collect(),
+            replace: false,
+            replace_names: None,
+        };
+
+        // Exit path 1: distinct-realpath alias rejection + probe cleanup.
+        let at1 = AliasTransport {
+            inner: &t,
+            fail_probe_lstat: false,
+            cancel_on_read_dir: None,
+        };
+        let (emit1, _) = collector();
+        let err_alias = transfer::run_copy(
+            &same_host_req("/real", "/alias/tree/sub", &["tree"]),
+            &Side::Remote {
+                transport: &at1,
+                windows: false,
+            },
+            &Side::Remote {
+                transport: &at1,
+                windows: false,
+            },
+            CancellationToken::new(),
+            emit1,
+        )
+        .await
+        .expect_err("distinct-realpath remote alias into self must be rejected");
+        assert!(err_alias.message.contains("into itself"), "{err_alias:?}");
+        assert!(probe_leftovers(&srv.root.join("real/tree/sub")).is_empty());
+        assert!(stage_leftovers(&srv.root.join("real/tree/sub")).is_empty());
+
+        // Exit path 2: probe verification failure (fail-closed) + probe cleanup.
+        let at2 = AliasTransport {
+            inner: &t,
+            fail_probe_lstat: true,
+            cancel_on_read_dir: None,
+        };
+        let (emit2, _) = collector();
+        let err_verify = transfer::run_copy(
+            &same_host_req("/real", "/other_dst", &["tree"]),
+            &Side::Remote {
+                transport: &at2,
+                windows: false,
+            },
+            &Side::Remote {
+                transport: &at2,
+                windows: false,
+            },
+            CancellationToken::new(),
+            emit2,
+        )
+        .await
+        .expect_err("probe verification error must fail closed");
+        assert_eq!(err_verify.kind, ErrorKind::Unreachable, "{err_verify:?}");
+        assert!(probe_leftovers(&srv.root.join("other_dst")).is_empty());
+
+        // Exit path 3: planning failure (missing source) + probe cleanup.
+        let (emit3, _) = collector();
+        let _err_plan = transfer::run_copy(
+            &same_host_req("/real", "/other_dst", &["does-not-exist"]),
+            &Side::Remote {
+                transport: &at1,
+                windows: false,
+            },
+            &Side::Remote {
+                transport: &at1,
+                windows: false,
+            },
+            CancellationToken::new(),
+            emit3,
+        )
+        .await
+        .expect_err("missing source must fail planning");
+        assert!(probe_leftovers(&srv.root.join("other_dst")).is_empty());
+
+        // Exit path 4: cancellation during planning + probe cleanup.
+        let cancel4 = CancellationToken::new();
+        let at4 = AliasTransport {
+            inner: &t,
+            fail_probe_lstat: false,
+            cancel_on_read_dir: Some(cancel4.clone()),
+        };
+        let (emit4, _) = collector();
+        let err_cancel = transfer::run_copy(
+            &same_host_req("/real", "/other_dst", &["tree"]),
+            &Side::Remote {
+                transport: &at4,
+                windows: false,
+            },
+            &Side::Remote {
+                transport: &at4,
+                windows: false,
+            },
+            cancel4,
+            emit4,
+        )
+        .await
+        .expect_err("cancellation during planning must abort");
+        assert!(transfer::is_cancelled(&err_cancel), "{err_cancel:?}");
+        assert!(probe_leftovers(&srv.root.join("other_dst")).is_empty());
+
+        // Exit path 5: successful same-host copy into unrelated dir + probe cleanup.
+        let (emit5, _) = collector();
+        transfer::run_copy(
+            &same_host_req("/real", "/other_dst", &["tree"]),
+            &Side::Remote {
+                transport: &at1,
+                windows: false,
+            },
+            &Side::Remote {
+                transport: &at1,
+                windows: false,
+            },
+            CancellationToken::new(),
+            emit5,
+        )
+        .await
+        .expect("unrelated same-host remote copy must succeed");
+        assert_eq!(
+            std::fs::read(srv.root.join("other_dst/tree/a.txt")).unwrap(),
+            b"data"
+        );
+        assert!(probe_leftovers(&srv.root.join("other_dst")).is_empty());
+
+        Box::new(t).close().await.unwrap();
     }
 }

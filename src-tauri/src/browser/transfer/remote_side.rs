@@ -44,14 +44,36 @@ use crate::browser::{BrowserError, ErrorKind, MAX_DEPTH};
 /// (the pre-walk that yields the progress total — the plugin's `T` record).
 /// Symlinks are recorded as links (never followed); specials and unsafe
 /// names are skipped+counted; every size/name is cap-checked by the builder.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn build_plan(
     t: &dyn SftpTransport,
     src_dir: &str,
     names: &[String],
     windows: bool,
 ) -> Result<CopyPlan, BrowserError> {
+    build_plan_cancellable(t, src_dir, names, windows, &CancellationToken::new(), None).await
+}
+
+/// Cancellable source planner (Finding #19) with optional same-host remote
+/// self-copy probe detection (Finding #30). Observes `cancel` before every
+/// node and via `tokio::select!` around read-only SFTP requests; if
+/// `forbidden_probe` appears in any walked directory, aborts immediately with
+/// `"Can't copy a folder into itself"` before any staging dir is created.
+pub async fn build_plan_cancellable(
+    t: &dyn SftpTransport,
+    src_dir: &str,
+    names: &[String],
+    windows: bool,
+    cancel: &CancellationToken,
+    forbidden_probe: Option<&str>,
+) -> Result<CopyPlan, BrowserError> {
     let mut b = PlanBuilder::new(names);
     for n in names {
+        if cancel.is_cancelled() {
+            return Err(
+                BrowserError::new(ErrorKind::Other, "Cancelled").with_destination_changed(false)
+            );
+        }
         if let Some(why) = guards::control_char_problem(n) {
             return Err(BrowserError::new(ErrorKind::Other, format!("{n:?} {why}")));
         }
@@ -62,6 +84,8 @@ pub async fn build_plan(
             n.clone(),
             &mut b,
             windows,
+            cancel,
+            forbidden_probe,
             0,
         )
         .await?;
@@ -80,9 +104,16 @@ fn walk_node<'a>(
     rel: String,
     b: &'a mut PlanBuilder,
     windows: bool,
+    cancel: &'a CancellationToken,
+    forbidden_probe: Option<&'a str>,
     depth: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BrowserError>> + Send + 'a>> {
     Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(
+                BrowserError::new(ErrorKind::Other, "Cancelled").with_destination_changed(false)
+            );
+        }
         if depth > MAX_DEPTH {
             return Err(BrowserError::new(
                 ErrorKind::Other,
@@ -92,9 +123,15 @@ fn walk_node<'a>(
             ));
         }
         let path = join_remote(&base, &name);
-        let st = t
-            .lstat(&path)
-            .await?
+        let st_opt = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                    .with_destination_changed(false));
+            }
+            res = t.lstat(&path) => res?,
+        };
+        let st = st_opt
             .ok_or_else(|| {
                 BrowserError::new(
                     ErrorKind::Notfound,
@@ -110,37 +147,35 @@ fn walk_node<'a>(
                 b.push_skipped();
                 return Ok(());
             }
-            // Copied as a link, never followed. An unreadable target skips.
-            match t.read_link(&path).await {
-                Ok(target) => b.push(link_item(&rel, &target))?,
-                Err(_) => b.push_skipped(),
+            // Copied as a link, never followed. An unreadable or lossy-UTF-8
+            // target skips+counts (Finding #23: reject U+FFFD consistently with
+            // remote-name policy instead of silently mangling link bytes).
+            let link_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                        .with_destination_changed(false));
+                }
+                res = t.read_link(&path) => res,
+            };
+            match link_res {
+                Ok(target) if !target.contains('\u{FFFD}') => b.push(link_item(&rel, &target))?,
+                _ => b.push_skipped(),
             }
             return Ok(());
         }
         if st.is_dir {
-            // B6-R (Windows sources only; semantics verified against
-            // Win32-OpenSSH source in review R3 — raw SSH_FXP_STATUS carried
-            // through BrowserError::sftp_status because ErrorKind merges
-            // FAILURE and BAD_MESSAGE into `other`):
-            //   generic FAILURE (4) → PLAIN directory (fileio_readlink's
-            //     ERROR_NOT_A_REPARSE_POINT 4390 is unmapped by
-            //     errno_from_Win32Error, so errno_to_portable defaults to
-            //     SSH2_FX_FAILURE) → DESCEND.
-            //   BAD_MESSAGE (5) → junction / non-symlink reparse point
-            //     (IO_REPARSE_TAG_MOUNT_POINT → EINVAL; M0 room-6 evidence)
-            //     → skip + count, NEVER descend (would copy outside the
-            //     selected tree or loop on an ancestor junction).
-            //   NAME (Ok) → real directory symlink → skip + count (link
-            //     policy for Windows sources: never followed).
-            //   NO_SUCH_FILE (2) → dir vanished since listing → skip +
-            //     count (race tolerance).
-            //   anything else → fail closed: skip + count.
-            // POSIX sources NEVER probe: POSIX sftp-server answers
-            // BAD_MESSAGE (EINVAL) for plain dirs — the probe would refuse
-            // every folder — and POSIX lstat flags links reliably anyway.
             if windows {
                 const SSH_FX_FAILURE: u32 = 4;
-                match t.read_link(&path).await {
+                let probe_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                            .with_destination_changed(false));
+                    }
+                    res = t.read_link(&path) => res,
+                };
+                match probe_res {
                     Err(e) if e.sftp_status == Some(SSH_FX_FAILURE) => {}
                     _ => {
                         b.push_skipped();
@@ -157,9 +192,26 @@ fn walk_node<'a>(
             })?;
             // Single listing pass: partition into safe children vs skipped
             // (unsafe/non-UTF-8 names counted exactly once each — M0 rule).
-            let raw = t.read_dir(&path).await?;
+            let raw = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                        .with_destination_changed(false));
+                }
+                res = t.read_dir(&path) => res?,
+            };
             let mut children: Vec<_> = Vec::with_capacity(raw.len());
             for c in raw {
+                if forbidden_probe.is_some_and(|probe| c.name == probe) {
+                    // Finding #30: our exclusive destination probe appeared
+                    // inside a walked source directory — dst_dir aliases inside
+                    // this source tree (e.g. bind mount / APFS firmlink).
+                    return Err(BrowserError::new(
+                        ErrorKind::Other,
+                        "Can't copy a folder into itself",
+                    )
+                    .with_destination_changed(false));
+                }
                 // B3: remote names — U+FFFD means the lossy decode guessed;
                 // skipped and counted exactly once, never copied.
                 if safe_remote_name(&c.name) {
@@ -179,6 +231,8 @@ fn walk_node<'a>(
                     child_rel,
                     &mut *b,
                     windows,
+                    cancel,
+                    forbidden_probe,
                     depth + 1,
                 )
                 .await?;
@@ -250,6 +304,7 @@ pub async fn stream_plan(
     cancel: &CancellationToken,
 ) -> Result<u32, BrowserError> {
     let mut open_dirs: Vec<String> = vec![String::new()]; // stack of dir rels
+    let mut sink_skipped: u32 = 0;
     for item in &plan.items {
         if cancel.is_cancelled() {
             return Err(BrowserError::new(ErrorKind::Other, "Cancelled"));
@@ -275,27 +330,52 @@ pub async fn stream_plan(
                 open_dirs.push(item.rel.clone());
             }
             PlanKind::Link { target } => {
+                // Finding #9: accumulate destination-refused symlinks into
+                // the returned skipped count (same semantics as local_side).
                 if !sink.symlink(&item.rel, target).await? {
+                    sink_skipped = sink_skipped.saturating_add(1);
                     prog.add(0, "");
                 }
             }
             PlanKind::File => {
                 prog.add(0, &item.rel);
-                // Re-stat right before open: detect a swapped/changed file
-                // as well as SFTP allows without handles (§6.4 ceiling).
+                // Finding #25: re-stat right before open and require a known
+                // regular file (never a symlink/dir/unknown) with matching size
+                // and mtime, then verify opened-handle fstat when supported.
                 let st = t.lstat(&path).await?.ok_or_else(|| {
                     BrowserError::new(
                         ErrorKind::Notfound,
                         format!("{} disappeared while it was being copied", item.rel),
                     )
                 })?;
-                if st.size != item.size {
+                if !st.is_regular
+                    || st.is_symlink
+                    || st.is_dir
+                    || st.is_unknown
+                    || st.size != item.size
+                    || st.mtime != item.mtime
+                {
                     return Err(BrowserError::new(
                         ErrorKind::Other,
                         format!("{} changed while it was being copied", item.rel),
                     ));
                 }
                 let mut reader = t.open_read(&path).await?;
+                if let Some(fst) = reader.stat().await? {
+                    if !fst.is_regular
+                        || fst.is_symlink
+                        || fst.is_dir
+                        || fst.is_unknown
+                        || fst.size != item.size
+                        || fst.mtime != item.mtime
+                    {
+                        let _ = reader.close().await;
+                        return Err(BrowserError::new(
+                            ErrorKind::Other,
+                            format!("{} changed while it was being copied", item.rel),
+                        ));
+                    }
+                }
                 let r = sink_file(t, sink, &item.rel, item, &mut reader, prog, cancel).await;
                 let close = reader.close().await;
                 r?;
@@ -308,7 +388,7 @@ pub async fn stream_plan(
         open_dirs.pop();
         sink.dir_end().await?;
     }
-    Ok(plan.skipped)
+    Ok(plan.skipped.saturating_add(sink_skipped))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -368,8 +448,17 @@ pub struct RemoteSink<'a> {
     /// Stack of staged dir rel paths ("" = stage root), mirroring the sink
     /// discipline of LocalSink (out-of-order streams are a hard error).
     stack: Vec<(String, u32, i64)>,
+    /// Finding #22: desired directory `(mode, mtime)` keyed by staged rel path.
+    /// Staged dirs remain `0700` while inside staging so merge placement and
+    /// cleanup never hit `EACCES` on `0555` source trees; metadata is applied
+    /// only after each final directory is populated.
+    deferred_dirs: BTreeMap<String, (u32, i64)>,
     writer: Option<Box<dyn crate::browser::transport::RemoteWriter>>,
     writer_rel: String,
+    mutated: bool,
+    /// Finding #3: set when a replace commit fails so `run_copy` retains the
+    /// recoverable staging tree instead of deleting it.
+    retain_stage_for_recovery: bool,
     removed: bool,
 }
 
@@ -416,8 +505,11 @@ impl<'a> RemoteSink<'a> {
             stage_name,
             stage,
             stack: vec![(String::new(), 0, 0)],
+            deferred_dirs: BTreeMap::new(),
             writer: None,
             writer_rel: String::new(),
+            mutated: false,
+            retain_stage_for_recovery: false,
             removed: false,
         })
     }
@@ -450,111 +542,274 @@ impl<'a> RemoteSink<'a> {
             return Ok(());
         }
         let (rel, mode, mtime) = self.stack.pop().expect("len > 1");
-        // Apply source mode/date best effort (servers may ignore SETSTAT).
-        let path = self.staged(&rel);
-        if self
-            .t
-            .set_attrs(&path, Some(mode), Some(mtime))
-            .await
-            .is_err()
-        {
-            log::debug!("browser copy: setstat ignored for staged dir {rel}");
-        }
+        // Finding #22: keep staged dirs 0700 until placement/cleanup finish;
+        // retain desired attrs separately and apply once finalized.
+        self.deferred_dirs.insert(rel, (mode, mtime));
         Ok(())
     }
 
-    /// Place one staged top-level (or merged child) item whose destination
-    /// does NOT exist yet, at the best available tier.
-    async fn place_no_exists(
-        &self,
-        staged_rel: &str,
-        dst_path: &str,
+    async fn apply_deferred_dir_attrs(&self, staged_rel: &str, final_dst_path: &str) {
+        if let Some(&(mode, mtime)) = self.deferred_dirs.get(staged_rel) {
+            if self
+                .t
+                .set_attrs(final_dst_path, Some(mode), Some(mtime))
+                .await
+                .is_err()
+            {
+                log::debug!("browser copy: setstat ignored for placed dir {staged_rel}");
+            }
+        }
+    }
+
+    /// Finding #4 (Decision 2A): strictly atomic no-replace placement for
+    /// `replace=false`. Never falls back to vanilla `SSH_FXP_RENAME` after
+    /// `lstat`:
+    /// - Regular files: `hardlink@openssh.com` (`EEXIST` atomic) + staged unlink;
+    ///   fails closed with `ErrorKind::Unsupported` if hardlink is absent or
+    ///   unsupported by the server.
+    /// - Directories: `SSH_FXP_MKDIR` (`EEXIST` atomic) + recursive atomic
+    ///   child placement + deferred `set_attrs` + staged `remove_dir`.
+    /// - Symlinks: `read_link` + `SSH_FXP_SYMLINK` (`EEXIST` atomic) + staged
+    ///   unlink.
+    #[allow(clippy::too_many_arguments)]
+    fn place_no_exists<'s>(
+        &'s mut self,
+        staged_rel: String,
+        dst_path: String,
         staged_is_dir: bool,
-        staged_is_file: bool,
-        errors: &mut Vec<(String, String)>,
-        conflicts: &mut Vec<String>,
-    ) -> Result<(), BrowserError> {
-        let src_path = self.staged(staged_rel);
-        let tier = if staged_is_file && !staged_is_dir {
-            remote_tier(self.t.has_hardlink())
-        } else {
-            // Dirs and links: hardlink never covers them (M0). Check-then-
-            // rename behind the existence check, TOCTOU ceiling documented.
-            RemoteTier::CheckThenRename
-        };
-        match tier {
-            RemoteTier::HardlinkNoReplace => {
-                match self.t.hardlink(&src_path, dst_path).await {
+        staged_is_symlink: bool,
+        errors: &'s mut Vec<(String, String)>,
+        conflicts: &'s mut Vec<String>,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BrowserError>> + Send + 's>>
+    {
+        Box::pin(async move {
+            let src_path = self.staged(&staged_rel);
+            if staged_is_dir {
+                if depth >= MAX_DEPTH {
+                    conflicts.push(staged_rel);
+                    return Ok(());
+                }
+                match self.t.mkdir(&dst_path, 0o700).await {
                     Ok(()) => {
-                        // Unlink the staged name; the final name now holds the
-                        // bytes (M0-proven flow, collision verified there).
-                        if let Err(e) = self.t.remove_file(&src_path).await {
-                            errors.push((staged_rel.to_string(), format!("staged unlink: {e}")));
+                        self.mutated = true;
+                        let children = self.t.read_dir(&src_path).await?;
+                        for c in children {
+                            if !safe_remote_name(&c.name) {
+                                continue;
+                            }
+                            let child_rel = format!("{staged_rel}/{}", c.name);
+                            let child_dst = join_remote(&dst_path, &c.name);
+                            self.place_no_exists(
+                                child_rel,
+                                child_dst,
+                                c.is_dir && !c.is_symlink,
+                                c.is_symlink,
+                                &mut *errors,
+                                &mut *conflicts,
+                                depth + 1,
+                            )
+                            .await?;
                         }
+                        self.apply_deferred_dir_attrs(&staged_rel, &dst_path).await;
+                        let _ = self.t.remove_dir(&src_path).await;
                     }
-                    // Advertised but actually unsupported (M0: advertisement
-                    // does not prove operation semantics): DOCUMENTED downgrade
-                    // to the check-then-rename tier. Consent semantics are
-                    // unchanged — this path only runs where the caller already
-                    // verified the destination absent. unsupported ≠ failed:
-                    // a genuine hardlink failure still verifies-then-errors.
-                    Err(e) if e.kind == ErrorKind::Unsupported => {
-                        self.check_then_rename(&src_path, dst_path, staged_rel, errors, conflicts)
-                            .await;
+                    Err(e) if e.kind == ErrorKind::Exists => {
+                        conflicts.push(staged_rel);
                     }
-                    Err(_) => {
-                        // VERIFY the collision like the spike does: if the
-                        // destination now exists, it's a conflict; anything
-                        // else is a placement error — never a silent rename
-                        // fallback to a weaker tier mid-item.
-                        if self.t.lstat(dst_path).await?.is_some() {
-                            conflicts.push(staged_rel.to_string());
+                    Err(e) => {
+                        if self.t.lstat(&dst_path).await?.is_some() {
+                            conflicts.push(staged_rel);
                         } else {
-                            errors.push((
-                                staged_rel.to_string(),
-                                "hardlink placement refused by the server".to_string(),
-                            ));
+                            errors.push((staged_rel, format!("mkdir: {e}")));
                         }
                     }
                 }
+                return Ok(());
             }
-            RemoteTier::CheckThenRename => {
-                self.check_then_rename(&src_path, dst_path, staged_rel, errors, conflicts)
-                    .await;
+
+            if staged_is_symlink {
+                let target = self.t.read_link(&src_path).await?;
+                match self.t.symlink(&target, &dst_path).await {
+                    Ok(()) => {
+                        self.mutated = true;
+                        if let Err(e) = self.t.remove_file(&src_path).await {
+                            errors.push((staged_rel, format!("staged unlink: {e}")));
+                        }
+                    }
+                    Err(e) if e.kind == ErrorKind::Exists => {
+                        conflicts.push(staged_rel);
+                    }
+                    Err(e) => {
+                        if self.t.lstat(&dst_path).await?.is_some() {
+                            conflicts.push(staged_rel);
+                        } else {
+                            errors.push((staged_rel, format!("symlink placement: {e}")));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            // Regular file: require atomic hardlink@openssh.com; refuse unsafe
+            // keep-mode commits if the server lacks working hardlink support.
+            if remote_tier(self.t.has_hardlink()) != RemoteTier::HardlinkNoReplace {
+                return Err(BrowserError::unsupported(
+                    "the remote server lacks atomic no-replace placement (no Perl agent and no \
+                     hardlink@openssh.com support); refusing unsafe keep-mode copy",
+                )
+                .with_destination_changed(self.mutated));
+            }
+            match self.t.hardlink(&src_path, &dst_path).await {
+                Ok(()) => {
+                    self.mutated = true;
+                    if let Err(e) = self.t.remove_file(&src_path).await {
+                        errors.push((staged_rel, format!("staged unlink: {e}")));
+                    }
+                }
+                Err(e) if e.kind == ErrorKind::Unsupported => {
+                    return Err(BrowserError::unsupported(
+                        "the remote server advertised hardlink@openssh.com but refused it; \
+                         refusing unsafe keep-mode copy",
+                    )
+                    .with_destination_changed(self.mutated));
+                }
+                Err(_) => {
+                    if self.t.lstat(&dst_path).await?.is_some() {
+                        conflicts.push(staged_rel);
+                    } else {
+                        errors.push((
+                            staged_rel,
+                            "hardlink placement refused by the server".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Finding #3 (Decision 2A): atomic or recoverable-backup replacement for a
+    /// non-directory item under explicit Replace consent. Never unlinks `dst_path`
+    /// before a safe commit:
+    /// 1. When `posix-rename@openssh.com` is advertised, uses atomic `posix_rename`.
+    /// 2. Otherwise renames existing `dst_path` to a unique sibling backup,
+    ///    places the staged item into `dst_path`, removes the backup only after
+    ///    commit succeeds, and rolls back `backup -> dst_path` while retaining
+    ///    recoverable staging if placement fails.
+    async fn replace_non_dir_safe(
+        &mut self,
+        staged_rel: &str,
+        dst_path: &str,
+        staged_is_symlink: bool,
+        errors: &mut Vec<(String, String)>,
+    ) -> Result<(), BrowserError> {
+        let src_path = self.staged(staged_rel);
+        if self.t.has_posix_rename() {
+            match self.t.posix_rename(&src_path, dst_path).await {
+                Ok(()) => {
+                    self.mutated = true;
+                    return Ok(());
+                }
+                Err(e) if e.kind == ErrorKind::Unsupported => {
+                    // Server advertised posix-rename but refused it; fall
+                    // through to recoverable backup-rename rollback below.
+                }
+                Err(e) => {
+                    self.retain_stage_for_recovery = true;
+                    errors.push((
+                        staged_rel.to_string(),
+                        format!("atomic replace failed: {e}"),
+                    ));
+                    return Ok(());
+                }
+            }
+        }
+
+        // Recoverable backup-rename + commit + rollback transaction.
+        let (parent, base) = match dst_path.rsplit_once('/') {
+            Some(("", b)) => ("/", b),
+            Some((p, b)) => (p, b),
+            None => ("", dst_path),
+        };
+        let backup_tag = crate::browser::transfer::new_stage_tag();
+        let backup_path = join_remote(parent, &format!(".tailfiles-bak-{backup_tag}-{base}"));
+        if let Err(e) = self.t.rename(dst_path, &backup_path).await {
+            self.retain_stage_for_recovery = true;
+            errors.push((
+                staged_rel.to_string(),
+                format!("replace backup rename: {e}"),
+            ));
+            return Ok(());
+        }
+
+        let commit_res: Result<(), BrowserError> = if staged_is_symlink {
+            match self.t.read_link(&src_path).await {
+                Ok(target) => match self.t.symlink(&target, dst_path).await {
+                    Ok(()) => {
+                        let _ = self.t.remove_file(&src_path).await;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        } else if self.t.has_hardlink() {
+            match self.t.hardlink(&src_path, dst_path).await {
+                Ok(()) => {
+                    let _ = self.t.remove_file(&src_path).await;
+                    Ok(())
+                }
+                Err(e) if e.kind == ErrorKind::Unsupported => {
+                    self.t.rename(&src_path, dst_path).await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            self.t.rename(&src_path, dst_path).await
+        };
+
+        match commit_res {
+            Ok(()) => {
+                self.mutated = true;
+                if let Err(e) = self.t.remove_file(&backup_path).await {
+                    log::warn!(
+                        "browser copy: replaced '{}' but failed to remove backup '{}': {}",
+                        dst_path,
+                        backup_path,
+                        e
+                    );
+                }
+            }
+            Err(commit_err) => {
+                self.retain_stage_for_recovery = true;
+                match self.t.rename(&backup_path, dst_path).await {
+                    Ok(()) => {
+                        errors.push((
+                            staged_rel.to_string(),
+                            format!("replace commit failed (original restored): {commit_err}"),
+                        ));
+                    }
+                    Err(rb_err) => {
+                        self.mutated = true;
+                        errors.push((
+                            staged_rel.to_string(),
+                            format!(
+                                "replace commit failed ({commit_err}) and rollback from \
+                                 '{backup_path}' failed ({rb_err})"
+                            ),
+                        ));
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// The check-then-rename placement tier: rename a staged item onto a
-    /// destination the caller verified absent, with the documented TOCTOU
-    /// ceiling (report §7.4 v1: servers differ on whether a vanilla rename
-    /// replaces — Tailscale SSH replaced, macOS/Windows OpenSSH refused —
-    /// so this tier NEVER assumes refusal; the pre-check + consent is the
-    /// guard, and a mid-flight appearance of the destination is inside the
-    /// documented ceiling).
-    async fn check_then_rename(
-        &self,
-        src_path: &str,
-        dst_path: &str,
-        staged_rel: &str,
-        errors: &mut Vec<(String, String)>,
-        conflicts: &mut Vec<String>,
-    ) {
-        if let Err(e) = self.t.rename(src_path, dst_path).await {
-            if self.t.lstat(dst_path).await.unwrap_or(None).is_some() {
-                conflicts.push(staged_rel.to_string());
-            } else {
-                errors.push((staged_rel.to_string(), e.message));
-            }
-        }
-    }
-
-    /// Replace path (explicit consent): remove the destination item, then
-    /// place. NOT atomic — the window and the crash-between-steps risk are
-    /// the documented M1 ceiling; full parity arrives with the M2 agents.
+    /// Replace path (explicit consent): merge dirs or atomically/recoverably
+    /// replace files/links without unlinking the target before a safe commit.
     async fn place_replace(
-        &self,
+        &mut self,
         staged_rel: &str,
         dst_path: &str,
         dst: &crate::browser::transport::RemoteNode,
@@ -566,8 +821,8 @@ impl<'a> RemoteSink<'a> {
             .lstat(&self.staged(staged_rel))
             .await?
             .ok_or_else(|| BrowserError::other("staged item vanished"))?;
-        let mine_dir = staged.is_dir;
-        let theirs_dir = dst.is_dir;
+        let mine_dir = staged.is_dir && !staged.is_symlink;
+        let theirs_dir = dst.is_dir && !dst.is_symlink;
         let action = match (mine_dir, theirs_dir) {
             (true, true) => PlaceAction::MergeDirs,
             (false, false) => PlaceAction::ReplaceAtomic,
@@ -586,13 +841,7 @@ impl<'a> RemoteSink<'a> {
                 .await?;
             }
             PlaceAction::ReplaceAtomic => {
-                // Remove the destination (file or link — never followed:
-                // REMOVE on a link removes the link itself), then place.
-                if let Err(e) = self.t.remove_file(dst_path).await {
-                    errors.push((staged_rel.to_string(), format!("replace remove: {e}")));
-                    return Ok(());
-                }
-                self.place_no_exists(staged_rel, dst_path, false, true, errors, conflicts)
+                self.replace_non_dir_safe(staged_rel, dst_path, staged.is_symlink, errors)
                     .await?;
             }
             _ => conflicts.push(staged_rel.to_string()),
@@ -603,7 +852,7 @@ impl<'a> RemoteSink<'a> {
     /// Recursive dir merge under replace consent (plugin's place_local merge
     /// branch, SFTP tier). Depth-capped. Boxed: recursive async fn (E0733).
     fn merge_dirs<'s>(
-        &'s self,
+        &'s mut self,
         staged_rel: String,
         dst_path: String,
         conflicts: &'s mut Vec<String>,
@@ -624,20 +873,23 @@ impl<'a> RemoteSink<'a> {
                 }
                 let child_rel = format!("{staged_rel}/{}", c.name);
                 let child_dst = join_remote(&dst_path, &c.name);
+                let c_is_dir = c.is_dir && !c.is_symlink;
                 match self.t.lstat(&child_dst).await? {
                     None => {
                         self.place_no_exists(
-                            &child_rel,
-                            &child_dst,
-                            c.is_dir,
-                            !c.is_dir && !c.is_symlink,
+                            child_rel,
+                            child_dst,
+                            c_is_dir,
+                            c.is_symlink,
                             &mut *errors,
                             &mut *conflicts,
+                            depth + 1,
                         )
                         .await?;
                     }
                     Some(existing) => {
-                        if existing.is_dir && c.is_dir {
+                        let ex_is_dir = existing.is_dir && !existing.is_symlink;
+                        if ex_is_dir && c_is_dir {
                             self.merge_dirs(
                                 child_rel,
                                 child_dst,
@@ -646,18 +898,12 @@ impl<'a> RemoteSink<'a> {
                                 depth + 1,
                             )
                             .await?;
-                        } else if !existing.is_dir && !c.is_dir {
-                            if let Err(e) = self.t.remove_file(&child_dst).await {
-                                errors.push((child_rel, format!("replace remove: {e}")));
-                                continue;
-                            }
-                            self.place_no_exists(
+                        } else if !ex_is_dir && !c_is_dir {
+                            self.replace_non_dir_safe(
                                 &child_rel,
                                 &child_dst,
-                                false,
-                                true,
+                                c.is_symlink,
                                 &mut *errors,
-                                &mut *conflicts,
                             )
                             .await?;
                         } else {
@@ -666,6 +912,7 @@ impl<'a> RemoteSink<'a> {
                     }
                 }
             }
+            self.apply_deferred_dir_attrs(&staged_rel, &dst_path).await;
             // The merged staging dir itself is now empty — drop it.
             let _ = self.t.remove_dir(&src_path).await;
             Ok(())
@@ -673,38 +920,62 @@ impl<'a> RemoteSink<'a> {
     }
 
     /// Recursively remove our own staging tree (cleanup on every exit path).
-    /// ONLY ever operates inside the random-tag stage dir; never touches the
-    /// destination by name beyond it. Best effort, depth-bounded.
-    /// Boxed: recursive async fn (E0733).
+    /// Finding #24: propagates traversal/unlink/rmdir errors instead of
+    /// silently swallowing them; restores owner-writable `0700` on read-only
+    /// staged dirs if needed before removing children.
     fn remove_tree<'s>(
         &'s self,
         path: String,
         depth: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 's>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BrowserError>> + Send + 's>>
+    {
         Box::pin(async move {
             if depth > MAX_DEPTH {
-                return;
+                return Err(BrowserError::other("staging cleanup exceeded max depth"));
             }
             let entries = match self.t.read_dir(&path).await {
                 Ok(e) => e,
-                Err(_) => return,
+                Err(e) if e.kind == ErrorKind::Notfound => return Ok(()),
+                Err(e) => return Err(e),
             };
+            let mut first_err: Option<BrowserError> = None;
             for e in entries {
                 if !safe_remote_name(&e.name) {
                     continue;
                 }
                 let child = join_remote(&path, &e.name);
                 if e.is_dir && !e.is_symlink {
-                    self.remove_tree(child.clone(), depth + 1).await;
-                    let _ = self.t.remove_dir(&child).await;
-                } else {
-                    // Files and links (links removed as links — REMOVE on a
-                    // symlink never touches its target).
-                    if self.t.remove_file(&child).await.is_err() {
+                    if let Err(err) = self.remove_tree(child.clone(), depth + 1).await {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    if let Err(err) = self.t.remove_dir(&child).await {
+                        if err.kind != ErrorKind::Notfound {
+                            // Retry once after ensuring owner-writable perms on the parent/child.
+                            let _ = self.t.set_attrs(&path, Some(0o700), None).await;
+                            let _ = self.t.set_attrs(&child, Some(0o700), None).await;
+                            if let Err(err2) = self.t.remove_dir(&child).await {
+                                if err2.kind != ErrorKind::Notfound && first_err.is_none() {
+                                    first_err = Some(err2);
+                                }
+                            }
+                        }
+                    }
+                } else if let Err(err) = self.t.remove_file(&child).await {
+                    if err.kind != ErrorKind::Notfound {
                         // Windows-style link fallback: RMDIR removes link-only.
-                        let _ = self.t.remove_dir(&child).await;
+                        if let Err(err2) = self.t.remove_dir(&child).await {
+                            if err2.kind != ErrorKind::Notfound && first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
                     }
                 }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
             }
         })
     }
@@ -789,6 +1060,18 @@ impl CopySink for RemoteSink<'_> {
         }
     }
 
+    fn may_have_changed_destination(&self) -> bool {
+        self.mutated
+    }
+
+    fn retained_stage_for_recovery(&self) -> Option<&str> {
+        if self.retain_stage_for_recovery {
+            Some(&self.stage)
+        } else {
+            None
+        }
+    }
+
     async fn place(
         &mut self,
         top_names: &[String],
@@ -803,7 +1086,7 @@ impl CopySink for RemoteSink<'_> {
         replace: bool,
         replace_allow: Option<&[String]>,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
-        // Close any open staged dir levels first (applies their attrs).
+        // Close any open staged dir levels first (records deferred dir attrs).
         while self.stack.len() > 1 {
             self.pop().await?;
         }
@@ -819,17 +1102,15 @@ impl CopySink for RemoteSink<'_> {
             };
             match self.t.lstat(&dst_path).await? {
                 None => {
-                    // Existence already checked; place at the best tier. The
-                    // tier's own failure path re-checks and reports conflict.
-                    let is_dir = staged.is_dir;
-                    let is_file = !staged.is_dir && !staged.is_symlink;
+                    let is_dir = staged.is_dir && !staged.is_symlink;
                     self.place_no_exists(
-                        name,
-                        &dst_path,
+                        name.clone(),
+                        dst_path,
                         is_dir,
-                        is_file,
+                        staged.is_symlink,
                         &mut errors,
                         &mut conflicts,
+                        0,
                     )
                     .await?;
                 }
@@ -850,13 +1131,29 @@ impl CopySink for RemoteSink<'_> {
         if self.removed {
             return Ok(());
         }
-        self.removed = true;
-        // Close anything still open (writer flushes are per-chunk already).
+        // Finding #24: propagate writer close, tree removal, and stage rmdir
+        // failures, marking `self.removed = true` only once confirmed removed.
+        let mut first_err: Option<BrowserError> = None;
         if let Some(w) = self.writer.take() {
-            let _ = w.close().await;
+            if let Err(e) = w.close().await {
+                first_err = Some(e);
+            }
         }
-        self.remove_tree(self.stage.clone(), 0).await;
-        let _ = self.t.remove_dir(&self.stage).await;
+        if let Err(e) = self.remove_tree(self.stage.clone(), 0).await {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+        if let Err(e) = self.t.remove_dir(&self.stage).await {
+            if e.kind != ErrorKind::Notfound && first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+        if let Some(mut e) = first_err {
+            e.message = format!("{} (retained staging dir at '{}')", e.message, self.stage);
+            return Err(e);
+        }
+        self.removed = true;
         Ok(())
     }
 }
@@ -1144,6 +1441,480 @@ mod tests {
             "multi-chunk file streams with byte fidelity"
         );
         assert!(stage_leftovers(&srv.root.join("dst")).is_empty());
+        Box::new(t).close().await.unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // U2 planned integration tests (#3, #4, #9, #22, #23, #24, #25)
+    // ------------------------------------------------------------------
+
+    /// Finding #3 & #4: OpenSSH `posix-rename@openssh.com` replaces atomically;
+    /// backup-rename rollback restores the original destination and retains
+    /// staging when commit fails; keep-mode without hardlink fails closed.
+    #[tokio::test]
+    async fn u2_f3_f4_sftp_posix_rename_backup_rollback_and_keep_fail_closed() {
+        // Part A (#3): OpenSSH posix-rename replaces atomically end-to-end.
+        let srv_o = FakeServer::start(FakeConfig::openssh(temp_root("u2-f3-openssh"))).await;
+        std::fs::create_dir_all(srv_o.root.join("dst")).unwrap();
+        std::fs::write(srv_o.root.join("dst/a.txt"), b"OLD").unwrap();
+        let (key, _g) = crate::browser::fake::write_temp_key("u2-f3-openssh");
+        let t_o = srv_o
+            .connect_as(&temp_root("trust-u2-f3-o"), "fakeuser", &[key])
+            .await;
+        assert!(t_o.has_posix_rename());
+        let tag = crate::browser::transfer::new_stage_tag();
+        let mut sink = RemoteSink::open(&t_o, "/dst", &tag).await.unwrap();
+        sink.file_begin(
+            "a.txt",
+            &FileMeta {
+                size: 3,
+                mode: 0o644,
+                mtime: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        sink.file_chunk(b"NEW").await.unwrap();
+        sink.file_end(0o644, 1_700_000_000).await.unwrap();
+        let (c, e) = sink.place(&["a.txt".into()], true).await.unwrap();
+        assert!(c.is_empty() && e.is_empty(), "{c:?} {e:?}");
+        sink.remove().await.unwrap();
+        assert_eq!(std::fs::read(srv_o.root.join("dst/a.txt")).unwrap(), b"NEW");
+        Box::new(t_o).close().await.unwrap();
+
+        // Part B (#3): without posix-rename, if commit fails (e.g. EXDEV),
+        // backup-rename rolls back the original destination and retains staging.
+        struct FailCommitTransport<'a>(&'a crate::browser::session::RusshTransport);
+        #[async_trait]
+        impl SftpTransport for FailCommitTransport<'_> {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                self.0.realpath(p).await
+            }
+            async fn read_dir(
+                &self,
+                p: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.0.read_dir(p).await
+            }
+            async fn stat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.0.stat(p).await
+            }
+            async fn lstat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.0.lstat(p).await
+            }
+            async fn mkdir(&self, p: &str, m: u32) -> Result<(), BrowserError> {
+                self.0.mkdir(p, m).await
+            }
+            async fn remove_file(&self, p: &str) -> Result<(), BrowserError> {
+                self.0.remove_file(p).await
+            }
+            async fn remove_dir(&self, p: &str) -> Result<(), BrowserError> {
+                self.0.remove_dir(p).await
+            }
+            async fn rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.0.rename(from, to).await
+            }
+            async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::unsupported("no posix-rename"))
+            }
+            async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::other("EXDEV: cross-device link"))
+            }
+            async fn symlink(&self, target: &str, path: &str) -> Result<(), BrowserError> {
+                self.0.symlink(target, path).await
+            }
+            async fn read_link(&self, p: &str) -> Result<String, BrowserError> {
+                self.0.read_link(p).await
+            }
+            async fn open_read(
+                &self,
+                p: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                self.0.open_read(p).await
+            }
+            async fn create_exclusive(
+                &self,
+                p: &str,
+                m: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                self.0.create_exclusive(p, m).await
+            }
+            async fn set_attrs(
+                &self,
+                p: &str,
+                m: Option<u32>,
+                mt: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                self.0.set_attrs(p, m, mt).await
+            }
+            fn has_hardlink(&self) -> bool {
+                true
+            }
+            fn has_posix_rename(&self) -> bool {
+                false
+            }
+            fn extensions(&self) -> &BTreeMap<String, String> {
+                self.0.extensions()
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let srv_rb = FakeServer::start(FakeConfig::tailscale(temp_root("u2-f3-rb"))).await;
+        std::fs::create_dir_all(srv_rb.root.join("src")).unwrap();
+        std::fs::write(srv_rb.root.join("src/a.txt"), b"NEW_DATA").unwrap();
+        std::fs::create_dir_all(srv_rb.root.join("dst")).unwrap();
+        std::fs::write(srv_rb.root.join("dst/a.txt"), b"OLD_INTACT").unwrap();
+        let t_rb = srv_rb.connect(&temp_root("trust-u2-f3-rb")).await;
+        let fault = FailCommitTransport(&t_rb);
+        let req = crate::browser::CopyRequest {
+            src_target: "src".into(),
+            src_user: None,
+            src_dir: "/src".into(),
+            dst_target: "dst".into(),
+            dst_user: None,
+            dst_dir: "/dst".into(),
+            names: vec!["a.txt".into()],
+            replace: true,
+            replace_names: None,
+        };
+        let err = crate::browser::transfer::run_copy(
+            &req,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_rb,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &fault,
+                windows: false,
+            },
+            CancellationToken::new(),
+            noop_emit(),
+        )
+        .await
+        .expect_err("commit fault must fail");
+        assert_eq!(
+            std::fs::read(srv_rb.root.join("dst/a.txt")).unwrap(),
+            b"OLD_INTACT",
+            "original destination must be restored by rollback"
+        );
+        assert!(
+            !stage_leftovers(&srv_rb.root.join("dst")).is_empty(),
+            "recoverable staging dir must be retained after replace commit failure"
+        );
+        assert!(
+            err.message.contains("retained for recovery"),
+            "error should report retained stage: {err:?}"
+        );
+        Box::new(t_rb).close().await.unwrap();
+
+        // Part C (#4): keep-mode without hardlink fails closed with Unsupported.
+        let mut cfg_no_hl = FakeConfig::tailscale(temp_root("u2-f4-nohl"));
+        cfg_no_hl.advertise_hardlink = false;
+        let srv_nh = FakeServer::start(cfg_no_hl).await;
+        std::fs::create_dir_all(srv_nh.root.join("dst")).unwrap();
+        let t_nh = srv_nh.connect(&temp_root("trust-u2-f4-nh")).await;
+        let tag3 = crate::browser::transfer::new_stage_tag();
+        let mut sink3 = RemoteSink::open(&t_nh, "/dst", &tag3).await.unwrap();
+        sink3
+            .file_begin(
+                "x.txt",
+                &FileMeta {
+                    size: 2,
+                    mode: 0o644,
+                    mtime: 1_700_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        sink3.file_chunk(b"hi").await.unwrap();
+        sink3.file_end(0o644, 1_700_000_000).await.unwrap();
+        let err3 = sink3
+            .place(&["x.txt".into()], false)
+            .await
+            .expect_err("keep-mode without hardlink must fail closed");
+        assert_eq!(err3.kind, ErrorKind::Unsupported, "{err3:?}");
+        assert!(!srv_nh.root.join("dst/x.txt").exists());
+        sink3.remove().await.unwrap();
+        Box::new(t_nh).close().await.unwrap();
+    }
+
+    /// Findings #9, #22, #23, #24, #25: sink-refused symlink skip counting,
+    /// read-only 0555 dir merge over SFTP, U+FFFD symlink target rejection,
+    /// propagated cleanup failure, and pre-open regular-file -> symlink swap rejection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn u2_f9_f22_f23_f24_f25_remote_engine_reliability() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Part A (#9): sink refusing symlinks increments returned skipped count.
+        struct RefuseSymlinkSink;
+        #[async_trait]
+        impl CopySink for RefuseSymlinkSink {
+            async fn dir_begin(&mut self, _: &str, _: u32, _: i64) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn dir_end(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn file_begin(&mut self, _: &str, _: &FileMeta) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn file_chunk(&mut self, _: &[u8]) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn file_end(&mut self, _: u32, _: i64) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn symlink(&mut self, _: &str, _: &str) -> Result<bool, BrowserError> {
+                Ok(false)
+            }
+            async fn place(
+                &mut self,
+                _: &[String],
+                _: bool,
+            ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+                Ok((vec![], vec![]))
+            }
+            async fn remove(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("u2-f9-srv"))).await;
+        std::fs::create_dir_all(srv.root.join("src")).unwrap();
+        std::os::unix::fs::symlink("target.txt", srv.root.join("src/link.txt")).unwrap();
+        let t = srv.connect(&temp_root("trust-u2-f9")).await;
+        let plan = build_plan(&t, "/src", &["link.txt".into()], false)
+            .await
+            .unwrap();
+        assert_eq!(plan.skipped, 0);
+        let mut prog = ProgressReporter::new(plan.total, noop_emit());
+        let skipped = stream_plan(
+            &t,
+            "/src",
+            &plan,
+            &mut RefuseSymlinkSink,
+            &mut prog,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            skipped, 1,
+            "sink-refused symlink must be counted in skipped"
+        );
+
+        // Part B (#22): merging a 0555 source directory into an existing dst dir succeeds
+        // cleanly and leaves zero staging leftovers.
+        std::fs::create_dir_all(srv.root.join("ro_src/ro_dir")).unwrap();
+        std::fs::write(srv.root.join("ro_src/ro_dir/f.txt"), b"ok").unwrap();
+        std::fs::set_permissions(
+            srv.root.join("ro_src/ro_dir"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        std::fs::create_dir_all(srv.root.join("ro_dst/ro_dir")).unwrap();
+        let req22 = crate::browser::CopyRequest {
+            src_target: "s".into(),
+            src_user: None,
+            src_dir: "/ro_src".into(),
+            dst_target: "d".into(),
+            dst_user: None,
+            dst_dir: "/ro_dst".into(),
+            names: vec!["ro_dir".into()],
+            replace: true,
+            replace_names: None,
+        };
+        crate::browser::transfer::run_copy(
+            &req22,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &t,
+                windows: false,
+            },
+            CancellationToken::new(),
+            noop_emit(),
+        )
+        .await
+        .expect("0555 dir merge over SFTP must succeed without staging EACCES");
+        assert_eq!(
+            std::fs::read(srv.root.join("ro_dst/ro_dir/f.txt")).unwrap(),
+            b"ok"
+        );
+        assert!(stage_leftovers(&srv.root.join("ro_dst")).is_empty());
+        // Restore write perms for test cleanup.
+        let _ = std::fs::set_permissions(
+            srv.root.join("ro_src/ro_dir"),
+            std::fs::Permissions::from_mode(0o755),
+        );
+        let _ = std::fs::set_permissions(
+            srv.root.join("ro_dst/ro_dir"),
+            std::fs::Permissions::from_mode(0o755),
+        );
+
+        // Part C (#23): PlanBuilder rejects U+FFFD symlink target.
+        let mut pb = crate::browser::transfer::plan::PlanBuilder::new(&["badlink".into()]);
+        let err23 = pb
+            .push(link_item("badlink", "bad\u{FFFD}target"))
+            .expect_err("U+FFFD link target must be rejected");
+        assert!(err23.message.contains("undecodable"), "{err23:?}");
+
+        // Part D (#24): RemoteSink::remove propagates cleanup failure instead of returning Ok.
+        struct FailRemoveTransport<'a>(&'a crate::browser::session::RusshTransport);
+        #[async_trait]
+        impl SftpTransport for FailRemoveTransport<'_> {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                self.0.realpath(p).await
+            }
+            async fn read_dir(
+                &self,
+                p: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.0.read_dir(p).await
+            }
+            async fn stat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.0.stat(p).await
+            }
+            async fn lstat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.0.lstat(p).await
+            }
+            async fn mkdir(&self, p: &str, m: u32) -> Result<(), BrowserError> {
+                self.0.mkdir(p, m).await
+            }
+            async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::new(
+                    ErrorKind::Denied,
+                    "simulated remove_file failure",
+                ))
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::new(
+                    ErrorKind::Denied,
+                    "simulated remove_dir failure",
+                ))
+            }
+            async fn rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.0.rename(from, to).await
+            }
+            async fn posix_rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.0.posix_rename(from, to).await
+            }
+            async fn hardlink(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.0.hardlink(from, to).await
+            }
+            async fn symlink(&self, target: &str, path: &str) -> Result<(), BrowserError> {
+                self.0.symlink(target, path).await
+            }
+            async fn read_link(&self, p: &str) -> Result<String, BrowserError> {
+                self.0.read_link(p).await
+            }
+            async fn open_read(
+                &self,
+                p: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                self.0.open_read(p).await
+            }
+            async fn create_exclusive(
+                &self,
+                p: &str,
+                m: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                self.0.create_exclusive(p, m).await
+            }
+            async fn set_attrs(
+                &self,
+                p: &str,
+                m: Option<u32>,
+                mt: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                self.0.set_attrs(p, m, mt).await
+            }
+            fn has_hardlink(&self) -> bool {
+                self.0.has_hardlink()
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.0.has_posix_rename()
+            }
+            fn extensions(&self) -> &BTreeMap<String, String> {
+                self.0.extensions()
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+        std::fs::create_dir_all(srv.root.join("rm_dst")).unwrap();
+        let fail_rm = FailRemoveTransport(&t);
+        let tag24 = crate::browser::transfer::new_stage_tag();
+        let mut sink24 = RemoteSink::open(&fail_rm, "/rm_dst", &tag24).await.unwrap();
+        sink24
+            .file_begin(
+                "x.txt",
+                &FileMeta {
+                    size: 1,
+                    mode: 0o644,
+                    mtime: 1_700_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        sink24.file_chunk(b"x").await.unwrap();
+        sink24.file_end(0o644, 1_700_000_000).await.unwrap();
+        let err24 = sink24
+            .remove()
+            .await
+            .expect_err("cleanup failure must propagate");
+        assert!(err24.message.contains("retained staging dir"), "{err24:?}");
+        assert!(
+            !sink24.removed,
+            "removed must stay false when cleanup failed"
+        );
+
+        // Part E (#25): regular file swapped to an 8-byte symlink before open_read
+        // MUST be rejected even though size == 8 matches.
+        std::fs::create_dir_all(srv.root.join("swap_src")).unwrap();
+        std::fs::write(srv.root.join("swap_src/secret.txt"), b"12345678").unwrap();
+        let plan25 = build_plan(&t, "/swap_src", &["secret.txt".into()], false)
+            .await
+            .unwrap();
+        std::fs::remove_file(srv.root.join("swap_src/secret.txt")).unwrap();
+        // 8-byte symlink target ("12345678") so lstat size == 8 matches the original file!
+        std::os::unix::fs::symlink("12345678", srv.root.join("swap_src/secret.txt")).unwrap();
+        let mut prog25 = ProgressReporter::new(plan25.total, noop_emit());
+        let err25 = stream_plan(
+            &t,
+            "/swap_src",
+            &plan25,
+            &mut RefuseSymlinkSink,
+            &mut prog25,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("regular file swapped to same-size symlink must be rejected");
+        assert!(
+            err25.message.contains("changed while it was being copied"),
+            "{err25:?}"
+        );
+
         Box::new(t).close().await.unwrap();
     }
 }
