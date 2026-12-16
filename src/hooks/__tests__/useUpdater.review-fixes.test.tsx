@@ -12,6 +12,8 @@ import {
   type UseUpdaterApi,
 } from "../useUpdater";
 import { useTransfers } from "../useTransfers";
+import { useIncomingFiles } from "../useIncomingFiles";
+import { useReceipts } from "../useReceipts";
 import { DEFAULT_SETTINGS } from "../useSettings";
 import { Settings } from "../../components/Settings";
 import { ToastProvider } from "../../components/ToastProvider";
@@ -168,6 +170,140 @@ afterEach(() => {
 });
 
 describe("U2 update pipeline frontend fixes", () => {
+  it("shares cancellation cleanup so a delayed cancel cannot reopen a subsequent drain", async () => {
+    const frontendGate = deferred<void>();
+    const cancellation = deferred<unknown>();
+    mockInvoke.mockImplementation((cmd: string) => cmd === "cancel_update_drain" ? cancellation.promise : Promise.resolve(true));
+    const upd = makeUpdate();
+    mockCheckUpdate.mockResolvedValue(upd);
+    const resume = vi.fn();
+    const h = renderHook(() => useUpdater({
+      beginFrontendDrain: () => frontendGate.promise,
+      cancelFrontendDrain: resume,
+      flushTransferPersistence: vi.fn(),
+    }));
+    await waitFor(() => expect(h.result.current.status).toBe("available"));
+    let download!: Promise<void>;
+    act(() => { download = h.result.current.download(); });
+    await waitFor(() => expect(h.result.current.status).toBe("draining"));
+    let cancel!: Promise<void>;
+    await act(async () => {
+      cancel = h.result.current.cancelDrain();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "cancel_update_drain")).toHaveLength(1);
+    await act(async () => { await h.result.current.apply(); });
+    expect(upd.install).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+    await act(async () => { cancellation.resolve(undefined); await Promise.all([cancel, download]); });
+    expect(resume).toHaveBeenCalledTimes(1);
+    frontendGate.resolve();
+  });
+
+  it("drains manual and automatic receives, catch-up, staging and inbox retries before closing backend admission", async () => {
+    const gates = new Map<string, ReturnType<typeof deferred<string>>>();
+    const catchUpGate = deferred<unknown[]>();
+    let holdCatchUp = false;
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, string>) => {
+      if (["accept_file", "recover_staging_files", "discard_staging_dir"].includes(cmd)) {
+        const key = args?.name ?? args?.path ?? cmd;
+        const gate = deferred<string>();
+        gates.set(key, gate);
+        return gate.promise;
+      }
+      if (cmd === "begin_update_drain") return Promise.resolve(true);
+      if (cmd === "get_incoming_files") return holdCatchUp ? catchUpGate.promise : Promise.resolve([]);
+      if (cmd === "get_recent_receipts") return Promise.resolve({ receipts: [], nextSinceSeq: 0, hasMore: false, reset: false });
+      if (cmd === "staging_recovery_scan") return Promise.resolve({ dirs: [] });
+      return Promise.resolve(undefined);
+    });
+    const upd = makeUpdate();
+    mockCheckUpdate.mockResolvedValue(upd);
+    const settings = { ...DEFAULT_SETTINGS, saveDirectory: "/tmp/save", autoAccept: true };
+    const settingsRef = { current: settings };
+    const bridge = { current: null as import("../useIncomingFiles").IncomingBridge | null };
+    const h = renderHook(() => {
+      const transfers = useTransfers({ settingsRef, onSendErrorRef: { current: undefined }, incomingBridgeRef: bridge });
+      const incoming = useIncomingFiles({ settings, settingsRef, hydrated: true, appendTransfers: (records) => transfers.setTransfers((prev) => [...records, ...prev]) });
+      bridge.current = incoming.bridgeRef.current;
+      const receipts = useReceipts({ settings, incomingBridgeRef: bridge });
+      const updater = useUpdater({
+        beginFrontendDrain: async () => { await Promise.all([transfers.beginFrontendDrain(), incoming.beginFrontendDrain(), receipts.beginFrontendDrain()]); },
+        cancelFrontendDrain: () => { transfers.cancelFrontendDrain(); incoming.cancelFrontendDrain(); receipts.cancelFrontendDrain(); },
+        flushTransferPersistence: transfers.flushTransferPersistence,
+      });
+      return { transfers, incoming, receipts, updater };
+    });
+    await waitFor(() => expect(h.result.current.updater.status).toBe("available"));
+    const work: Promise<unknown>[] = [];
+    await act(async () => {
+      work.push(h.result.current.transfers.acceptFile("manual"));
+      work.push(h.result.current.receipts.retryInbox("retry"));
+      work.push(h.result.current.receipts.recoverStaging("/recover"));
+      work.push(h.result.current.receipts.discardStaging("/discard"));
+      for (const listener of mockListeners["incoming-files-changed"] ?? []) listener({ payload: [{ name: "auto", size: 1 }] });
+      await Promise.resolve();
+    });
+    expect([...gates.keys()].sort()).toEqual(["/discard", "/recover", "auto", "manual", "retry"]);
+    holdCatchUp = true;
+    act(() => { work.push(Promise.resolve(h.result.current.incoming.bridgeRef.current.refreshIncoming())); });
+    await act(async () => { await Promise.resolve(); });
+    let download!: Promise<void>;
+    act(() => { download = h.result.current.updater.download(); });
+    await waitFor(() => expect(h.result.current.updater.status).toBe("draining"));
+    await act(async () => {
+      await h.result.current.transfers.acceptFile("blocked-manual");
+      await h.result.current.receipts.retryInbox("blocked-retry");
+      await h.result.current.receipts.recoverStaging("/blocked");
+    });
+    expect(gates.size).toBe(5);
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "begin_update_drain")).toBe(false);
+    await act(async () => {
+      for (const [name, gate] of gates) gate.resolve(`/saved/${name}`);
+      await Promise.all(work.slice(0, -1));
+    });
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "begin_update_drain")).toBe(false);
+    await act(async () => {
+      catchUpGate.resolve([]);
+      await Promise.all(work);
+      await download;
+    });
+    expect(upd.install).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(storageMap["taildrop-transfers"]).data.map((r: { filename: string }) => r.filename).sort()).toEqual(["auto", "manual"]);
+  });
+
+  it("blocks apply and relaunch when transfer persistence still fails after quota pruning", async () => {
+    const upd = makeUpdate();
+    mockCheckUpdate.mockResolvedValue(upd);
+    const h = renderHook(() => {
+      const transfers = useTransfers({
+        settingsRef: { current: DEFAULT_SETTINGS },
+        onSendErrorRef: { current: undefined },
+        incomingBridgeRef: { current: null },
+      });
+      const updater = useUpdater(transfers);
+      return { transfers, updater };
+    });
+    await waitFor(() => expect(h.result.current.updater.status).toBe("available"));
+    await act(async () => { await h.result.current.transfers.sendFile(makePeer(), ["/complete"]); });
+    const write = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new DOMException("storage is full", "QuotaExceededError");
+    });
+    await act(async () => { await h.result.current.updater.download(); });
+    expect(h.result.current.updater.errorStep).toBe("apply");
+    expect(upd.install).not.toHaveBeenCalled();
+    write.mockRestore();
+    await act(async () => { await h.result.current.updater.apply(); });
+    expect(h.result.current.updater.status).toBe("ready");
+    vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new DOMException("storage is full", "QuotaExceededError");
+    });
+    await act(async () => { await h.result.current.updater.install(); });
+    expect(h.result.current.updater.errorStep).toBe("relaunch");
+    expect(mockRelaunch).not.toHaveBeenCalled();
+  });
+
   it("#10 & #11: passes native timeouts and disposes Update handles on replace, dismiss, unmount, and deferred in-flight unmount", async () => {
     const first = makeUpdate({ version: "0.19.0" });
     const second = makeUpdate({ version: "0.19.1" });

@@ -116,12 +116,10 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
       if (!(e instanceof DOMException) || e.name !== "QuotaExceededError") throw e;
       const completed = snapshot.filter((record) => !isActive(record)).length;
       const pruned = pruneTransferHistory(snapshot, Math.floor(completed / 2));
-      try {
-        saveStored("taildrop-transfers", pruned);
-        setTransfers(pruned);
-      } catch {
-        logger.warn("useTransfers", "localStorage quota still exceeded after pruning — history will not persist");
-      }
+      // The normal debounce logs failures, but apply/relaunch must stop if
+      // the final snapshot could not be persisted.
+      saveStored("taildrop-transfers", pruned);
+      setTransfers(pruned);
     }
   }, [setTransfers]);
 

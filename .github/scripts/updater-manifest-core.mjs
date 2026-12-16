@@ -23,6 +23,16 @@ const SEMVER_RE =
 const RFC3339_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
+function isValidRfc3339(value) {
+  if (typeof value !== "string" || !RFC3339_RE.test(value)) return false;
+  const [year, month, day, hour, minute, second] = value.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/).slice(1).map(Number);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  // Date.parse normalizes invalid days and 24:00, unlike the native client.
+  return month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1] &&
+    hour < 24 && minute < 60 && second < 60 && !Number.isNaN(Date.parse(value));
+}
+
 /** Normalize `v0.15.0` and `0.15.0` to the same comparable form. */
 export function normalizeVersion(version) {
   if (typeof version !== "string") return "";
@@ -407,9 +417,7 @@ export function validateUpdaterManifest({
   }
   if (manifest.pub_date !== undefined) {
     if (
-      typeof manifest.pub_date !== "string" ||
-      !RFC3339_RE.test(manifest.pub_date) ||
-      Number.isNaN(Date.parse(manifest.pub_date))
+      !isValidRfc3339(manifest.pub_date)
     ) {
       errors.push(`manifest.pub_date "${String(manifest.pub_date)}" is not a valid RFC3339 timestamp`);
     }
@@ -441,6 +449,9 @@ export function validateUpdaterManifest({
   const cryptoRequired = Boolean(requireCryptographicVerification || pubkeyBase64);
   if (cryptoRequired && !pubkeyBase64) {
     errors.push("cryptographic verification requested without configured updater pubkey");
+  }
+  if (cryptoRequired && !sidecarSignatures) {
+    errors.push("cryptographic verification requested without sidecar signature observations");
   }
   if (pubkeyBase64) {
     try {
@@ -551,6 +562,9 @@ export function validateUpdaterManifest({
     if (typeof entry.signature !== "string" || entry.signature.trim() === "") {
       errors.push(`platform "${platform}" is missing a signature`);
     } else if (cryptoRequired || sidecarSignatures || artifactBytesByName) {
+      if (entry.signature.trim().startsWith("untrusted comment:")) {
+        errors.push(`platform "${platform}" signature must be base64-encoded minisign text for the native updater`);
+      }
       // Finding #21: verify exact sidecar match + cryptographic minisign signature.
       if (assetName) {
         const sigAssetName = `${assetName}.sig`;

@@ -183,6 +183,19 @@ test("complete generated manifest passes full cryptographic & canonical-URL vali
   assert.ok(manifest.platforms["darwin-aarch64-app"]);
 });
 
+test("crypto validation refuses missing sidecar observations and raw manifest signatures", () => {
+  const { keypair, artifacts, sigContentsByName, uploadedAssets, manifest } = buildSignedFixtureSet();
+  const options = {
+    manifest, expectedVersion: VERSION, expectedRepo: REPO, expectedTag: VERSION,
+    releaseAssets: uploadedAssets, artifactBytesByName: artifacts, pubkeyBase64: keypair.pubkeyBase64,
+    requireCryptographicVerification: true,
+  };
+  assert.equal(validateUpdaterManifest(options).ok, false);
+  const rawManifest = structuredClone(manifest);
+  rawManifest.platforms["linux-x86_64"].signature = sigContentsByName["TailDrop_0.18.3_amd64.AppImage.sig"];
+  assert.equal(validateUpdaterManifest({ ...options, manifest: rawManifest, sidecarSignatures: sigContentsByName }).ok, false);
+});
+
 test("#6 & #22: refuses floating releases/latest/download URLs, non-HTTPS, wrong repo/tag, and wrong package type", () => {
   const { keypair, artifacts, sigContentsByName, uploadedAssets, manifest } = buildSignedFixtureSet();
 
@@ -246,6 +259,10 @@ test("#20: validates extra installer-specific platform keys and top-level notes 
   assert.ok(res.errors.some((e) => e.includes("windows-x86_64-nsis")));
   assert.ok(res.errors.some((e) => e.includes("manifest.notes")));
   assert.ok(res.errors.some((e) => e.includes("manifest.pub_date")));
+  for (const pub_date of ["2026-02-31T00:00:00Z", "2026-04-31T00:00:00Z", "2026-01-01T24:00:00Z"]) {
+    const invalidDate = validateUpdaterManifest({ manifest: { ...manifest, pub_date }, expectedVersion: VERSION });
+    assert.equal(invalidDate.ok, false, `native updater rejects ${pub_date}`);
+  }
 });
 
 test("CLI validate-updater-manifest.mjs passes on valid signed dir and exits 1 on tampered artifact", () => {
@@ -405,7 +422,7 @@ test("#4, #5, #15, #17, #18, #19, #21, #23: full release-workflow-core lifecycle
             id: nextAssetId++,
             name,
             bytes: Buffer.from(data),
-            browser_download_url: `https://github.com/${REPO}/releases/download/${rel.tag_name}/${encodeURIComponent(name)}`,
+            browser_download_url: `https://github.com/${REPO}/releases/download/untagged-draft123/${encodeURIComponent(name)}`,
           };
           assetsByRelease.get(release_id).push(asset);
           return { data: asset };

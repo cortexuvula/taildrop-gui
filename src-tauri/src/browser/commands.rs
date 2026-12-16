@@ -1698,6 +1698,12 @@ pub async fn browser_open(
     path: String,
     as_user: Option<String>,
 ) -> Result<String, BrowserError> {
+    // Remote open downloads into the local cache before launching the file.
+    // Keep that transfer inside the same update barrier as copy jobs.
+    let _drain_permit = state
+        .drain
+        .try_admit()
+        .map_err(|msg| BrowserError::new(ErrorKind::Other, msg))?;
     if target == LOCAL_TARGET {
         if !Path::new(&path).exists() {
             return Err(BrowserError::new(

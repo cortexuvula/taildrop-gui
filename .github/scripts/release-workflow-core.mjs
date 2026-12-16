@@ -276,7 +276,9 @@ export async function uploadAssetsAndBuildManifest({
     uploadedAssets.push({
       id: uploaded.data.id,
       name: uploaded.data.name,
-      browser_download_url: uploaded.data.browser_download_url,
+      // Draft API responses use temporary untagged-* URLs. These stop working
+      // on publication, so bind the updater URL to the known release tag.
+      browser_download_url: `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(uploaded.data.name)}`,
     });
   }
 

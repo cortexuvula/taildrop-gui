@@ -465,7 +465,7 @@ export async function evaluateRecovery(reality, pin, publish) {
   // Phase 7 — Asset byte verification (requires crypto).
   E.push(...await checkAssetBytes(reality.downloaded, pin));
 
-  // Phase 8 — Run hardened validator (immutable tag URLs + optional crypto verification).
+  // Phase 8 — Recovery publication always requires cryptographic verification.
   if (reality.manifest && reality.assetNames) {
     E.push(...await checkValidator(
       reality.manifest,
@@ -477,9 +477,7 @@ export async function evaluateRecovery(reality, pin, publish) {
         sidecarSignatures: reality.sidecarSignatures,
         artifactBytesByName: reality.artifactBytesByName,
         pubkeyBase64: reality.pubkeyBase64,
-        requireCryptographicVerification: Boolean(
-          reality.requireCryptographicVerification || reality.pubkeyBase64,
-        ),
+        requireCryptographicVerification: true,
       },
     ));
   } else {

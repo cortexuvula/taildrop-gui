@@ -438,32 +438,8 @@ function goodReality() {
 
 test("evaluateRecovery: happy path calls publish exactly once", async () => {
   let calls = 0;
-  const reality = goodReality();
-  // Provide mock downloaded bytes.  Use small buffers (not full-size) and
-  // override the pin's expected sizes/digests to match.
-  const { createHash } = await import("node:crypto");
-  const mockPin = JSON.parse(JSON.stringify(PIN));
-  const mockDownloaded = mockPin.assets.map((exp) => {
-    const bytes = Buffer.from(exp.name); // small, deterministic content
-    return { id: exp.id, bytes };
-  });
-  // Override pin's expected sizes and digests to match our small mock bytes.
-  for (let i = 0; i < mockPin.assets.length; i++) {
-    mockPin.assets[i].size = mockDownloaded[i].bytes.length;
-    const hash = createHash("sha256");
-    hash.update(mockDownloaded[i].bytes);
-    mockPin.assets[i].digest = "sha256:" + hash.digest("hex");
-  }
-  reality.downloaded = mockDownloaded;
-  // Also override reality.assets to match mockPin (goodReality() copies PIN
-  // sizes which differ from mockPin).
-  reality.assets = mockPin.assets.map(a => ({ id: a.id, name: a.name, size: a.size, digest: a.digest }));
-  // Override finalRecheck assets too — goodReality() uses makeGoodAssets()
-  // which copies PIN sizes, not mockPin sizes.
-  if (reality.finalRecheck) {
-    reality.finalRecheck.assets = mockPin.assets.map(a => ({ id: a.id, name: a.name, size: a.size, digest: a.digest }));
-  }
-  const r = await evaluateRecovery(reality, mockPin, () => { calls++; });
+  const { tinyPin, reality } = makeTinyValidRecoveryFixture();
+  const r = await evaluateRecovery(reality, tinyPin, () => { calls++; });
   assert.equal(r.ok, true, "expected ok=true");
   assert.equal(r.published, true, "expected published=true");
   assert.equal(r.errors.length, 0, `expected no errors, got: ${JSON.stringify(r.errors)}`);
@@ -752,7 +728,7 @@ test("evaluateRecovery: missing remote SHA — publish never called", async () =
 //  U4 update-pipeline-fixes: Findings #6, #16, #21, #23, #24, #25, #26
 // ═══════════════════════════════════════════════════════════════════════════════
 
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync as readFsSync } from "node:fs";
 import { listActiveCompetitorRuns } from "./release-recover-core.mjs";
 
@@ -782,6 +758,32 @@ function makeTinyValidRecoveryFixture() {
       "windows-x86_64": { url: `${tagBase}/TailDrop_0.15.1_x64-setup.exe`, signature: "sig-win" },
     },
   };
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const keyId = Buffer.from("0102030405060708", "hex");
+  const keyBlock = Buffer.concat([Buffer.from("Ed"), keyId, publicKey.export({ format: "der", type: "spki" }).subarray(-32)]);
+  const pubkeyBase64 = Buffer.from(`untrusted comment: fixture key\n${keyBlock.toString("base64")}\n`).toString("base64");
+  const sidecarSignatures = {};
+  const artifactBytesByName = {};
+  for (const asset of [...tinyPin.assets]) {
+    const bytes = bytesById.get(asset.id);
+    artifactBytesByName[asset.name] = bytes;
+    const sig = sign(null, createHash("blake2b512").update(bytes).digest(), privateKey);
+    const block = Buffer.concat([Buffer.from("ED"), keyId, sig]);
+    const comment = "timestamp:1700000000";
+    const global = sign(null, Buffer.concat([sig, Buffer.from(comment)]), privateKey);
+    const text = `untrusted comment: fixture\n${block.toString("base64")}\ntrusted comment: ${comment}\n${global.toString("base64")}\n`;
+    sidecarSignatures[`${asset.name}.sig`] = text;
+    for (const entry of Object.values(validManifest.platforms)) {
+      if (entry.url.endsWith(`/${asset.name}`)) entry.signature = Buffer.from(text).toString("base64");
+    }
+    const id = asset.id + 10;
+    const sigBytes = Buffer.from(text);
+    bytesById.set(id, sigBytes);
+    tinyPin.assets.push({ id, name: `${asset.name}.sig`, size: sigBytes.length, digest: digestOf(sigBytes) });
+  }
+  const manifestBytes = Buffer.from(JSON.stringify(validManifest));
+  bytesById.set(20, manifestBytes);
+  tinyPin.assets.push({ id: 20, name: "latest.json", size: manifestBytes.length, digest: digestOf(manifestBytes) });
   const tinyAssets = tinyPin.assets.map((a) => ({ ...a }));
   const baseReality = goodReality();
   const reality = {
@@ -793,6 +795,9 @@ function makeTinyValidRecoveryFixture() {
     downloaded: tinyPin.assets.map((a) => ({ id: a.id, bytes: bytesById.get(a.id) })),
     manifest: validManifest,
     assetNames: tinyPin.assets.map((a) => a.name),
+    sidecarSignatures,
+    artifactBytesByName,
+    pubkeyBase64,
     activeRuns: [],
     finalRecheck: {
       release: { ...GOOD_RELEASE },
@@ -812,6 +817,12 @@ test("#24: evaluateRecovery fails closed on missing finalRecheck, missing active
   assert.equal(okRes.ok, true, `control should pass, got: ${JSON.stringify(okRes.errors)}`);
   assert.equal(okRes.published, true);
   assert.equal(publishCalls, 1);
+
+  const noCrypto = { ...reality, pubkeyBase64: undefined, requireCryptographicVerification: false };
+  let unsignedCalls = 0;
+  const unsigned = await evaluateRecovery(noCrypto, tinyPin, async () => { unsignedCalls++; });
+  assert.equal(unsigned.ok, false, "recovery must not silently disable signature verification");
+  assert.equal(unsignedCalls, 0);
 
   // Missing finalRecheck MUST fail closed (never skipped!).
   const noRecheck = { ...reality, finalRecheck: undefined };

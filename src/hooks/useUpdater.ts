@@ -73,10 +73,21 @@ export function useUpdater(frontend?: FrontendUpdateDrain): UseUpdaterApi {
   }, [dispose]);
   const drainEpochRef = useRef(0);
   const cancelWaitRef = useRef<(() => void) | null>(null);
-  const reopen = useCallback(async () => {
-    // Reopen the backend before auto-accept can resume on the frontend.
-    await invoke("cancel_update_drain");
-    frontendRef.current?.cancelFrontendDrain();
+  const reopeningRef = useRef<Promise<void> | null>(null);
+  const reopen = useCallback(() => {
+    // Cancellation and the operation's finally block share cleanup. Keep the
+    // operation busy until this finishes so old cleanup cannot reopen a new drain.
+    if (reopeningRef.current) return reopeningRef.current;
+    const pending = Promise.resolve().then(async () => {
+      await invoke("cancel_update_drain");
+      // Reopen the backend before auto-accept can resume on the frontend.
+      frontendRef.current?.cancelFrontendDrain();
+    });
+    reopeningRef.current = pending;
+    void pending.finally(() => {
+      if (reopeningRef.current === pending) reopeningRef.current = null;
+    }).catch(() => {});
+    return pending;
   }, []);
 
   useEffect(() => {
