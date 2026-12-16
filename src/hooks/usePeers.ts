@@ -38,8 +38,10 @@ export function usePeers(settings: AppSettings): UsePeersResult {
   const inFlightRef = useRef<Promise<void> | null>(null);
   const followUpRef = useRef(false);
   const deadlineRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const refreshPeers = useCallback((): Promise<void> => {
-    ++requestSeqRef.current;
+  const refreshPeers = useCallback((supersede = true): Promise<void> => {
+    // A periodic tick requests another poll without invalidating the current
+    // response. Otherwise every response taking 10–15s would be discarded.
+    if (supersede || !inFlightRef.current) ++requestSeqRef.current;
     if (inFlightRef.current) {
       followUpRef.current = true;
       return inFlightRef.current;
@@ -56,7 +58,7 @@ export function usePeers(settings: AppSettings): UsePeersResult {
             }),
           ]);
           if (!mountedRef.current) return;
-          if (seq === requestSeqRef.current && !followUpRef.current) {
+          if (seq === requestSeqRef.current) {
             setPeers(sanitizePeers(result));
             setError(null);
           }
@@ -75,7 +77,7 @@ export function usePeers(settings: AppSettings): UsePeersResult {
   // Poll peers every 10s.
   useEffect(() => {
     refreshPeers();
-    const peerInterval = setInterval(refreshPeers, 10000);
+    const peerInterval = setInterval(() => void refreshPeers(false), 10000);
     return () => clearInterval(peerInterval);
   }, [refreshPeers]);
 

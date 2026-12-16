@@ -576,21 +576,29 @@ async fn plan_same_host_remote_checked(
 
     let probe_name = format!(".tailfiles-selfcheck-{}", new_stage_tag());
     let probe_path = join_remote(&req.dst_dir, &probe_name);
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(cancelled_err().with_destination_changed(false)),
-        res = dst_t.mkdir(&probe_path, 0o700) => {
-            res.map_err(|e| {
-                BrowserError::new(
-                    e.kind,
-                    format!("cannot verify destination folder identity: {e}"),
-                )
-                .with_destination_changed(false)
-            })?;
-        }
+    if cancel.is_cancelled() {
+        return Err(cancelled_err().with_destination_changed(false));
     }
+    // Settle the mutating request before checking cancellation so a successful
+    // remote mkdir cannot be abandoned before its cleanup owner is installed.
+    dst_t.mkdir(&probe_path, 0o700).await.map_err(|e| {
+        BrowserError::new(
+            e.kind,
+            format!("cannot verify destination folder identity: {e}"),
+        )
+        .with_destination_changed(false)
+    })?;
 
     let plan_res: Result<plan::CopyPlan, BrowserError> = async {
+        let probe = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled_err().with_destination_changed(false)),
+            res = dst_t.lstat(&probe_path) => res?,
+        };
+        if !probe.is_some_and(|node| node.is_dir && !node.is_symlink) {
+            return Err(BrowserError::other("cannot verify destination identity probe")
+                .with_destination_changed(false));
+        }
         // Direct same-directory alias check (e.g. /Users/a -> /System/Volumes/Data/Users/a).
         let same_dir_probe = join_remote(&src_real, &probe_name);
         let same_dir_hit = tokio::select! {
@@ -606,7 +614,7 @@ async fn plan_same_host_remote_checked(
                 );
             }
             Ok(None) => {}
-            Err(e) if matches!(e.kind, ErrorKind::Notfound | ErrorKind::Denied) => {}
+            Err(e) if e.kind == ErrorKind::Notfound => {}
             Err(e) => {
                 return Err(BrowserError::new(
                     e.kind,
@@ -660,7 +668,7 @@ async fn plan_same_host_remote_checked(
                         .with_destination_changed(false));
                     }
                     Ok(None) => {}
-                    Err(e) if matches!(e.kind, ErrorKind::Notfound | ErrorKind::Denied) => {}
+                    Err(e) if e.kind == ErrorKind::Notfound => {}
                     Err(e) => {
                         return Err(BrowserError::new(
                             e.kind,
@@ -688,10 +696,14 @@ async fn plan_same_host_remote_checked(
     // failure, planning failure, cancellation, and successful planning).
     if let Err(e) = dst_t.remove_dir(&probe_path).await {
         if e.kind != ErrorKind::Notfound {
-            log::warn!(
-                "browser copy: failed to remove self-check probe '{}': {e}",
-                probe_path
-            );
+            let cleanup = format!("self-check probe cleanup failed; retained '{probe_path}': {e}");
+            return Err(match plan_res {
+                Err(mut primary) => {
+                    primary.message = format!("{} ({cleanup})", primary.message);
+                    primary.with_destination_changed(true)
+                }
+                Ok(_) => BrowserError::new(e.kind, cleanup).with_destination_changed(true),
+            });
         }
     }
     plan_res
@@ -882,6 +894,12 @@ async fn run_copy_single(
     } else if let Err(e) = sink.remove().await {
         log::warn!("browser copy: staging cleanup reported: {e}");
         if let Err(ref mut err) = result {
+            if let Some(rc) = e.agent_rc {
+                err.agent_rc = Some(rc);
+                if crate::browser::agent::is_perl_too_old(&e) {
+                    err.kind = ErrorKind::Unsupported;
+                }
+            }
             // Finding #24: cleanup could not confirm removal of the staging
             // folder inside dst_dir — mark destination_changed and surface the
             // retained-stage warning.
@@ -889,6 +907,8 @@ async fn run_copy_single(
             if !err.message.contains("cleanup") && !err.message.contains("retained") {
                 err.message = format!("{} (staging cleanup incomplete: {})", err.message, e);
             }
+        } else {
+            result = Err(e.with_destination_changed(true));
         }
     }
     result
@@ -945,7 +965,11 @@ async fn stream_place_aggregate(
 
     // ---- 5. Failure aggregation (run_copy, bin/tailfiles:2430-2441) ----
     if !errors.is_empty() {
-        let shown: Vec<&str> = errors.iter().take(3).map(|(n, _)| n.as_str()).collect();
+        let shown: Vec<String> = errors
+            .iter()
+            .take(3)
+            .map(|(n, why)| format!("{n}: {why}"))
+            .collect();
         return Err(BrowserError::new(
             ErrorKind::Other,
             format!(

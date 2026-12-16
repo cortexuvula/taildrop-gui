@@ -739,6 +739,18 @@ describe("U4 transfer pipeline fixes", () => {
     expect(job2?.file).toBe("legacy.iso");
   });
 
+  it("#41: periodic polls cannot starve valid responses slower than the poll interval", async () => {
+    vi.useFakeTimers();
+    invokeMock.mockImplementation((cmd: string) => cmd === "get_tailscale_status"
+      ? new Promise<Peer[]>((resolve) => setTimeout(() => resolve([makePeer({ online: false })]), 11_000))
+      : Promise.resolve(undefined));
+    const { result } = renderHook(() => usePeers(makeSettings({ showOfflineNodes: true })));
+    await act(async () => { await vi.advanceTimersByTimeAsync(22_100); });
+    expect(result.current.peers).toHaveLength(1);
+    expect(result.current.peers[0].online).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
   it("#41: usePeers coalesces overlapping refreshes, enforces deadline, and rejects superseded responses", async () => {
     vi.useFakeTimers();
     const call1 = deferred<Peer[]>();

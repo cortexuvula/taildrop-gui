@@ -137,13 +137,18 @@ struct RawName {
 /// like `EIO` (Finding #18).
 #[inline]
 unsafe fn clear_errno() {
+    set_errno(0);
+}
+
+#[inline]
+unsafe fn set_errno(value: libc::c_int) {
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     {
-        *libc::__error() = 0;
+        *libc::__error() = value;
     }
     #[cfg(target_os = "linux")]
     {
-        *libc::__errno_location() = 0;
+        *libc::__errno_location() = value;
     }
 }
 
@@ -163,6 +168,13 @@ impl Drop for DirGuard {
 /// propagated instead of returning a truncated partial listing, and always
 /// closes the directory stream via `DirGuard`.
 fn names_at(fd: RawFd) -> std::io::Result<Vec<RawName>> {
+    names_at_with(fd, |dir| unsafe { libc::readdir(dir) })
+}
+
+fn names_at_with(
+    fd: RawFd,
+    mut next: impl FnMut(*mut libc::DIR) -> *mut libc::dirent,
+) -> std::io::Result<Vec<RawName>> {
     unsafe {
         libc::lseek(fd, 0, libc::SEEK_SET);
     }
@@ -180,7 +192,7 @@ fn names_at(fd: RawFd) -> std::io::Result<Vec<RawName>> {
     let mut out = Vec::new();
     loop {
         unsafe { clear_errno() };
-        let ent = unsafe { libc::readdir(dir_guard.0) };
+        let ent = next(dir_guard.0);
         if ent.is_null() {
             let e = std::io::Error::last_os_error();
             if e.raw_os_error().unwrap_or(0) != 0 {
@@ -1758,6 +1770,26 @@ mod tests {
         let names = names_at(dir_fd.as_raw_fd()).unwrap();
         let texts: Vec<_> = names.iter().filter_map(|n| n.text.clone()).collect();
         assert_eq!(texts, vec!["alpha.txt", "beta.txt"]);
+
+        // A partial listing followed by EIO must fail rather than treating
+        // the null pointer as EOF. The invalid-fd case never reaches readdir.
+        let mut returned_entry = false;
+        let err = names_at_with(dir_fd.as_raw_fd(), |dir| unsafe {
+            if returned_entry {
+                set_errno(libc::EIO);
+                return std::ptr::null_mut();
+            }
+            let ent = libc::readdir(dir);
+            if !ent.is_null() {
+                let name = CStr::from_ptr((*ent).d_name.as_ptr());
+                returned_entry = name.to_bytes() != b"." && name.to_bytes() != b"..";
+            }
+            ent
+        })
+        .err()
+        .expect("mid-enumeration EIO must not return a partial successful listing");
+        assert!(returned_entry);
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
     }
 
     /// Finding #23: local-to-local copy preserves raw non-UTF-8 symlink target

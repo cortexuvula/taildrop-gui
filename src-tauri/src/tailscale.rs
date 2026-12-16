@@ -1631,9 +1631,13 @@ impl IncomingCoalescer {
         struct Guard<'a> {
             coalescer: &'a IncomingCoalescer,
             key: String,
+            armed: bool,
         }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
                 let mut map = self
                     .coalescer
                     .inflight
@@ -1642,15 +1646,20 @@ impl IncomingCoalescer {
                 map.remove(&self.key);
             }
         }
-        let _guard = Guard {
+        let mut guard = Guard {
             coalescer: self,
             key: key.to_string(),
+            armed: true,
         };
 
         let result = op().await;
         let tx = {
             let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
-            map.remove(key)
+            let tx = map.remove(key);
+            // Another caller may install the next operation as soon as this
+            // lock is released. Our drop guard must not remove its entry.
+            guard.armed = false;
+            tx
         };
         if let Some(tx) = tx {
             let _ = tx.send(result.clone());

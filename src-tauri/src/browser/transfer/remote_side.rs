@@ -6,12 +6,11 @@
 //!     final. The hardlink FAILS if the final name exists (verified in M0 on
 //!     Tailscale SSH, macOS OpenSSH and Windows OpenSSH) — atomic no-replace
 //!     for regular files on the same volume. Then unlink the staged name.
-//!   - extension absent (or dirs/links, which hardlink never covers):
-//!     check-then-rename. NOT race-free — only ever reached behind the
-//!     conflict pre-check + explicit Replace consent, with the TOCTOU
-//!     ceiling documented (report §6.4).
-//!   - posix-rename REPLACES and vanilla rename semantics DIFFER by flavor
-//!     (M0) — neither is used for no-replace placement.
+//!   - keep-mode dirs/links use exclusive mkdir/symlink; regular files fail
+//!     closed without a working hardlink extension.
+//!   - consented replacement uses posix-rename where available, otherwise a
+//!     sibling backup, commit, and rollback transaction. Vanilla rename is
+//!     only used with explicit Replace consent.
 //!   - fsync is never required (Tailscale SSH doesn't advertise it — M0).
 //!
 //! Staging: `.tailfiles-incoming-<16hex>` created with SFTP mkdir (fails if
@@ -561,9 +560,8 @@ impl<'a> RemoteSink<'a> {
         }
     }
 
-    /// Finding #4 (Decision 2A): strictly atomic no-replace placement for
-    /// `replace=false`. Never falls back to vanilla `SSH_FXP_RENAME` after
-    /// `lstat`:
+    /// Finding #4 (Decision 2A): atomic placement into an absent destination.
+    /// Keep-mode never falls back to vanilla `SSH_FXP_RENAME` after `lstat`:
     /// - Regular files: `hardlink@openssh.com` (`EEXIST` atomic) + staged unlink;
     ///   fails closed with `ErrorKind::Unsupported` if hardlink is absent or
     ///   unsupported by the server.
@@ -578,6 +576,7 @@ impl<'a> RemoteSink<'a> {
         dst_path: String,
         staged_is_dir: bool,
         staged_is_symlink: bool,
+        replace_allowed: bool,
         errors: &'s mut Vec<(String, String)>,
         conflicts: &'s mut Vec<String>,
         depth: usize,
@@ -605,6 +604,7 @@ impl<'a> RemoteSink<'a> {
                                 child_dst,
                                 c.is_dir && !c.is_symlink,
                                 c.is_symlink,
+                                replace_allowed,
                                 &mut *errors,
                                 &mut *conflicts,
                                 depth + 1,
@@ -654,6 +654,9 @@ impl<'a> RemoteSink<'a> {
             // Regular file: require atomic hardlink@openssh.com; refuse unsafe
             // keep-mode commits if the server lacks working hardlink support.
             if remote_tier(self.t.has_hardlink()) != RemoteTier::HardlinkNoReplace {
+                if replace_allowed {
+                    return self.place_new_consented_file(&src_path, &dst_path).await;
+                }
                 return Err(BrowserError::unsupported(
                     "the remote server lacks atomic no-replace placement (no Perl agent and no \
                      hardlink@openssh.com support); refusing unsafe keep-mode copy",
@@ -668,6 +671,9 @@ impl<'a> RemoteSink<'a> {
                     }
                 }
                 Err(e) if e.kind == ErrorKind::Unsupported => {
+                    if replace_allowed {
+                        return self.place_new_consented_file(&src_path, &dst_path).await;
+                    }
                     return Err(BrowserError::unsupported(
                         "the remote server advertised hardlink@openssh.com but refused it; \
                          refusing unsafe keep-mode copy",
@@ -686,6 +692,24 @@ impl<'a> RemoteSink<'a> {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// An absent destination needs no backup. Explicit Replace consent allows
+    /// rename on servers without hardlink support; keep-mode never enters here.
+    async fn place_new_consented_file(&mut self, src: &str, dst: &str) -> Result<(), BrowserError> {
+        self.mutated = true;
+        let result = if self.t.has_posix_rename() {
+            match self.t.posix_rename(src, dst).await {
+                Err(e) if e.kind == ErrorKind::Unsupported => self.t.rename(src, dst).await,
+                other => other,
+            }
+        } else {
+            self.t.rename(src, dst).await
+        };
+        result.map_err(|e| {
+            self.retain_stage_for_recovery = true;
+            e.with_destination_changed(true)
         })
     }
 
@@ -727,13 +751,13 @@ impl<'a> RemoteSink<'a> {
         }
 
         // Recoverable backup-rename + commit + rollback transaction.
-        let (parent, base) = match dst_path.rsplit_once('/') {
-            Some(("", b)) => ("/", b),
-            Some((p, b)) => (p, b),
-            None => ("", dst_path),
+        let parent = match dst_path.rsplit_once('/') {
+            Some(("", _)) => "/",
+            Some((p, _)) => p,
+            None => "",
         };
         let backup_tag = crate::browser::transfer::new_stage_tag();
-        let backup_path = join_remote(parent, &format!(".tailfiles-bak-{backup_tag}-{base}"));
+        let backup_path = join_remote(parent, &format!(".tailfiles-bak-{backup_tag}"));
         if let Err(e) = self.t.rename(dst_path, &backup_path).await {
             self.retain_stage_for_recovery = true;
             errors.push((
@@ -881,6 +905,7 @@ impl<'a> RemoteSink<'a> {
                             child_dst,
                             c_is_dir,
                             c.is_symlink,
+                            true,
                             &mut *errors,
                             &mut *conflicts,
                             depth + 1,
@@ -1108,6 +1133,7 @@ impl CopySink for RemoteSink<'_> {
                         dst_path,
                         is_dir,
                         staged.is_symlink,
+                        item_replace,
                         &mut errors,
                         &mut conflicts,
                         0,
@@ -1615,6 +1641,45 @@ mod tests {
             err.message.contains("retained for recovery"),
             "error should report retained stage: {err:?}"
         );
+        assert!(
+            err.message.contains("EXDEV"),
+            "placement failure detail must survive aggregation: {err:?}"
+        );
+
+        // A legal maximum-length basename must not overflow NAME_MAX when
+        // constructing the sibling backup used by a consented replacement.
+        let long_name = "x".repeat(255);
+        std::fs::write(srv_rb.root.join("dst").join(&long_name), b"OLD").unwrap();
+        let mut long_sink =
+            RemoteSink::open(&t_rb, "/dst", &crate::browser::transfer::new_stage_tag())
+                .await
+                .unwrap();
+        long_sink
+            .file_begin(
+                &long_name,
+                &FileMeta {
+                    size: 3,
+                    mode: 0o644,
+                    mtime: 1_700_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        long_sink.file_chunk(b"NEW").await.unwrap();
+        long_sink.file_end(0o644, 1_700_000_000).await.unwrap();
+        let (conflicts, errors) = long_sink
+            .place(std::slice::from_ref(&long_name), true)
+            .await
+            .unwrap();
+        assert!(
+            conflicts.is_empty() && errors.is_empty(),
+            "{conflicts:?} {errors:?}"
+        );
+        long_sink.remove().await.unwrap();
+        assert_eq!(
+            std::fs::read(srv_rb.root.join("dst").join(long_name)).unwrap(),
+            b"NEW"
+        );
         Box::new(t_rb).close().await.unwrap();
 
         // Part C (#4): keep-mode without hardlink fails closed with Unsupported.
@@ -1644,6 +1709,12 @@ mod tests {
             .expect_err("keep-mode without hardlink must fail closed");
         assert_eq!(err3.kind, ErrorKind::Unsupported, "{err3:?}");
         assert!(!srv_nh.root.join("dst/x.txt").exists());
+        let (conflicts, errors) = sink3
+            .place(&["x.txt".into()], true)
+            .await
+            .expect("explicit Replace permits new files without hardlink support");
+        assert!(conflicts.is_empty() && errors.is_empty());
+        assert_eq!(std::fs::read(srv_nh.root.join("dst/x.txt")).unwrap(), b"hi");
         sink3.remove().await.unwrap();
         Box::new(t_nh).close().await.unwrap();
     }
@@ -1888,6 +1959,41 @@ mod tests {
             !sink24.removed,
             "removed must stay false when cleanup failed"
         );
+
+        // A successful placement must still surface a failed final cleanup.
+        std::fs::create_dir_all(srv.root.join("cleanup_src/empty")).unwrap();
+        let cleanup_req = crate::browser::CopyRequest {
+            src_target: "s".into(),
+            src_user: None,
+            src_dir: "/cleanup_src".into(),
+            dst_target: "d".into(),
+            dst_user: None,
+            dst_dir: "/rm_dst".into(),
+            names: vec!["empty".into()],
+            replace: false,
+            replace_names: None,
+        };
+        let cleanup_err = crate::browser::transfer::run_copy(
+            &cleanup_req,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &fail_rm,
+                windows: false,
+            },
+            CancellationToken::new(),
+            noop_emit(),
+        )
+        .await
+        .expect_err("successful placement cannot hide failed cleanup");
+        assert_eq!(cleanup_err.destination_changed, Some(true));
+        assert!(
+            cleanup_err.message.contains("retained staging dir"),
+            "{cleanup_err:?}"
+        );
+        assert!(srv.root.join("rm_dst/empty").is_dir());
 
         // Part E (#25): regular file swapped to an 8-byte symlink before open_read
         // MUST be rejected even though size == 8 matches.

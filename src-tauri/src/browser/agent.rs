@@ -408,8 +408,16 @@ impl AgentSink {
         // Finding #10 & #20: bound prefix write with deadline+cancel, and if
         // the helper exited early (e.g. rc-9 "perl here is too old"), collect
         // its bounded exit status/stderr and clean up before returning Err.
-        if let Err(e) = sink.write_bounded(&prefix).await {
-            let _ = sink.close_stdin().await;
+        if let Err(mut e) = sink.write_bounded(&prefix).await {
+            if let Err(cleanup) = sink.remove().await {
+                if let Some(rc) = cleanup.agent_rc {
+                    e.agent_rc = Some(rc);
+                    if is_perl_too_old(&cleanup) {
+                        e.kind = ErrorKind::Unsupported;
+                    }
+                    e.message = format!("{} ({cleanup})", e.message);
+                }
+            }
             return Err(e);
         }
         Ok(sink)
@@ -683,6 +691,7 @@ impl CopySink for AgentSink {
         let eof_res = self.close_stdin().await;
         if !self.placed {
             match self.ch.wait_exit(CLEANUP_WAIT).await {
+                Some(9) => return Err(self.agent_failure(Some(9))),
                 Some(_) => {}
                 None => {
                     let msg = format!(
@@ -2419,7 +2428,9 @@ mod loopback_tests {
     /// deadlines and captures typed `agent_rc` (including rc-9) on EPIPE writes.
     #[tokio::test]
     async fn u2_f10_f20_agent_sink_deadlines_and_write_epipe_rc9_capture() {
-        struct StallingExecChannel;
+        struct StallingExecChannel {
+            rc: u32,
+        }
         #[async_trait]
         impl ExecChannel for StallingExecChannel {
             async fn write_all(&mut self, _data: &[u8]) -> Result<(), BrowserError> {
@@ -2434,7 +2445,7 @@ mod loopback_tests {
                 Ok(0)
             }
             async fn wait_exit(&mut self, _timeout: Duration) -> Option<u32> {
-                Some(1)
+                Some(self.rc)
             }
             fn stderr_tail(&self) -> String {
                 String::new()
@@ -2557,7 +2568,7 @@ mod loopback_tests {
         // #10: stalled write times out promptly at io_wait.
         let stall_t = CustomExecTransport {
             exts: Default::default(),
-            make: (|| Box::new(StallingExecChannel) as Box<dyn ExecChannel>)
+            make: (|| Box::new(StallingExecChannel { rc: 1 }) as Box<dyn ExecChannel>)
                 as fn() -> Box<dyn ExecChannel>,
         };
         let err_timeout = AgentSink::open_with_timeouts(
@@ -2573,6 +2584,28 @@ mod loopback_tests {
         .err()
         .expect("stalled write must time out");
         assert_eq!(err_timeout.kind, ErrorKind::Unreachable, "{err_timeout:?}");
+
+        let cleanup_rc9_t = CustomExecTransport {
+            exts: Default::default(),
+            make: (|| Box::new(StallingExecChannel { rc: 9 }) as Box<dyn ExecChannel>)
+                as fn() -> Box<dyn ExecChannel>,
+        };
+        let err = AgentSink::open_with_timeouts(
+            &cleanup_rc9_t,
+            "/tmp",
+            "0123456789abcdef",
+            false,
+            CancellationToken::new(),
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+        )
+        .await
+        .err()
+        .expect("timed-out open must collect cleanup status");
+        assert!(
+            is_perl_too_old(&err),
+            "cleanup rc-9 must retain downgrade marker: {err:?}"
+        );
 
         // #20: write EPIPE collects rc-9 so `is_perl_too_old` fires for cache self-heal.
         let rc9_t = CustomExecTransport {

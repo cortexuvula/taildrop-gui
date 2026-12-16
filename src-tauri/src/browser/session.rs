@@ -583,6 +583,13 @@ fn typed_or_recorded<E: std::fmt::Display>(
 /// `none` (tailnet identity) first, then unencrypted key files, then
 /// ssh-agent identities. Password / keyboard-interactive are never attempted.
 pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserError> {
+    connect_with_setup_timeout(params, SFTP_SETUP_TIMEOUT).await
+}
+
+async fn connect_with_setup_timeout(
+    params: ConnectParams,
+    setup_timeout: Duration,
+) -> Result<RusshTransport, BrowserError> {
     let ConnectParams {
         host,
         port,
@@ -744,8 +751,8 @@ pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserErr
     // (raw VERSION probe + main SFTP session), preserve real init/transport
     // error classifications instead of masking them as `subsystem_refused`,
     // and disconnect cleanly on any setup failure or timeout.
-    let setup = tokio::time::timeout(SFTP_SETUP_TIMEOUT, async {
-        let channel = ssh
+    let setup = tokio::time::timeout(setup_timeout, async {
+        let mut channel = ssh
             .channel_open_session()
             .await
             .map_err(|e| typed_or_recorded(&failure, e, "denied: channel open"))?;
@@ -753,6 +760,7 @@ pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserErr
             .request_subsystem(true, "sftp")
             .await
             .map_err(classify_subsystem_err)?;
+        await_channel_confirmation(&mut channel, subsystem_refused(), "SFTP subsystem").await?;
         let raw = RawSftpSession::new(channel.into_stream());
         raw.set_timeout(RAW_TIMEOUT_SECS);
         let version = raw
@@ -771,7 +779,7 @@ pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserErr
             None
         };
 
-        let channel = ssh
+        let mut channel = ssh
             .channel_open_session()
             .await
             .map_err(|e| typed_or_recorded(&failure, e, "denied: channel open"))?;
@@ -779,6 +787,7 @@ pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserErr
             .request_subsystem(true, "sftp")
             .await
             .map_err(classify_subsystem_err)?;
+        await_channel_confirmation(&mut channel, subsystem_refused(), "SFTP subsystem").await?;
         let sftp = SftpSession::new(channel.into_stream())
             .await
             .map_err(|e| classify_sftp_init_err("sftp session init", e))?;
@@ -837,15 +846,11 @@ pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserErr
 /// `Unreachable`.
 fn classify_subsystem_err(e: russh::Error) -> BrowserError {
     match e {
-        russh::Error::Disconnect
-        | russh::Error::HUP
-        | russh::Error::InactivityTimeout
-        | russh::Error::KeepaliveTimeout
-        | russh::Error::IO(_) => BrowserError::new(
+        russh::Error::RequestDenied => subsystem_refused(),
+        _ => BrowserError::new(
             ErrorKind::Unreachable,
             format!("unreachable: SFTP subsystem request interrupted: {e}"),
         ),
-        _ => subsystem_refused(),
     }
 }
 
@@ -879,6 +884,27 @@ fn subsystem_refused() -> BrowserError {
         "denied: the server refused the SFTP subsystem — a shell-only SSH grant does not \
          include SFTP; check the tailnet policy grant (\"sftp\": {}) or sshd_config",
     )
+}
+
+/// russh request methods only enqueue a request. Its actual reply arrives on
+/// the channel and must be included in the caller's setup deadline.
+async fn await_channel_confirmation(
+    channel: &mut russh::Channel<client::Msg>,
+    refused: BrowserError,
+    context: &str,
+) -> Result<(), BrowserError> {
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Success => return Ok(()),
+            ChannelMsg::Failure => return Err(refused),
+            ChannelMsg::Eof | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    Err(BrowserError::new(
+        ErrorKind::Unreachable,
+        format!("unreachable: channel closed before {context} confirmation"),
+    ))
 }
 
 /// Map a russh-sftp client error into the typed taxonomy.
@@ -1225,27 +1251,7 @@ impl SftpTransport for RusshTransport {
         &self,
         cmd: &str,
     ) -> Result<Box<dyn crate::browser::agent::ExecChannel>, BrowserError> {
-        // Finding #26: bound both `channel_open_session` and `exec` so a peer
-        // that answers keepalives but never confirms a session channel cannot
-        // stall probes or the serial copy pump indefinitely.
-        let channel = tokio::time::timeout(EXEC_OPEN_TIMEOUT, async {
-            let channel = self.ssh.channel_open_session().await.map_err(|e| {
-                BrowserError::unsupported(format!("denied: exec channel open: {e}"))
-            })?;
-            channel
-                .exec(true, cmd)
-                .await
-                .map_err(|e| BrowserError::unsupported(format!("denied: exec request: {e}")))?;
-            Ok::<russh::Channel<client::Msg>, BrowserError>(channel)
-        })
-        .await
-        .map_err(|_| {
-            BrowserError::new(
-                ErrorKind::Unreachable,
-                "unreachable: timed out opening remote exec channel",
-            )
-        })??;
-        Ok(Box::new(SshExecChannel::new(channel)))
+        self.open_exec_with_timeout(cmd, EXEC_OPEN_TIMEOUT).await
     }
 
     async fn close(self: Box<Self>) -> Result<(), BrowserError> {
@@ -1258,6 +1264,42 @@ impl SftpTransport for RusshTransport {
             .disconnect(Disconnect::ByApplication, "browser session done", "en")
             .await;
         Ok(())
+    }
+}
+
+impl RusshTransport {
+    async fn open_exec_with_timeout(
+        &self,
+        cmd: &str,
+        timeout: Duration,
+    ) -> Result<Box<dyn crate::browser::agent::ExecChannel>, BrowserError> {
+        // Finding #26: bound both `channel_open_session` and `exec` so a peer
+        // that answers keepalives but never confirms a session channel cannot
+        // stall probes or the serial copy pump indefinitely.
+        let channel = tokio::time::timeout(timeout, async {
+            let mut channel = self.ssh.channel_open_session().await.map_err(|e| {
+                BrowserError::unsupported(format!("denied: exec channel open: {e}"))
+            })?;
+            channel
+                .exec(true, cmd)
+                .await
+                .map_err(|e| BrowserError::unsupported(format!("denied: exec request: {e}")))?;
+            await_channel_confirmation(
+                &mut channel,
+                BrowserError::unsupported("the server refused the remote exec request"),
+                "exec request",
+            )
+            .await?;
+            Ok::<russh::Channel<client::Msg>, BrowserError>(channel)
+        })
+        .await
+        .map_err(|_| {
+            BrowserError::new(
+                ErrorKind::Unreachable,
+                "unreachable: timed out opening remote exec channel",
+            )
+        })??;
+        Ok(Box::new(SshExecChannel::new(channel)))
     }
 }
 
@@ -1775,6 +1817,7 @@ mod exec_status_loopback {
         StderrThenStatus(u32),
         Refuse,
         Silent,
+        NeverConfirm,
     }
 
     struct MinimalSftp;
@@ -1811,7 +1854,7 @@ mod exec_status_loopback {
                 let _ = ch.exit_status(rc).await;
                 let _ = ch.close().await;
             }
-            Seq::Refuse | Seq::Silent => {}
+            Seq::Refuse | Seq::Silent | Seq::NeverConfirm => {}
         }
     }
 
@@ -1888,6 +1931,13 @@ mod exec_status_loopback {
             drop(guard);
             match self.scripts.get(&cmd) {
                 Some(Seq::Refuse) => session.channel_failure(channel_id),
+                Some(Seq::NeverConfirm) => {
+                    self.channels
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(channel_id, ch);
+                    Ok(())
+                }
                 Some(seq) => {
                     session.channel_success(channel_id)?;
                     let seq = seq.clone();
@@ -2075,17 +2125,89 @@ mod exec_status_loopback {
     async fn exec_refusal_is_typed_refusal() {
         let (port, key, dir) = loop_setup(one("s", Seq::Refuse)).await;
         let t = connect_loop(port, key, dir.clone()).await;
-        let mut ch = t.open_exec("s").await.unwrap();
-        let mut b = [0u8; 64];
-        let err = ch.read(&mut b).await.unwrap_err();
+        let err = t
+            .open_exec("s")
+            .await
+            .err()
+            .expect("exec open must observe refusal");
         assert_eq!(err.kind, crate::browser::ErrorKind::Unsupported);
         assert!(err.message.contains("refused the remote exec request"));
+        Box::new(t).close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ------------------------------------------------------------------
     // U3 planned integration tests (#26, #27, #34, #35)
     // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn u3_f26_f34_real_setup_refusal_and_missing_confirmation() {
+        use crate::browser::fake::{temp_root, FakeConfig, FakeServer};
+        let mut cfg = FakeConfig::tailscale(temp_root("oracle-sftp-refusal"));
+        cfg.refuse_sftp = true;
+        let server = FakeServer::start(cfg).await;
+        let trust_dir = temp_root("oracle-sftp-refusal-trust");
+        let err = connect_with_setup_timeout(
+            ConnectParams {
+                host: server.addr.ip().to_string(),
+                port: server.addr.port(),
+                user: "u".into(),
+                flavor: ServerFlavor::TailscaleSsh,
+                trust: Arc::new(TrustStore::new(&trust_dir)),
+                tailscale_host_keys: vec![],
+                key_files: vec![],
+            },
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.kind,
+            ErrorKind::Denied,
+            "observed subsystem Failure must be Denied: {err:?}"
+        );
+        assert!(err.message.contains("refused the SFTP subsystem"));
+        let _ = std::fs::remove_dir_all(trust_dir);
+
+        let mut cfg = FakeConfig::tailscale(temp_root("oracle-sftp-open-stall"));
+        cfg.stall_session_open = true;
+        let server = FakeServer::start(cfg).await;
+        let trust_dir = temp_root("oracle-sftp-stall-trust");
+        let start = std::time::Instant::now();
+        let err = connect_with_setup_timeout(
+            ConnectParams {
+                host: server.addr.ip().to_string(),
+                port: server.addr.port(),
+                user: "u".into(),
+                flavor: ServerFlavor::TailscaleSsh,
+                trust: Arc::new(TrustStore::new(&trust_dir)),
+                tailscale_host_keys: vec![],
+                key_files: vec![],
+            },
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unreachable, "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(trust_dir);
+    }
+
+    #[tokio::test]
+    async fn u3_f26_exec_open_deadline_includes_server_confirmation() {
+        let (port, key, dir) = loop_setup(one("s", Seq::NeverConfirm)).await;
+        let t = connect_loop(port, key, dir.clone()).await;
+        let start = std::time::Instant::now();
+        let err = t
+            .open_exec_with_timeout("s", Duration::from_millis(80))
+            .await
+            .err()
+            .expect("unconfirmed exec must time out during open");
+        assert_eq!(err.kind, ErrorKind::Unreachable, "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// Finding #35: `read_ssh_banner` skips RFC 4253 preliminary informational
     /// lines until a valid `SSH-` identification arrives, and rejects streams

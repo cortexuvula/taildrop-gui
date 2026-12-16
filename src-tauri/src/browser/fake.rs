@@ -157,6 +157,10 @@ pub struct FakeConfig {
     /// ambient developer credentials (real ~/.ssh keys, ssh-agent identities)
     /// the production connect flow would otherwise try.
     pub reject_all_auth: bool,
+    /// Refuse the SFTP subsystem while leaving the SSH channel open.
+    pub refuse_sftp: bool,
+    /// Keep an authenticated session-channel request pending.
+    pub stall_session_open: bool,
 }
 
 impl FakeConfig {
@@ -181,6 +185,8 @@ impl FakeConfig {
             shrink_reads_for: None,
             fail_close: false,
             reject_all_auth: false,
+            refuse_sftp: false,
+            stall_session_open: false,
         }
     }
     /// macOS/Windows OpenSSH-like defaults (M0: refused replacing renames).
@@ -204,6 +210,8 @@ impl FakeConfig {
             shrink_reads_for: None,
             fail_close: false,
             reject_all_auth: false,
+            refuse_sftp: false,
+            stall_session_open: false,
         }
     }
 }
@@ -413,6 +421,9 @@ impl russh::server::Handler for FakeSession {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.cfg.stall_session_open {
+            std::future::pending::<()>().await;
+        }
         self.channels
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -436,7 +447,7 @@ impl russh::server::Handler for FakeSession {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if name == "sftp" {
+        if name == "sftp" && !self.cfg.refuse_sftp {
             let channel = self
                 .channels
                 .lock()
@@ -4173,6 +4184,8 @@ mod tests {
         struct AliasTransport<'a> {
             inner: &'a RusshTransport,
             fail_probe_lstat: bool,
+            missing_probe: bool,
+            fail_probe_remove: bool,
             cancel_on_read_dir: Option<CancellationToken>,
         }
         impl AliasTransport<'_> {
@@ -4214,6 +4227,9 @@ mod tests {
                 &self,
                 p: &str,
             ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                if self.missing_probe && p.contains(".tailfiles-selfcheck-") {
+                    return Ok(None);
+                }
                 if self.fail_probe_lstat && p.contains(".tailfiles-selfcheck-") {
                     return Err(BrowserError::new(
                         ErrorKind::Unreachable,
@@ -4229,6 +4245,12 @@ mod tests {
                 self.inner.remove_file(&Self::map_path(p)).await
             }
             async fn remove_dir(&self, p: &str) -> Result<(), BrowserError> {
+                if self.fail_probe_remove && p.contains(".tailfiles-selfcheck-") {
+                    return Err(BrowserError::new(
+                        ErrorKind::Denied,
+                        "simulated probe cleanup failure",
+                    ));
+                }
                 self.inner.remove_dir(&Self::map_path(p)).await
             }
             async fn rename(&self, f: &str, to: &str) -> Result<(), BrowserError> {
@@ -4314,6 +4336,8 @@ mod tests {
         let at1 = AliasTransport {
             inner: &t,
             fail_probe_lstat: false,
+            missing_probe: false,
+            fail_probe_remove: false,
             cancel_on_read_dir: None,
         };
         let (emit1, _) = collector();
@@ -4340,6 +4364,8 @@ mod tests {
         let at2 = AliasTransport {
             inner: &t,
             fail_probe_lstat: true,
+            missing_probe: false,
+            fail_probe_remove: false,
             cancel_on_read_dir: None,
         };
         let (emit2, _) = collector();
@@ -4385,6 +4411,8 @@ mod tests {
         let at4 = AliasTransport {
             inner: &t,
             fail_probe_lstat: false,
+            missing_probe: false,
+            fail_probe_remove: false,
             cancel_on_read_dir: Some(cancel4.clone()),
         };
         let (emit4, _) = collector();
@@ -4405,6 +4433,38 @@ mod tests {
         .expect_err("cancellation during planning must abort");
         assert!(transfer::is_cancelled(&err_cancel), "{err_cancel:?}");
         assert!(probe_leftovers(&srv.root.join("other_dst")).is_empty());
+
+        for (missing_probe, fail_probe_remove) in [(true, false), (false, true)] {
+            let fault = AliasTransport {
+                inner: &t,
+                fail_probe_lstat: false,
+                missing_probe,
+                fail_probe_remove,
+                cancel_on_read_dir: None,
+            };
+            let (emit, _) = collector();
+            let err = transfer::run_copy(
+                &same_host_req("/real", "/other_dst", &["tree"]),
+                &Side::Remote {
+                    transport: &fault,
+                    windows: false,
+                },
+                &Side::Remote {
+                    transport: &fault,
+                    windows: false,
+                },
+                CancellationToken::new(),
+                emit,
+            )
+            .await
+            .expect_err("missing or unremovable identity probe must abort before staging");
+            assert!(err.message.contains("probe"), "{err:?}");
+            assert!(!srv.root.join("other_dst/tree").exists());
+            assert!(stage_leftovers(&srv.root.join("other_dst")).is_empty());
+            for probe in probe_leftovers(&srv.root.join("other_dst")) {
+                std::fs::remove_dir(srv.root.join("other_dst").join(probe)).unwrap();
+            }
+        }
 
         // Exit path 5: successful same-host copy into unrelated dir + probe cleanup.
         let (emit5, _) = collector();
