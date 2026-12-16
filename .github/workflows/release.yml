@@ -291,7 +291,7 @@ jobs:
           ARTIFACT_PATHS: ${{ steps.build_macos.outputs.artifactPaths || steps.build_windows.outputs.artifactPaths || steps.build_linux.outputs.artifactPaths }}
         run: |
           node --input-type=module -e '
-            import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+            import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
             import { basename, join } from "node:path";
             const raw = process.env.ARTIFACT_PATHS || "[]";
             const paths = JSON.parse(raw);
@@ -303,19 +303,27 @@ jobs:
             const copied = new Set();
             for (const p of paths) {
               if (!existsSync(p)) throw new Error(`Missing built artifact: ${p}`);
+              const stat = statSync(p);
+              if (!stat.isFile()) {
+                console.log(`Skipping non-file artifact entry: ${p}`);
+                continue;
+              }
               const name = basename(p);
               if (!copied.has(name)) {
                 copyFileSync(p, join(outDir, name));
                 copied.add(name);
               }
               const sig = `${p}.sig`;
-              if (existsSync(sig)) {
+              if (existsSync(sig) && statSync(sig).isFile()) {
                 const sigName = `${name}.sig`;
                 if (!copied.has(sigName)) {
                   copyFileSync(sig, join(outDir, sigName));
                   copied.add(sigName);
                 }
               }
+            }
+            if (copied.size === 0) {
+              throw new Error("No regular release artifact files were staged");
             }
             console.log(`Staged ${copied.size} file(s):`, [...copied].sort().join(", "));
           '
