@@ -1290,7 +1290,7 @@ fn validate_received_length(advertised: u64, written: u64) -> Result<(), String>
 /// Wired into the Linux socket download path; also compiled and unit-tested
 /// on macOS so the framing logic is exercised on every Unix CI target.
 #[cfg(unix)]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 async fn read_http_download_async<R, W>(reader: &mut R, writer: &mut W) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,

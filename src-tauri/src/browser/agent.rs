@@ -342,7 +342,7 @@ impl AgentSink {
     /// verb. `replace` is baked into the prefix ("replace"/"keep") exactly
     /// like the plugin's recv framing; `run_copy` passes the same
     /// `req.replace` here and to `place`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     pub async fn open(
         t: &dyn SftpTransport,
         dst_dir: &str,

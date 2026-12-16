@@ -100,6 +100,7 @@ pub trait CopySink: Send {
     /// Sinks backed by raw-byte POSIX APIs override this; UTF-8 transports
     /// default to validating UTF-8 and returning `Ok(false)` (skip+count)
     /// rather than silently mangling bytes with `U+FFFD`.
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn symlink_bytes(&mut self, rel: &str, target: &[u8]) -> Result<bool, BrowserError> {
         match std::str::from_utf8(target) {
             Ok(s) => self.symlink(rel, s).await,
