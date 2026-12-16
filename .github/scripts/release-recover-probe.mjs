@@ -425,7 +425,7 @@ const pin = JSON.parse(readFileSync(PIN_PATH, "utf8"));
     };
     const context = { repo: { owner: "cortexuvula", repo: "taildrop-gui" }, runId: 999 };
     const callLog = [];
-    const github = {
+    const makeGithub = ({ assets, activeRunsByWorkflow = {} }) => ({
       rest: {
         actions: {
           listWorkflowRuns: async params => {
@@ -433,28 +433,43 @@ const pin = JSON.parse(readFileSync(PIN_PATH, "utf8"));
             if (!["release-recover.yml", "release.yml"].includes(params.workflow_id)) {
               throw new Error(`404: display name "${params.workflow_id}" is not a valid workflow_id`);
             }
-            return { data: { workflow_runs: [] } };
+            if (!params.status || params.per_page !== 100) {
+              throw new Error(`Expected server-side status filter with per_page=100, got ${JSON.stringify(params)}`);
+            }
+            const runs = (activeRunsByWorkflow[params.workflow_id] || []).filter(
+              (r) => r.status === params.status,
+            );
+            return { data: { workflow_runs: runs } };
           },
         },
         repos: {
           getRelease: async ({ release_id }) => ({
             data: { id: release_id, tag_name: pin.tagName, draft: true, published_at: null, prerelease: false, target_commitish: "master" },
           }),
-          listReleaseAssets: async () => ({ data: [] }),
+          listReleaseAssets: async () => ({ data: assets }),
         },
         git: {
           getRef: async () => ({ data: { object: { sha: pin.tagObjectSha } } }),
           getTag: async () => ({ data: { object: { sha: pin.peeledSha } } }),
         },
       },
-    };
+    });
 
-    // Wrap in try/catch because setFailed throws
-    try {
-      await new AsyncFunction("github", "context", "core", scriptBody)(github, context, core);
-    } catch (_) {
-      // Expected: the recheck will fail because release is still draft and has no published_at
-      // That's OK — we're checking the workflow_id, not the full validation
+    // Happy-path Phase 9 run with the complete pinned 14-asset fixture: MUST
+    // complete with zero exceptions AND zero collected failures (Finding #25).
+    const fullPinnedAssets = pin.assets.map((a) => ({
+      id: a.id,
+      name: a.name,
+      size: a.size,
+      digest: a.digest,
+    }));
+    await new AsyncFunction("github", "context", "core", scriptBody)(
+      makeGithub({ assets: fullPinnedAssets }),
+      context,
+      core,
+    );
+    if (failures.length > 0) {
+      fail(`Phase9 happy-path probe produced unexpected failures: ${failures.join("; ")}`);
     }
 
     const calledIds = callLog.map(c => c.workflow_id);
@@ -467,7 +482,32 @@ const pin = JSON.parse(readFileSync(PIN_PATH, "utf8"));
     if (!calledIds.includes("release.yml")) {
       fail("Phase9 did not call listWorkflowRuns for release.yml");
     }
-    console.log("   ✓ Phase9 uses release-recover.yml + release.yml (filename-based, no display name)");
+
+    // Separate intentional-refusal fixture: missing assets + active competitor
+    // MUST populate specific failure messages (Finding #25).
+    const refusalFailures = [];
+    const refusalCore = {
+      setFailed: m => { refusalFailures.push(m); },
+      info: () => {},
+      setOutput: () => {},
+    };
+    await new AsyncFunction("github", "context", "core", scriptBody)(
+      makeGithub({
+        assets: [],
+        activeRunsByWorkflow: {
+          "release.yml": [{ id: 1234, status: "in_progress", name: "Release" }],
+        },
+      }),
+      context,
+      refusalCore,
+    );
+    if (!refusalFailures.some((m) => m.includes("Active competing run #1234"))) {
+      fail(`Phase9 refusal probe missed active competitor failure: ${refusalFailures.join("; ")}`);
+    }
+    if (!refusalFailures.some((m) => m.includes("Asset count 0 !== expected 14"))) {
+      fail(`Phase9 refusal probe missed empty-asset failure: ${refusalFailures.join("; ")}`);
+    }
+    console.log("   ✓ Phase9 happy-path (0 failures) and refusal probes verified with server-side status filters");
   } catch (e) {
     fail(`Phase9 probe failed: ${e.message}`);
   }

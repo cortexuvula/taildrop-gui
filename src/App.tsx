@@ -15,17 +15,6 @@ import "./App.css";
 
 function App() {
   const toast = useToast();
-  const updater = useUpdater();
-  const updateToastId = useRef<string | null>(null);
-  const [manualCheckCount, setManualCheckCount] = useState(0);
-  const checkUpdates = useCallback(async () => {
-    const result = await updater.check();
-    // A fast check can settle back to the same status in one React batch.
-    // Explicit checks must still restore a notification the user dismissed.
-    setManualCheckCount((count) => count + 1);
-    return result;
-  }, [updater.check]);
-
   const onSendError = useCallback(
     (info: SendErrorInfoLike) => {
       // [DEBUG-TOAST] link 2: did App's onSendError callback actually run?
@@ -39,10 +28,65 @@ function App() {
     [toast],
   );
 
+  const {
+    peers,
+    visiblePeers,
+    incomingFiles,
+    transfers,
+    settings,
+    loading,
+    error,
+    sendFile,
+    acceptFile,
+    updateSettings,
+    saveDirError,
+    pollError,
+    incomingBridgeRef,
+    beginFrontendDrain: drainTransfers,
+    cancelFrontendDrain: resumeTransfers,
+    flushTransferPersistence,
+  } = useTailscale({ onSendError });
+
+  // TD-05: durable receipt state — events + replay + recovery actions
+  const {
+    beginFrontendDrain: drainReceipts,
+    cancelFrontendDrain: resumeReceipts,
+    receipts,
+    stagingDirs,
+    stagingOps,
+    stagingOpErrors,
+    recoverStaging,
+    discardStaging,
+    clearStagingOpError,
+    retryInbox,
+    showInFolder,
+  } = useReceipts({ settings, incomingBridgeRef });
+
+  const beginFrontendDrain = useCallback(async () => {
+    await Promise.all([drainTransfers(), drainReceipts()]);
+  }, [drainTransfers, drainReceipts]);
+  const cancelFrontendDrain = useCallback(() => {
+    resumeTransfers();
+    resumeReceipts();
+  }, [resumeTransfers, resumeReceipts]);
+  const updater = useUpdater({ beginFrontendDrain, cancelFrontendDrain, flushTransferPersistence });
+  const updateToastId = useRef<string | null>(null);
+  const [manualCheckCount, setManualCheckCount] = useState(0);
+  const checkUpdates = useCallback(async () => {
+    const result = await updater.check();
+    // A fast check can settle back to the same status in one React batch.
+    // Explicit checks must still restore a notification the user dismissed.
+    setManualCheckCount((count) => count + 1);
+    return result;
+  }, [updater.check]);
+
+  const previousUpdateStatus = useRef(updater.status);
   // Drive a single persistent toast through the update lifecycle:
   // available → downloading → ready, retaining a retry on failed operations.
   useEffect(() => {
     const id = updateToastId.current;
+    const entering = previousUpdateStatus.current !== updater.status;
+    previousUpdateStatus.current = updater.status;
     const upsert = (title: string, message: string, action?: ToastAction) => {
       if (id) {
         toast.update(id, { title, message, action });
@@ -64,11 +108,17 @@ function App() {
         { label: "Download & Install", onClick: () => void updater.download() },
       );
     } else if (updater.status === "downloading") {
-      toast.update(id, {
-        title: "Downloading update…",
-        message: `${updater.progress ?? 0}%`,
-        action: undefined,
-      });
+      const message = updater.progress === undefined ? "Downloading update…" : `${updater.progress}%`;
+      if (entering) upsert("Downloading update…", message);
+      else toast.update(id, { title: "Downloading update…", message, action: undefined });
+    } else if (updater.status === "draining") {
+      upsert("Waiting for transfers…", updater.activeCount === undefined
+        ? "Finishing accepted transfers before updating." : `${updater.activeCount} active operations remaining.`,
+        { label: "Cancel update", onClick: () => void updater.cancelDrain() });
+    } else if (updater.status === "downloaded") {
+      upsert("Update downloaded", "Ready to install.", { label: "Install update", onClick: () => void updater.apply() });
+    } else if (updater.status === "applying" || updater.status === "relaunching") {
+      upsert(updater.status === "applying" ? "Installing update…" : "Relaunching TailDrop…", "Please wait.");
     } else if (updater.status === "ready") {
       upsert(
         `Update ready — ${updater.version}`,
@@ -76,11 +126,13 @@ function App() {
         { label: "Relaunch now", onClick: () => void updater.install() },
       );
     } else if (updater.status === "error" &&
-               (id || updater.errorStep === "download" || updater.errorStep === "install")) {
-      const retry = updater.errorStep === "install" ? updater.install
+               (id || updater.errorStep === "download" || updater.errorStep === "apply" || updater.errorStep === "relaunch")) {
+      const retry = updater.errorStep === "relaunch" ? updater.install
+        : updater.errorStep === "apply" ? updater.apply
         : updater.errorStep === "download" ? updater.download : checkUpdates;
       upsert(
-        updater.errorStep === "install" ? "Couldn't relaunch TailDrop"
+        updater.errorStep === "relaunch" ? "Couldn't relaunch TailDrop"
+          : updater.errorStep === "apply" ? "Couldn't install update"
           : updater.errorStep === "download" ? "Couldn't download update" : "Couldn't check for updates",
         updater.error ?? "Please try again.",
         { label: "Retry", onClick: () => void retry() },
@@ -92,36 +144,7 @@ function App() {
       }
     }
   }, [updater.status, updater.progress, updater.version, updater.error, updater.errorStep,
-      checkUpdates, manualCheckCount, updater.download, updater.install, toast]);
-
-  const {
-    peers,
-    visiblePeers,
-    incomingFiles,
-    transfers,
-    settings,
-    loading,
-    error,
-    sendFile,
-    acceptFile,
-    updateSettings,
-    saveDirError,
-    pollError,
-    incomingBridgeRef,
-  } = useTailscale({ onSendError });
-
-  // TD-05: durable receipt state — events + replay + recovery actions
-  const {
-    receipts,
-    stagingDirs,
-    stagingOps,
-    stagingOpErrors,
-    recoverStaging,
-    discardStaging,
-    clearStagingOpError,
-    retryInbox,
-    showInFolder,
-  } = useReceipts({ settings, incomingBridgeRef });
+      checkUpdates, manualCheckCount, updater.download, updater.install, updater.apply, updater.cancelDrain, updater.activeCount, toast]);
 
   // Mount-time diagnostic: one summary log (not per-render noise).
   // Intentionally empty deps — we only want this on first mount.

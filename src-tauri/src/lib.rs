@@ -3,9 +3,167 @@ mod debug_log;
 mod receipts;
 mod tailscale;
 
-use std::sync::RwLock;
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use tauri::{Emitter, Manager};
+
+/// Snapshot emitted via `update-drain-status` and returned by
+/// `get_update_drain_status` so the frontend can show live active work count
+/// while draining before applying an update or relaunching (Finding #3).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDrainStatus {
+    pub draining: bool,
+    pub active_count: usize,
+}
+
+const UPDATE_DRAIN_STATUS_EVENT: &str = "update-drain-status";
+const UPDATE_DRAIN_REFUSED_MSG: &str =
+    "App update in progress — wait for update or cancel before starting new transfers";
+
+#[derive(Default)]
+struct DrainGateState {
+    draining: bool,
+    drain_gen: u64,
+    active: usize,
+}
+
+/// Process-wide admission & drain gate for update installation / relaunch
+/// (Finding #3). Every transfer, receive, staging recovery/discard, and browser
+/// copy/mutation entry point acquires a [`DrainPermit`] before mutating state
+/// or starting work. `begin_drain` closes admission and awaits `active == 0`
+/// (with cancellation via `cancel_drain`).
+pub struct UpdateDrainGate {
+    state: Mutex<DrainGateState>,
+    notify: tokio::sync::Notify,
+}
+
+/// RAII permit representing one in-flight backend operation or queued/running
+/// browser copy job. Dropping it unconditionally decrements `active` and wakes
+/// any waiting update drain.
+pub struct DrainPermit {
+    gate: Arc<UpdateDrainGate>,
+}
+
+impl Drop for DrainPermit {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active = st.active.saturating_sub(1);
+        drop(st);
+        self.gate.notify.notify_waiters();
+    }
+}
+
+impl UpdateDrainGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(DrainGateState::default()),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub fn try_admit(self: &Arc<Self>) -> Result<DrainPermit, String> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.draining {
+            return Err(UPDATE_DRAIN_REFUSED_MSG.to_string());
+        }
+        st.active = st.active.saturating_add(1);
+        Ok(DrainPermit {
+            gate: Arc::clone(self),
+        })
+    }
+
+    pub fn status(&self) -> UpdateDrainStatus {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        UpdateDrainStatus {
+            draining: st.draining,
+            active_count: st.active,
+        }
+    }
+
+    /// Close admission for new work and wait until all active permits drop to 0.
+    /// Returns `true` when drained cleanly (`draining` remains `true` so no new
+    /// work starts before `update.install()` / `relaunch()`), or `false` if
+    /// cancelled/superseded by [`Self::cancel_drain`].
+    pub async fn begin_drain(&self, mut on_progress: impl FnMut(UpdateDrainStatus)) -> bool {
+        let (my_gen, mut last_active) = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.draining = true;
+            st.drain_gen = st.drain_gen.wrapping_add(1);
+            let gen = st.drain_gen;
+            let active = st.active;
+            (gen, active)
+        };
+        on_progress(UpdateDrainStatus {
+            draining: true,
+            active_count: last_active,
+        });
+        loop {
+            let notified = self.notify.notified();
+            let active = {
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if !st.draining || st.drain_gen != my_gen {
+                    return false;
+                }
+                st.active
+            };
+            if active != last_active {
+                last_active = active;
+                on_progress(UpdateDrainStatus {
+                    draining: true,
+                    active_count: active,
+                });
+            }
+            if active == 0 {
+                return true;
+            }
+            notified.await;
+        }
+    }
+
+    /// Cancel an active or completed drain and re-open admission for new work.
+    pub fn cancel_drain(&self) -> UpdateDrainStatus {
+        let status = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.draining = false;
+            st.drain_gen = st.drain_gen.wrapping_add(1);
+            UpdateDrainStatus {
+                draining: false,
+                active_count: st.active,
+            }
+        };
+        self.notify.notify_waiters();
+        status
+    }
+}
+
+static UPDATE_DRAIN_GATE: LazyLock<Arc<UpdateDrainGate>> = LazyLock::new(UpdateDrainGate::new);
+
+pub(crate) fn update_drain_gate() -> &'static Arc<UpdateDrainGate> {
+    &UPDATE_DRAIN_GATE
+}
+
+#[tauri::command]
+async fn begin_update_drain(app: tauri::AppHandle) -> Result<bool, String> {
+    let drained = update_drain_gate()
+        .begin_drain(|status| {
+            let _ = app.emit(UPDATE_DRAIN_STATUS_EVENT, &status);
+        })
+        .await;
+    Ok(drained)
+}
+
+#[tauri::command]
+fn cancel_update_drain(app: tauri::AppHandle) -> UpdateDrainStatus {
+    let status = update_drain_gate().cancel_drain();
+    let _ = app.emit(UPDATE_DRAIN_STATUS_EVENT, &status);
+    status
+}
+
+#[tauri::command]
+fn get_update_drain_status() -> UpdateDrainStatus {
+    update_drain_gate().status()
+}
 
 /// Shared receive settings: written by the `set_receive_settings` IPC
 /// command, read by the background receive task on every iteration.
@@ -73,6 +231,7 @@ async fn send_file(
     file_path: String,
     transfer_id: String,
 ) -> Result<String, String> {
+    let _drain_permit = update_drain_gate().try_admit()?;
     // SIMULATED PROGRESS — documented contract: neither the Tailscale
     // localapi nor the CLI reports byte-level progress for Taildrop sends,
     // so these milestone events (10/30/60/90 on a timer, then 100 on
@@ -131,6 +290,7 @@ async fn require_valid_save_dir(
 
 #[tauri::command]
 async fn get_incoming_files(save_dir: String) -> Result<Vec<tailscale::IncomingFile>, String> {
+    let _drain_permit = update_drain_gate().try_admit()?;
     let dir = require_valid_save_dir(&save_dir, None).await?;
     tailscale::fetch_incoming_files(&dir).await
 }
@@ -141,6 +301,7 @@ async fn accept_file(
     save_dir: String,
     receive_id: Option<String>,
 ) -> Result<String, String> {
+    let _drain_permit = update_drain_gate().try_admit()?;
     let dir = require_valid_save_dir(&save_dir, None).await?;
     tailscale::accept_incoming_file_with_id(&name, &dir, receive_id.as_deref()).await
 }
@@ -562,6 +723,7 @@ fn recover_staging_files_blocking(
 #[tauri::command]
 async fn recover_staging_files(path: String) -> Result<Vec<String>, String> {
     let staging = receipts::validate_staging_path(&path)?;
+    let _drain_permit = update_drain_gate().try_admit()?;
     let (raw_save_dir, cached_err) = {
         let app = APP_HANDLE.lock().unwrap_or_else(|p| p.into_inner()).clone();
         app.map(|app| {
@@ -595,6 +757,7 @@ fn discard_staging_dir_blocking(path: &str) -> Result<(), String> {
 /// discard_staging_dir — user action only, never automatic).
 #[tauri::command]
 async fn discard_staging_dir(path: String) -> Result<(), String> {
+    let _drain_permit = update_drain_gate().try_admit()?;
     tokio::task::spawn_blocking(move || discard_staging_dir_blocking(&path))
         .await
         .map_err(|e| format!("Failed to discard staging dir: {}", e))?
@@ -677,6 +840,14 @@ async fn receive_loop(app: tauri::AppHandle) {
         while !RECEIVE_READY.load(std::sync::atomic::Ordering::Acquire) {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        // Finding #3: pause destructive background receives while an update
+        // drain is active, and hold a permit across each poll tick so
+        // `begin_update_drain` awaits any in-flight CLI/socket download.
+        let Ok(_drain_permit) = update_drain_gate().try_admit() else {
+            tokio::time::sleep(RECEIVE_ACTIVE_INTERVAL).await;
+            continue;
+        };
+
         let (save_dir, validation_error) = {
             let settings = app.state::<SharedReceiveSettings>();
             let settings = settings
@@ -1094,7 +1265,10 @@ pub fn run() {
                 .app_config_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("taildrop-gui"));
             let browser_state =
-                std::sync::Arc::new(browser::commands::BrowserState::new(config_dir));
+                std::sync::Arc::new(browser::commands::BrowserState::new_with_drain_gate(
+                    config_dir,
+                    Arc::clone(update_drain_gate()),
+                ));
             browser_state.start_pump(app.handle().clone());
             app.manage(browser_state);
             // TD-05: global handle for commands reading shared state outside
@@ -1128,6 +1302,9 @@ pub fn run() {
             discard_staging_dir,
             staging_recovery_scan,
             show_in_folder,
+            begin_update_drain,
+            cancel_update_drain,
+            get_update_drain_status,
             get_debug_logs,
             get_env_info,
             browser::commands::browser_peers,
@@ -3019,5 +3196,165 @@ mod tests {
             .await
             .is_ok());
         let _ = std::fs::remove_dir_all(&valid_dir);
+    }
+
+    /// Update-pipeline U1 (#1, #2, #7, #8): verify Cargo.lock pins
+    /// `tauri-plugin-updater >= 2.14.1` so the macOS rollback, Linux AppImage
+    /// guard/fallback, and Windows ShellExecuteW fixes are locked in.
+    #[test]
+    fn u1_updater_crate_locked_to_fixed_release() {
+        let lock = include_str!("../Cargo.lock");
+        let needle = "name = \"tauri-plugin-updater\"\nversion = \"";
+        let start = lock
+            .find(needle)
+            .expect("tauri-plugin-updater must appear in Cargo.lock")
+            + needle.len();
+        let end = lock[start..]
+            .find('"')
+            .expect("closing quote for tauri-plugin-updater version");
+        let ver = &lock[start..start + end];
+        let parts: Vec<u32> = ver
+            .split('.')
+            .map(|p| p.parse::<u32>().expect("numeric semver component"))
+            .collect();
+        assert!(
+            parts.len() >= 3 && (parts[0], parts[1], parts[2]) >= (2, 14, 1),
+            "tauri-plugin-updater must be >= 2.14.1, found {ver}"
+        );
+    }
+
+    /// Update-pipeline U1 (#3 backend): UpdateDrainGate stops admitting new
+    /// transfers/staging/browser work once draining starts, awaits all active
+    /// permits (including browser queued-job permits), releases permits on
+    /// panic/error drops, and re-opens admission on cancel_drain.
+    #[tokio::test]
+    async fn u1_f3_update_drain_gate_blocks_new_work_awaits_active_and_reopens_on_cancel() {
+        let gate = UpdateDrainGate::new();
+        let cfg_dir =
+            std::env::temp_dir().join(format!("taildrop-u1-drain-{}", timestamp_probe_tag()));
+        let browser_state = browser::commands::BrowserState::new_with_drain_gate(
+            cfg_dir.clone(),
+            Arc::clone(&gate),
+        );
+
+        // Admit a Taildrop transfer, a staging recovery op, and a queued browser copy job.
+        let p_send = gate.try_admit().expect("send admitted before drain");
+        let p_staging = gate.try_admit().expect("staging admitted before drain");
+        let p_job = browser_state
+            .drain
+            .try_admit()
+            .expect("browser copy admitted before drain");
+        browser_state.store_job_permit(42, p_job);
+        assert_eq!(
+            gate.status(),
+            UpdateDrainStatus {
+                draining: false,
+                active_count: 3
+            }
+        );
+
+        // Start drain in background; it must close admission immediately and wait.
+        let gate_bg = Arc::clone(&gate);
+        let progress = Arc::new(Mutex::new(Vec::<UpdateDrainStatus>::new()));
+        let progress_bg = Arc::clone(&progress);
+        let drain_task = tokio::spawn(async move {
+            gate_bg
+                .begin_drain(|st| {
+                    progress_bg.lock().unwrap().push(st);
+                })
+                .await
+        });
+
+        // Wait until gate enters draining state.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !gate.status().draining {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drain must enter draining state promptly");
+
+        // While draining, ALL new admissions (Taildrop & BrowserState) are refused.
+        assert!(
+            gate.try_admit().is_err(),
+            "new Taildrop work must be refused"
+        );
+        assert!(
+            browser_state.drain.try_admit().is_err(),
+            "new browser mutation must be refused"
+        );
+        assert!(
+            !drain_task.is_finished(),
+            "drain must wait for active permits"
+        );
+
+        // Release permits one by one (including browser job permit & a panic drop).
+        drop(p_send);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = p_staging;
+            panic!("simulated panic while holding drain permit");
+        }));
+        assert_eq!(gate.status().active_count, 1);
+        assert!(
+            !drain_task.is_finished(),
+            "must still wait for queued browser job"
+        );
+
+        drop(browser_state.take_job_permit(42));
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(2), drain_task)
+            .await
+            .expect("drain must resolve once all permits drop")
+            .unwrap();
+        assert!(drained, "drain returns true when active reaches 0");
+        assert_eq!(
+            gate.status(),
+            UpdateDrainStatus {
+                draining: true,
+                active_count: 0
+            },
+            "gate stays closed after drain so no new work slips in before install/relaunch"
+        );
+        assert!(gate.try_admit().is_err());
+        let seen = progress.lock().unwrap().clone();
+        assert!(
+            seen.first().map(|s| s.active_count) == Some(3)
+                && seen.last().map(|s| s.active_count) == Some(0),
+            "progress callbacks must observe 3 -> ... -> 0, got {seen:?}"
+        );
+
+        // Cancel re-opens admission cleanly.
+        let reopened = gate.cancel_drain();
+        assert_eq!(
+            reopened,
+            UpdateDrainStatus {
+                draining: false,
+                active_count: 0
+            }
+        );
+        let p_after = gate
+            .try_admit()
+            .expect("admission must reopen after cancel_drain");
+
+        // Cancelling an IN-PROGRESS drain returns false and re-opens admission.
+        let gate_bg2 = Arc::clone(&gate);
+        let drain_task2 = tokio::spawn(async move { gate_bg2.begin_drain(|_| {}).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !gate.status().draining {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let cancelled_status = gate.cancel_drain();
+        assert!(!cancelled_status.draining);
+        assert_eq!(cancelled_status.active_count, 1);
+        let drained2 = tokio::time::timeout(std::time::Duration::from_secs(2), drain_task2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!drained2, "cancelled drain must return false");
+        drop(p_after);
+        assert_eq!(gate.status().active_count, 0);
+        let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }

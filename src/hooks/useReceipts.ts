@@ -26,6 +26,8 @@ export interface UseReceiptsOptions {
 
 export interface UseReceiptsResult {
   receipts: TransferReceipt[];
+  beginFrontendDrain: () => Promise<void>;
+  cancelFrontendDrain: () => void;
   stagingDirs: StagingRecoveryFoundEvent | null;
   /**
    * TD-UI-06: per-path in-flight recover/discard ops. Owned HERE, not in the
@@ -60,6 +62,8 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
   const [stagingDirs, setStagingDirs] = useState<StagingRecoveryFoundEvent | null>(null);
   const [stagingOps, setStagingOps] = useState<StagingOps>({});
   const [stagingOpErrors, setStagingOpErrors] = useState<StagingOpErrors>({});
+  const drainingRef = useRef(false);
+  const retryInFlightRef = useRef(new Set<Promise<void>>());
   const mountedRef = useRef(true);
   const highestSeqRef = useRef(0);
   // R3 (TAILDROP-TERMINAL-REWORK-1511): serial "generation" for replay
@@ -268,6 +272,7 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
     (path: string, kind: StagingOpKind, run: () => Promise<void>) => {
       const existing = stagingInFlightRef.current.get(path);
       if (existing) return existing; // synchronous guard: one op per path
+      if (drainingRef.current) return Promise.resolve();
 
       const epoch = (stagingOpEpochRef.current.get(path) ?? 0) + 1;
       stagingOpEpochRef.current.set(path, epoch);
@@ -346,19 +351,25 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
     [runStagingOp],
   );
 
-  const retryInbox = useCallback(async (name: string) => {
-    try {
-      // Retry re-invokes accept_file which the backend handles idempotently
-      // via acknowledge_already_received (TD05-A).
-      // Use the configured save directory, not the default Downloads fallback.
-      const run = () => invoke<string>("accept_file", { name, saveDir: settings.saveDirectory });
-      const bridge = incomingBridgeRef?.current;
-      await (bridge ? bridge.runAccept(name, run) : run());
-      await replayReceipts();
-    } catch (e) {
-      logger.error("useReceipts", "retry inbox failed:", toErrorMsg(e));
-      throw e;
-    }
+  const retryInbox = useCallback((name: string) => {
+    if (drainingRef.current) return Promise.resolve();
+    const op = (async () => {
+      try {
+        // Retry re-invokes accept_file which the backend handles idempotently
+        // via acknowledge_already_received (TD05-A).
+        // Use the configured save directory, not the default Downloads fallback.
+        const run = () => invoke<string>("accept_file", { name, saveDir: settings.saveDirectory });
+        const bridge = incomingBridgeRef?.current;
+        await (bridge ? bridge.runAccept(name, run) : run());
+        await replayReceipts();
+      } catch (e) {
+        logger.error("useReceipts", "retry inbox failed:", toErrorMsg(e));
+        throw e;
+      }
+    })();
+    retryInFlightRef.current.add(op);
+    void op.finally(() => retryInFlightRef.current.delete(op)).catch(() => {});
+    return op;
   }, [incomingBridgeRef, replayReceipts, settings.saveDirectory]);
 
   const showInFolder = useCallback(async (path: string) => {
@@ -370,7 +381,13 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
     }
   }, []);
 
+  const beginFrontendDrain = useCallback(async () => {
+    drainingRef.current = true;
+    await Promise.allSettled([...stagingInFlightRef.current.values(), ...retryInFlightRef.current]);
+  }, []);
+  const cancelFrontendDrain = useCallback(() => { drainingRef.current = false; }, []);
   return {
+    beginFrontendDrain, cancelFrontendDrain,
     receipts,
     stagingDirs,
     stagingOps,

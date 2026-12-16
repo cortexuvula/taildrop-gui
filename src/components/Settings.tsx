@@ -166,15 +166,24 @@ export function Settings({
     ? checkResult.error ?? updater.error : updater.error;
   const updateMessage = updateStatus === "checking" ? "Checking for updates…"
     : updateStatus === "available" ? `TailDrop ${updater.version ?? "update"} is available.`
-    : updateStatus === "downloading" ? `Downloading update… ${updater.progress ?? 0}%`
+    : updateStatus === "downloading" ? updater.progress === undefined ? "Downloading update…" : `Downloading update… ${updater.progress}%`
+    : updateStatus === "draining" ? `Waiting for transfers…${updater.activeCount === undefined ? "" : ` ${updater.activeCount} active operations remaining.`}`
+    : updateStatus === "applying" ? "Installing update…"
+    : updateStatus === "relaunching" ? "Relaunching TailDrop…"
+    : updateStatus === "downloaded" ? "Update downloaded. Ready to install."
     : updateStatus === "ready" ? "Update ready. Relaunch to finish installing."
-    : updateStatus === "error" ? `${updater.errorStep === "install" ? "Couldn't relaunch TailDrop"
+    : updateStatus === "error" ? `${updater.errorStep === "relaunch" ? "Couldn't relaunch TailDrop"
+      : updater.errorStep === "apply" ? "Couldn't install update"
       : updater.errorStep === "download" ? "Couldn't download update" : "Couldn't check for updates"}: ${updateError ?? "Please try again."}`
     : checkResult?.status === "idle" ? "You're up to date" : null;
   const handleUpdateAction = () => {
     if (updateStatus === "available" || (updateStatus === "error" && updater.errorStep === "download")) {
       void updater.download();
-    } else if (updateStatus === "ready" || (updateStatus === "error" && updater.errorStep === "install")) {
+    } else if (updateStatus === "draining") {
+      void updater.cancelDrain();
+    } else if (updateStatus === "downloaded" || (updateStatus === "error" && updater.errorStep === "apply")) {
+      void updater.apply();
+    } else if (updateStatus === "ready" || (updateStatus === "error" && updater.errorStep === "relaunch")) {
       void updater.install();
     } else {
       void handleCheckUpdates();
@@ -370,7 +379,7 @@ export function Settings({
             <div className="settings-update-status" role={updateStatus === "error" ? "alert" : "status"}>
               <p className={updateStatus === "error" ? "settings-field-error" : undefined}>{updateMessage}</p>
               {updateStatus === "downloading" && (
-                <progress max={100} value={updater.progress ?? 0} aria-label="Update download progress" />
+                <progress max={100} value={updater.progress} aria-label="Update download progress" />
               )}
             </div>
           )}
@@ -384,14 +393,18 @@ export function Settings({
             className="btn-update"
             onClick={handleUpdateAction}
             disabled={
-              updateStatus === "checking" || updateStatus === "downloading"
+              updateStatus === "checking" || updateStatus === "downloading" || updateStatus === "applying" || updateStatus === "relaunching"
             }
           >
             {updateStatus === "checking"
               ? "Checking…"
               : updateStatus === "downloading"
                 ? "Downloading…"
-                : updateStatus === "available" ? "Download & Install"
+                : updateStatus === "draining" ? "Cancel update"
+                  : updateStatus === "applying" ? "Installing…"
+                  : updateStatus === "relaunching" ? "Relaunching…"
+                  : updateStatus === "downloaded" ? "Install update"
+                  : updateStatus === "available" ? "Download & Install"
                   : updateStatus === "ready" ? "Relaunch now"
                     : updateStatus === "error" ? "Retry" : "Check for updates"}
           </button>

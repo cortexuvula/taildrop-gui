@@ -37,10 +37,10 @@ jobs:
       contents: write
       actions: read
 
-    # Prevent concurrent recovery runs — no cancel-in-progress because
-    # a competing run must be detected and refused, not silently replaced.
+    # Shared repository-wide publication concurrency lock with release.yml
+    # (Finding #16) — never cancel an in-progress release or recovery mutation.
     concurrency:
-      group: recover-v0.15.1
+      group: taildrop-release-publish
       cancel-in-progress: false
 
     outputs:
@@ -429,75 +429,64 @@ jobs:
           "
           echo "download_ok=true" >> $GITHUB_OUTPUT
 
-      # ────────── Phase 7: Run unchanged validator ────────────────────
+      # ────────── Phase 7: Run hardened cryptographic validator ───────
       - name: Phase 7 — Run unchanged validate-updater-manifest
         shell: bash
         env:
           ASSET_NAMES: ${{ steps.assets.outputs.asset_names }}
+          ASSET_META: ${{ steps.assets.outputs.asset_list }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           set -euo pipefail
 
           # Copy latest.json from the downloaded assets.
           cp /tmp/recovery-assets/latest.json /tmp/recovery-latest.json
 
-          # Write asset names for the validator.
-          echo '${{ steps.assets.outputs.asset_names }}' > /tmp/recovery-asset-names.json
+          # Write asset names and full metadata for the validator (env avoids shell interpolation).
+          printf '%s\n' "$ASSET_NAMES" > /tmp/recovery-asset-names.json
+          printf '%s\n' "$ASSET_META" > /tmp/recovery-assets-meta.json
 
-          # Run the EXISTING validator (unchanged).
+          # Run hardened validator (Findings #6 & #21): enforces canonical tag-pinned
+          # URLs (refusing floating /releases/latest/download/) and verifies every
+          # artifact cryptographically against src-tauri/tauri.conf.json's pubkey.
           node .github/scripts/validate-updater-manifest.mjs \
             --manifest /tmp/recovery-latest.json \
             --version v0.15.1 \
-            --assets /tmp/recovery-asset-names.json
+            --tag v0.15.1 \
+            --repo "$REPO_SLUG" \
+            --assets /tmp/recovery-asset-names.json \
+            --assets-meta /tmp/recovery-assets-meta.json \
+            --artifacts-dir /tmp/recovery-assets \
+            --tauri-conf src-tauri/tauri.conf.json
 
       # ────────── Phase 8: Competing run check ────────────────────────
       - name: Phase 8 — Check for active competing runs (fail-closed)
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
-            const { checkCompetitor } = await import(
+            const { checkCompetitor, listActiveCompetitorRuns } = await import(
               `${process.env.GITHUB_WORKSPACE}/.github/scripts/release-recover-core.mjs`
             );
 
-            // List active workflow runs IN THIS WORKFLOW, excluding this run.
-            // Use workflow-specific endpoint to narrow scope.
-            //
-            // GitHub's listWorkflowRuns API accepts the workflow FILENAME
-            // (e.g. "release-recover.yml") or numeric ID, NOT the display
-            // name.  The display name "Recover Existing v0.15.1" returns
-            // HTTP 404.
-            const thisRunId = context.runId;
-            let activeRuns = [];
+            // Query non-completed active statuses server-side (per_page: 100, Finding #26)
+            // instead of paginating the complete completed workflow history. Runs
+            // merely queued/waiting behind the shared taildrop-release-publish lock
+            // do not conflict with this execution (Finding #16).
+            let others;
             try {
-              // Fetch runs for this specific workflow (release-recover.yml) and
-              // for the parent release workflow (release.yml) — both could
-              // interfere with publication.
-              for (const workflowName of ['release-recover.yml', 'release.yml']) {
-                for (let page = 1; ; page++) {
-                  const { data } = await github.rest.actions.listWorkflowRuns({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    workflow_id: workflowName,
-                    per_page: 50,
-                    page,
-                  });
-                  activeRuns.push(...data.workflow_runs.map(r => ({
-                    id: r.id,
-                    status: r.status,
-                    name: r.name || r.display_title || `#${r.id}`,
-                  })));
-                  if (data.workflow_runs.length < 50) break;
-                }
-              }
+              others = await listActiveCompetitorRuns({
+                github,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                thisRunId: context.runId,
+                workflows: ['release-recover.yml', 'release.yml'],
+              });
             } catch (e) {
               core.setFailed(`Failed to list active runs: ${e.message}`);
               return;
             }
 
-            // Exclude self from competitor check.
-            const others = activeRuns.filter(r => r.id !== thisRunId);
-
-            // Delegate to shared core module.
-            const errors = checkCompetitor(others, {});
+            const errors = checkCompetitor(others, {}, { allowLockQueued: true });
 
             if (errors.length > 0) {
               for (const err of errors) core.setFailed(err);
@@ -514,7 +503,7 @@ jobs:
           PIN: ${{ steps.identity.outputs.pin }}
         with:
           script: |
-            const { checkFinalRecheck, checkCompetitor } = await import(
+            const { checkFinalRecheck, checkCompetitor, listActiveCompetitorRuns } = await import(
               `${process.env.GITHUB_WORKSPACE}/.github/scripts/release-recover-core.mjs`
             );
             const pin = JSON.parse(process.env.PIN);
@@ -571,33 +560,26 @@ jobs:
               }
             }
 
-            // Re-check competitors.
-            // Use workflow filenames (not display names) as workflow_id.
-            const thisRunId = context.runId;
-            let activeRuns = [];
+            // Re-check competitors using server-side active status queries (Finding #26).
+            let others;
             try {
-              for (const wf of ['release-recover.yml', 'release.yml']) {
-                for (let page = 1; ; page++) {
-                  const { data } = await github.rest.actions.listWorkflowRuns({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    workflow_id: wf,
-                    per_page: 50,
-                    page,
-                  });
-                  activeRuns.push(...data.workflow_runs.map(r => ({
-                    id: r.id,
-                    status: r.status,
-                    name: r.name || r.display_title || `#${r.id}`,
-                  })));
-                  if (data.workflow_runs.length < 50) break;
-                }
-              }
+              others = await listActiveCompetitorRuns({
+                github,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                thisRunId: context.runId,
+                workflows: ['release-recover.yml', 'release.yml'],
+              });
             } catch (e) {
               errors.push(`Final recheck: could not check competitors: ${e.message}`);
             }
-            const others = activeRuns.filter(r => r.id !== thisRunId);
-            errors.push(...checkCompetitor(others, {}).map(m => `Final recheck: ${m}`));
+            if (others !== undefined) {
+              errors.push(
+                ...checkCompetitor(others, {}, { allowLockQueued: true }).map(
+                  (m) => `Final recheck: ${m}`,
+                ),
+              );
+            }
 
             // Delegate to shared core module for release/tag/asset drift detection.
             if (release && tagRef && tagObj) {
@@ -645,6 +627,7 @@ jobs:
               repo: context.repo.repo,
               release_id: pin.releaseId,
               draft: false,
+              make_latest: 'false',
             });
 
             core.info(`Published: ${data.html_url}`);

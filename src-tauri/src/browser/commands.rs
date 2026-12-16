@@ -583,13 +583,15 @@ pub struct BrowserState {
     pub win_agents: WinAgentCache,
     pub peers: Arc<PeerMetaCache>,
     pub jobs: Arc<JobRegistry>,
+    pub drain: Arc<crate::UpdateDrainGate>,
+    job_permits: Mutex<HashMap<u64, crate::DrainPermit>>,
     pub config_dir: PathBuf,
     queue_tx: mpsc::UnboundedSender<u64>,
     queue_rx: Mutex<Option<mpsc::UnboundedReceiver<u64>>>,
 }
 
 impl BrowserState {
-    pub fn new(config_dir: PathBuf) -> Self {
+    pub fn new_with_drain_gate(config_dir: PathBuf, drain: Arc<crate::UpdateDrainGate>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             ctx: Arc::new(SessionCtx::new(&config_dir)),
@@ -598,10 +600,26 @@ impl BrowserState {
             win_agents: WinAgentCache::default(),
             peers: Arc::new(PeerMetaCache::new()),
             jobs: Arc::new(JobRegistry::new()),
+            drain,
+            job_permits: Mutex::new(HashMap::new()),
             config_dir,
             queue_tx: tx,
             queue_rx: Mutex::new(Some(rx)),
         }
+    }
+
+    pub(crate) fn store_job_permit(&self, id: u64, permit: crate::DrainPermit) {
+        self.job_permits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, permit);
+    }
+
+    pub(crate) fn take_job_permit(&self, id: u64) -> Option<crate::DrainPermit> {
+        self.job_permits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id)
     }
 
     /// Spawn the serial queue pump. Called once from tauri setup; jobs then
@@ -694,6 +712,8 @@ async fn open_side(
 }
 
 async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
+    // Hold the job's UpdateDrainGate permit until this copy settles (Finding #3).
+    let _drain_permit = state.take_job_permit(id);
     let (req, cancel, start_rev) = match state.jobs.begin_or_cancelled(id) {
         Ok(triple) => triple,
         Err(Some(BeginResult::Cancelled { emit, rev })) => {
@@ -1059,11 +1079,16 @@ pub async fn browser_copy(
             "unusable destination host",
         ));
     }
+    let permit = state
+        .drain
+        .try_admit()
+        .map_err(|msg| BrowserError::new(ErrorKind::Other, msg))?;
     let (id, _cancel) = state.jobs.create(job);
-    state
-        .queue_tx
-        .send(id)
-        .map_err(|_| BrowserError::other("the copy queue is not running"))?;
+    state.store_job_permit(id, permit);
+    if state.queue_tx.send(id).is_err() {
+        let _ = state.take_job_permit(id);
+        return Err(BrowserError::other("the copy queue is not running"));
+    }
     Ok(id)
 }
 
@@ -1078,6 +1103,7 @@ pub async fn browser_cancel_copy(
     let outcome = state.jobs.cancel_with_outcome(job_id);
     if outcome.found {
         if outcome.cancelled_queued {
+            let _ = state.take_job_permit(job_id);
             let _ = app.emit(
                 COPY_EVENT,
                 CopyEvent::done_cancelled(job_id).with_rev(outcome.rev),
@@ -1104,6 +1130,10 @@ pub async fn browser_mkdir(
     path: String,
     as_user: Option<String>,
 ) -> Result<(), BrowserError> {
+    let _drain_permit = state
+        .drain
+        .try_admit()
+        .map_err(|msg| BrowserError::new(ErrorKind::Other, msg))?;
     let name = listing_basename(&path)?;
     if let Some(why) = crate::browser::guards::new_name_problem(&name) {
         return Err(BrowserError::new(ErrorKind::Other, why));
@@ -1159,6 +1189,10 @@ pub async fn browser_rename(
     new: String,
     as_user: Option<String>,
 ) -> Result<(), BrowserError> {
+    let _drain_permit = state
+        .drain
+        .try_admit()
+        .map_err(|msg| BrowserError::new(ErrorKind::Other, msg))?;
     let old_name = listing_basename(&old)?;
     let new_name = listing_basename(&new)?;
     if let Some(why) = crate::browser::guards::new_name_problem(&new_name) {
@@ -1293,6 +1327,10 @@ pub async fn browser_delete(
     paths: Vec<String>,
     as_user: Option<String>,
 ) -> Result<DeleteOutcome, BrowserError> {
+    let _drain_permit = state
+        .drain
+        .try_admit()
+        .map_err(|msg| BrowserError::new(ErrorKind::Other, msg))?;
     // No trailing slash: `rm -rf link/` would act on the link's target.
     let paths: Vec<String> = paths
         .iter()

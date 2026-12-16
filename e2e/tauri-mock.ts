@@ -472,6 +472,17 @@ async function handle(cmd: string, args: InvokeArgs): Promise<unknown> {
     }
     case "plugin:app|version":
       return "0.0.0-e2e";
+    case "begin_update_drain":
+      emit("update-drain-status", { draining: true, activeCount: 0 });
+      return true;
+    case "cancel_update_drain":
+    case "get_update_drain_status":
+      return { draining: false, activeCount: 0 };
+    case "plugin:updater|download":
+      return 1;
+    case "plugin:updater|install":
+    case "plugin:resources|close":
+      return null;
     case "plugin:updater|check":
       return null;
     case "plugin:autostart|is_enabled":

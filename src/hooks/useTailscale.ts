@@ -61,7 +61,7 @@ export function useTailscale(options?: UseTailscaleOptions) {
   // returns its own bridge ref.
   const incomingBridgeRef = useRef<IncomingBridge | null>(null);
 
-  const { transfers, setTransfers, sendFile, acceptFile } = useTransfers({
+  const { transfers, setTransfers, sendFile, acceptFile, beginFrontendDrain: drainTransfers, cancelFrontendDrain: resumeTransfers, flushTransferPersistence } = useTransfers({
     settingsRef,
     onSendErrorRef,
     incomingBridgeRef,
@@ -74,7 +74,7 @@ export function useTailscale(options?: UseTailscaleOptions) {
     [],
   );
 
-  const { incomingFiles, bridgeRef, pollError } = useIncomingFiles({
+  const { incomingFiles, bridgeRef, pollError, beginFrontendDrain: drainIncoming, cancelFrontendDrain: resumeIncoming } = useIncomingFiles({
     settings,
     settingsRef,
     hydrated,
@@ -88,7 +88,15 @@ export function useTailscale(options?: UseTailscaleOptions) {
     incomingBridgeRef.current = bridge;
   }, [bridge]);
 
+  const beginFrontendDrain = useCallback(async () => {
+    await Promise.all([drainTransfers(), drainIncoming()]);
+  }, [drainTransfers, drainIncoming]);
+  const cancelFrontendDrain = useCallback(() => {
+    resumeTransfers();
+    resumeIncoming();
+  }, [resumeTransfers, resumeIncoming]);
   return {
+    beginFrontendDrain, cancelFrontendDrain, flushTransferPersistence,
     peers,
     visiblePeers,
     incomingFiles,

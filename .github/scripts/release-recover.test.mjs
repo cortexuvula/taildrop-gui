@@ -747,3 +747,159 @@ test("evaluateRecovery: missing remote SHA — publish never called", async () =
   assert.equal(calls, 0);
   assert.ok(r.errors.some((m) => m.includes("Remote master SHA")), "expected remote SHA error");
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  U4 update-pipeline-fixes: Findings #6, #16, #21, #23, #24, #25, #26
+// ═══════════════════════════════════════════════════════════════════════════════
+
+import { createHash } from "node:crypto";
+import { readFileSync as readFsSync } from "node:fs";
+import { listActiveCompetitorRuns } from "./release-recover-core.mjs";
+
+function makeTinyValidRecoveryFixture() {
+  const bytesById = new Map([
+    [1, Buffer.from("mac-archive")],
+    [2, Buffer.from("linux-appimage")],
+    [3, Buffer.from("win-setup")],
+  ]);
+  const digestOf = (b) => "sha256:" + createHash("sha256").update(b).digest("hex");
+  const tinyPin = {
+    ...PIN,
+    assets: [
+      { id: 1, name: "TailDrop_universal.app.tar.gz", size: bytesById.get(1).length, digest: digestOf(bytesById.get(1)) },
+      { id: 2, name: "TailDrop_0.15.1_amd64.AppImage", size: bytesById.get(2).length, digest: digestOf(bytesById.get(2)) },
+      { id: 3, name: "TailDrop_0.15.1_x64-setup.exe", size: bytesById.get(3).length, digest: digestOf(bytesById.get(3)) },
+    ],
+  };
+  const tagBase = `https://github.com/${PIN.repo}/releases/download/${PIN.tagName}`;
+  const validManifest = {
+    version: "0.15.1",
+    pub_date: "2026-04-01T00:00:00Z",
+    platforms: {
+      "darwin-aarch64": { url: `${tagBase}/TailDrop_universal.app.tar.gz`, signature: "sig-mac" },
+      "darwin-x86_64": { url: `${tagBase}/TailDrop_universal.app.tar.gz`, signature: "sig-mac" },
+      "linux-x86_64": { url: `${tagBase}/TailDrop_0.15.1_amd64.AppImage`, signature: "sig-lin" },
+      "windows-x86_64": { url: `${tagBase}/TailDrop_0.15.1_x64-setup.exe`, signature: "sig-win" },
+    },
+  };
+  const tinyAssets = tinyPin.assets.map((a) => ({ ...a }));
+  const baseReality = goodReality();
+  const reality = {
+    identity: { ...GOOD_IDENTITY, remoteSha: GOOD_IDENTITY.execSha },
+    tag: { ...GOOD_TAG },
+    originalRun: { ...baseReality.originalRun },
+    release: { ...GOOD_RELEASE },
+    assets: tinyAssets,
+    downloaded: tinyPin.assets.map((a) => ({ id: a.id, bytes: bytesById.get(a.id) })),
+    manifest: validManifest,
+    assetNames: tinyPin.assets.map((a) => a.name),
+    activeRuns: [],
+    finalRecheck: {
+      release: { ...GOOD_RELEASE },
+      assets: tinyAssets,
+      tag: { ...GOOD_TAG },
+    },
+  };
+  return { tinyPin, reality };
+}
+
+test("#24: evaluateRecovery fails closed on missing finalRecheck, missing activeRuns, or missing publish callback", async () => {
+  const { tinyPin, reality } = makeTinyValidRecoveryFixture();
+
+  // Control: complete valid fixture calls publish exactly once.
+  let publishCalls = 0;
+  const okRes = await evaluateRecovery(reality, tinyPin, async () => { publishCalls++; });
+  assert.equal(okRes.ok, true, `control should pass, got: ${JSON.stringify(okRes.errors)}`);
+  assert.equal(okRes.published, true);
+  assert.equal(publishCalls, 1);
+
+  // Missing finalRecheck MUST fail closed (never skipped!).
+  const noRecheck = { ...reality, finalRecheck: undefined };
+  let calls2 = 0;
+  const r2 = await evaluateRecovery(noRecheck, tinyPin, async () => { calls2++; });
+  assert.equal(r2.ok, false);
+  assert.equal(r2.published, false);
+  assert.equal(calls2, 0);
+  assert.ok(r2.errors.some((m) => m.includes("Final recheck data not provided")));
+
+  // Missing activeRuns MUST fail closed!
+  const noCompetitors = { ...reality, activeRuns: undefined };
+  let calls3 = 0;
+  const r3 = await evaluateRecovery(noCompetitors, tinyPin, async () => { calls3++; });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.published, false);
+  assert.equal(calls3, 0);
+  assert.ok(r3.errors.some((m) => m.includes("Competitor run list not provided")));
+
+  // Missing publisher MUST NOT report published:true!
+  const r4 = await evaluateRecovery(reality, tinyPin, undefined);
+  assert.equal(r4.ok, false);
+  assert.equal(r4.published, false);
+  assert.ok(r4.errors.some((m) => m.includes("Publish callback not provided")));
+});
+
+test("#6 & #21 recovery: preservation-only checkValidator refuses floating releases/latest/download URLs and requires crypto when configured", async () => {
+  const { tinyPin, reality } = makeTinyValidRecoveryFixture();
+  const floatingManifest = structuredClone(reality.manifest);
+  floatingManifest.platforms["linux-x86_64"].url =
+    `https://github.com/${PIN.repo}/releases/latest/download/TailDrop_0.15.1_amd64.AppImage`;
+
+  const rFloat = await evaluateRecovery({ ...reality, manifest: floatingManifest }, tinyPin, async () => {});
+  assert.equal(rFloat.ok, false);
+  assert.equal(rFloat.published, false);
+  assert.ok(rFloat.errors.some((m) => m.includes("floating")));
+
+  // Crypto verification required when pubkeyBase64 is supplied -> rejects dummy sig!
+  const conf = JSON.parse(readFsSync(new URL("../../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  const rCrypto = await evaluateRecovery(
+    { ...reality, pubkeyBase64: conf.plugins.updater.pubkey, requireCryptographicVerification: true },
+    tinyPin,
+    async () => {},
+  );
+  assert.equal(rCrypto.ok, false);
+  assert.equal(rCrypto.published, false);
+  assert.ok(rCrypto.errors.some((m) => m.includes("missing artifact bytes") || m.includes("signature")));
+});
+
+test("#16 & #26: listActiveCompetitorRuns queries active statuses server-side (per_page: 100) and allowLockQueued tolerates lock-queued runs", async () => {
+  const calls = [];
+  const github = {
+    rest: {
+      actions: {
+        listWorkflowRuns: async (params) => {
+          calls.push(params);
+          if (params.workflow_id === "release.yml" && params.status === "in_progress") {
+            return { data: { workflow_runs: [{ id: 888, status: "in_progress", name: "Release" }] } };
+          }
+          return { data: { workflow_runs: [] } };
+        },
+      },
+    },
+  };
+  const found = await listActiveCompetitorRuns({
+    github,
+    owner: "cortexuvula",
+    repo: "taildrop-gui",
+    thisRunId: 999,
+  });
+  assert.ok(calls.length > 0);
+  assert.ok(calls.every((c) => typeof c.status === "string" && c.per_page === 100));
+  assert.deepEqual(found, [{ id: 888, status: "in_progress", name: "Release" }]);
+
+  // Under shared lock (allowLockQueued: true), queued/waiting runs do not falsely refuse,
+  // while in_progress runs still refuse.
+  assert.deepEqual(
+    checkCompetitor([{ id: 1, name: "next", status: "queued" }, { id: 2, name: "wait", status: "waiting" }], {}, { allowLockQueued: true }),
+    [],
+  );
+  assert.equal(
+    checkCompetitor([{ id: 3, name: "active", status: "in_progress" }], {}, { allowLockQueued: true }).length,
+    1,
+  );
+});
+
+test("#16 & #23 recovery workflow contract: shared concurrency lock and make_latest:false on historical publish", () => {
+  const wf = readFsSync(new URL("../workflows/release-recover.yml", import.meta.url), "utf8");
+  assert.match(wf, /group:\s*taildrop-release-publish/);
+  assert.match(wf, /make_latest:\s*'false'/);
+});

@@ -36,6 +36,10 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
 }));
 
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async () => () => {},
+}));
+
 import { ToastProvider, useToast } from "../ToastProvider";
 import { Settings } from "../Settings";
 import { Sidebar } from "../Sidebar";
@@ -100,7 +104,10 @@ beforeEach(() => {
   mockDialogOpen.mockReset();
   mockInvoke.mockReset();
   mockInvoke.mockImplementation((cmd: string) =>
-    cmd === "get_debug_logs" ? Promise.resolve([]) : Promise.resolve("macos arm64"),
+    cmd === "get_debug_logs" ? Promise.resolve([])
+      : cmd === "begin_update_drain" ? Promise.resolve(true)
+      : cmd === "cancel_update_drain" || cmd === "get_update_drain_status"
+        ? Promise.resolve({ draining: false, activeCount: 0 }) : Promise.resolve("macos arm64"),
   );
   mockIsEnabled.mockResolvedValue(false);
 });
@@ -121,6 +128,8 @@ describe("Settings in-modal updates, structured check errors, Browse & Autostart
       check,
       download,
       install,
+      apply: vi.fn().mockResolvedValue(undefined),
+      cancelDrain: vi.fn().mockResolvedValue(undefined),
       dismiss: vi.fn(),
       ...overrides,
     });
@@ -241,7 +250,9 @@ describe("Settings in-modal updates, structured check errors, Browse & Autostart
     // Available -> download failure records errorStep === "download".
     mockCheckUpdate.mockResolvedValueOnce({
       version: "3.0.0",
-      downloadAndInstall: vi.fn().mockRejectedValueOnce(new Error("403 forbidden")),
+      close: vi.fn().mockResolvedValue(undefined),
+      install: vi.fn().mockResolvedValue(undefined),
+      download: vi.fn().mockRejectedValueOnce(new Error("403 forbidden")),
     });
     await act(async () => {
       res = await latest.check();
@@ -274,6 +285,8 @@ describe("Settings in-modal updates, structured check errors, Browse & Autostart
             check: vi.fn().mockResolvedValue({ status: "idle" }),
             download: vi.fn().mockResolvedValue(undefined),
             install: vi.fn().mockResolvedValue(undefined),
+            apply: vi.fn().mockResolvedValue(undefined),
+            cancelDrain: vi.fn().mockResolvedValue(undefined),
             dismiss: vi.fn(),
           }}
         />

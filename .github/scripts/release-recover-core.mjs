@@ -265,33 +265,103 @@ export function checkAssetBytes(downloaded, pin) {
 
 // ─── Validator integration ────────────────────────────────────────────────────
 
+export const ACTIVE_COMPETITOR_STATUSES = [
+  "in_progress",
+  "queued",
+  "pending",
+  "waiting",
+  "requested",
+];
+
+// Statuses representing actively executing or pending runs (excluding runs
+// merely waiting in the shared repository-wide concurrency queue, Finding #16).
+export const NON_LOCK_QUEUED_STATUSES = [
+  "in_progress",
+  "pending",
+  "requested",
+];
+
+const MAX_ACTIVE_SCAN_PAGES = 10;
+
 /**
- * Validate the downloaded latest.json against the unchanged validator.
- * This function calls the validator core directly (not a subprocess) so it
- * works in both tests and workflow.
- *
- * @param {object}   manifest      parsed latest.json
- * @param {string}   version       release version tag (e.g. "v0.15.1")
- * @param {string[]} assetNames    names of all 14 release assets
- * @param {object}   pin
- * @returns {Promise<string[]>}
+ * Query ONLY non-completed workflow statuses server-side (Finding #26) with
+ * `per_page: 100` so API cost never grows with completed workflow history.
  */
-export async function checkValidator(manifest, version, assetNames, pin) {
+export async function listActiveCompetitorRuns({
+  github,
+  owner,
+  repo,
+  thisRunId,
+  workflows = ["release-recover.yml", "release.yml"],
+  statuses = NON_LOCK_QUEUED_STATUSES,
+}) {
+  const activeRuns = [];
+  const seenIds = new Set();
+  for (const workflow_id of workflows) {
+    for (const status of statuses) {
+      for (let page = 1; page <= MAX_ACTIVE_SCAN_PAGES; page++) {
+        const { data } = await github.rest.actions.listWorkflowRuns({
+          owner,
+          repo,
+          workflow_id,
+          status,
+          per_page: 100,
+          page,
+        });
+        const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+        for (const r of runs) {
+          if (r.id === thisRunId || seenIds.has(r.id)) continue;
+          seenIds.add(r.id);
+          activeRuns.push({
+            id: r.id,
+            status: r.status,
+            name: r.name || r.display_title || `#${r.id}`,
+          });
+        }
+        if (runs.length < 100) break;
+      }
+    }
+  }
+  return activeRuns;
+}
+
+/**
+ * Validate the downloaded latest.json against the hardened validator core
+ * (Findings #6, #20, #21, #22): enforces immutable tag-pinned URLs and
+ * cryptographic minisign verification when pubkey/artifacts are supplied.
+ */
+export async function checkValidator(
+  manifest,
+  version,
+  assetNames,
+  pin,
+  {
+    releaseAssets,
+    sidecarSignatures,
+    artifactBytesByName,
+    pubkeyBase64,
+    requireCryptographicVerification = false,
+  } = {},
+) {
   const e = [];
-  // Import the existing validator.
-  // We use a dynamic path that works whether called from the same dir or
-  // from the repo root.
   const { validateUpdaterManifest } = await import("./updater-manifest-core.mjs");
   const { ok, errors } = validateUpdaterManifest({
     manifest,
     expectedVersion: version,
+    expectedRepo: pin?.repo,
+    expectedTag: pin?.tagName ?? version,
     assetNames,
+    releaseAssets,
+    sidecarSignatures,
+    artifactBytesByName,
+    pubkeyBase64,
+    requireCryptographicVerification,
   });
   if (!ok) {
     for (const err of errors) e.push(`Validator: ${err}`);
   }
   // Check platform coverage matches what this release needs.
-  const platforms = manifest.platforms ?? {};
+  const platforms = manifest?.platforms ?? {};
   for (const plat of pin.requiredPlatforms) {
     if (!platforms[plat])
       e.push(`Validator: missing required platform "${plat}" in manifest`);
@@ -302,18 +372,20 @@ export async function checkValidator(manifest, version, assetNames, pin) {
 // ─── Competitor check ────────────────────────────────────────────────────────
 
 /**
- * Refuse an active competing publication or recovery run.
- * Checks queued, pending, in_progress, waiting, requested — any non-completed
- * status that could conflict with this recovery.
- * @param {Array<{id:number, status:string, name:string}>} activeRuns
- * @param {object} pin
- * @returns {string[]}
+ * Refuse an active competing publication or recovery run (Findings #16 & #24).
+ * Fails closed when `activeRuns` is missing or not an array. When
+ * `allowLockQueued` is true (under the shared repository-wide concurrency lock),
+ * runs merely `queued`/`waiting` on the same serialization lock do not cause
+ * false refusals, while `in_progress`/`pending`/`requested` runs still refuse.
  */
-export function checkCompetitor(activeRuns, pin) {
+export function checkCompetitor(activeRuns, _pin, { allowLockQueued = false } = {}) {
   const e = [];
-  if (!Array.isArray(activeRuns) || activeRuns.length === 0) return e;
+  if (!Array.isArray(activeRuns)) {
+    return ["Competitor run list not provided (fail-closed)"];
+  }
+  const blocked = allowLockQueued ? NON_LOCK_QUEUED_STATUSES : ACTIVE_COMPETITOR_STATUSES;
   for (const run of activeRuns) {
-    if (run.status === "in_progress" || run.status === "queued" || run.status === "pending" || run.status === "waiting" || run.status === "requested") {
+    if (blocked.includes(run.status)) {
       e.push(`Active competing run #${run.id} ("${run.name}") is ${run.status}`);
     }
   }
@@ -393,26 +465,42 @@ export async function evaluateRecovery(reality, pin, publish) {
   // Phase 7 — Asset byte verification (requires crypto).
   E.push(...await checkAssetBytes(reality.downloaded, pin));
 
-  // Phase 8 — Run unchanged validator.
+  // Phase 8 — Run hardened validator (immutable tag URLs + optional crypto verification).
   if (reality.manifest && reality.assetNames) {
     E.push(...await checkValidator(
       reality.manifest,
       reality.identity.version ?? pin.tagName,
       reality.assetNames,
       pin,
+      {
+        releaseAssets: reality.releaseAssets,
+        sidecarSignatures: reality.sidecarSignatures,
+        artifactBytesByName: reality.artifactBytesByName,
+        pubkeyBase64: reality.pubkeyBase64,
+        requireCryptographicVerification: Boolean(
+          reality.requireCryptographicVerification || reality.pubkeyBase64,
+        ),
+      },
     ));
   } else {
     E.push("Validator data not provided (manifest or assetNames missing)");
   }
 
-  // Phase 9 — Final TOCTOU recheck.
-  if (reality.finalRecheck) {
+  // Phase 9 — Final TOCTOU recheck (Finding #24: mandatory fail-closed).
+  if (reality.finalRecheck && typeof reality.finalRecheck === "object") {
     E.push(...checkFinalRecheck(reality.finalRecheck, pin));
+  } else {
+    E.push("Final recheck data not provided (fail-closed)");
+  }
+
+  // Finding #24: require a callable publisher before reporting published:true.
+  if (typeof publish !== "function") {
+    E.push("Publish callback not provided (fail-closed)");
   }
 
   if (E.length > 0) return { ok: false, errors: E, published: false };
 
   // ALL GATES PASSED — call publish exactly once.
-  if (typeof publish === "function") await publish();
+  await publish();
   return { ok: true, errors: [], published: true };
 }

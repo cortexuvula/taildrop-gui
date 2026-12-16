@@ -59,6 +59,9 @@ export interface UseTransfersResult {
   setTransfers: React.Dispatch<React.SetStateAction<TransferRecord[]>>;
   sendFile: (peer: Peer, filePaths: string[]) => Promise<void>;
   acceptFile: (name: string) => Promise<string | undefined>;
+  beginFrontendDrain: () => Promise<void>;
+  cancelFrontendDrain: () => void;
+  flushTransferPersistence: () => void;
 }
 
 /**
@@ -78,10 +81,49 @@ export interface UseTransfersResult {
 export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
   const { settingsRef, onSendErrorRef, incomingBridgeRef } = options;
 
-  const [transfers, setTransfers] = useState<TransferRecord[]>(() => {
+  const [transfers, setTransfersState] = useState<TransferRecord[]>(() => {
     const stored = loadStored<unknown>("taildrop-transfers");
     return pruneTransferHistory(sanitizeTransfers(stored).filter((t) => !isActive(t)));
   });
+
+  // Mutate the mirror BEFORE scheduling React work: drain may finish before
+  // React runs a functional updater or commits a render.
+  const transfersRef = useRef(transfers);
+  const setTransfers = useCallback<React.Dispatch<React.SetStateAction<TransferRecord[]>>>((action) => {
+    const next = typeof action === "function" ? action(transfersRef.current) : action;
+    transfersRef.current = next;
+    setTransfersState(next);
+  }, []);
+  const drainingRef = useRef(false);
+  const pendingRef = useRef(new Set<Promise<unknown>>());
+  const track = useCallback(<T,>(promise: Promise<T>): Promise<T> => {
+    pendingRef.current.add(promise);
+    void promise.finally(() => pendingRef.current.delete(promise)).catch(() => {});
+    return promise;
+  }, []);
+  const beginFrontendDrain = useCallback(async () => {
+    drainingRef.current = true;
+    await Promise.allSettled([...pendingRef.current]);
+  }, []);
+  const cancelFrontendDrain = useCallback(() => { drainingRef.current = false; }, []);
+  const persistenceTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const flushTransferPersistence = useCallback(() => {
+    clearTimeout(persistenceTimerRef.current);
+    const snapshot = transfersRef.current;
+    try {
+      saveStored("taildrop-transfers", snapshot);
+    } catch (e) {
+      if (!(e instanceof DOMException) || e.name !== "QuotaExceededError") throw e;
+      const completed = snapshot.filter((record) => !isActive(record)).length;
+      const pruned = pruneTransferHistory(snapshot, Math.floor(completed / 2));
+      try {
+        saveStored("taildrop-transfers", pruned);
+        setTransfers(pruned);
+      } catch {
+        logger.warn("useTransfers", "localStorage quota still exceeded after pruning — history will not persist");
+      }
+    }
+  }, [setTransfers]);
 
   // Lifecycle guard: send/accept callbacks settle asynchronously and must not
   // touch state after unmount.
@@ -96,30 +138,14 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
     };
   }, []);
 
-  // Persist transfer history (debounced to avoid jank during rapid transfers).
+  // Debounce normal writes; updater flushes the same synchronous snapshot.
   useEffect(() => {
-    const timeout = setTimeout(() => {
-      try {
-        saveStored("taildrop-transfers", transfers);
-      } catch (e) {
-        if (e instanceof DOMException && e.name === "QuotaExceededError") {
-          logger.warn("useTransfers", "localStorage quota exceeded, pruning oldest transfers");
-          const completedCount = transfers.filter((record) => !isActive(record)).length;
-          const pruned = pruneTransferHistory(transfers, Math.floor(completedCount / 2));
-          try {
-            saveStored("taildrop-transfers", pruned);
-            setTransfers((current) => pruneTransferHistory(current, Math.floor(completedCount / 2)));
-          } catch {
-            logger.warn(
-              "useTransfers",
-              "localStorage quota still exceeded after pruning — history will not persist",
-            );
-          }
-        }
-      }
+    persistenceTimerRef.current = setTimeout(() => {
+      try { flushTransferPersistence(); }
+      catch (e) { logger.warn("useTransfers", "History persistence failed:", toErrorMsg(e)); }
     }, 500);
-    return () => clearTimeout(timeout);
-  }, [transfers]);
+    return () => clearTimeout(persistenceTimerRef.current);
+  }, [transfers, flushTransferPersistence]);
 
   // Listen for transfer progress events from the Rust backend.
   useEffect(() => {
@@ -158,6 +184,7 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
   // Bug #10: cap transfer history
   const sendFile = useCallback(
     async (peer: Peer, filePaths: string[]) => {
+      if (drainingRef.current) return;
       // Create transfer records upfront
       const records = filePaths.map((filePath) => {
         const filename = filePath.split(/[\\/]/).pop() || "file";
@@ -211,48 +238,51 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
         sendQueueRef.current.push({ run: () => sendOne(entry), finish });
       }));
       pumpSends();
-      await Promise.all(completion);
+      await track(Promise.all(completion));
     },
-    [onSendErrorRef, pumpSends],
+    [onSendErrorRef, pumpSends, track],
   );
 
   // Accept an incoming file.
   // Bridges into incoming state (peer-name lookup, removal, recently-accepted
   // mark, refresh) via incomingBridgeRef so this hook needn't own the incoming
   // list or its poller.
-  const acceptFile = useCallback(async (name: string) => {
-    const bridge = incomingBridgeRef.current;
-    const run = async () => {
-      const id = newId();
-      const record: TransferRecord = {
-        id, receiveId: id, filename: name, peerName: bridge?.peerNameFor(name) ?? "incoming",
-        direction: "received", timestamp: Date.now(), status: "receiving",
-      };
-      setTransfers((prev) => pruneTransferHistory([record, ...prev]));
-      try {
-        const savedPath = await invoke<string>("accept_file", {
-          name, saveDir: settingsRef.current.saveDirectory, receiveId: id,
-        });
-        if (mountedRef.current) setTransfers((prev) => settleTransfer(prev, { ...record, status: "success", savedPath }));
-        return savedPath;
-      } catch (e) {
-        if (mountedRef.current) {
-          const error = toErrorMsg(e);
-          setTransfers((prev) => settleTransfer(prev, { ...record, status: "error", error }));
-          onSendErrorRef.current?.({ filename: name, error, direction: "received" });
+  const acceptFile = useCallback((name: string) => {
+    if (drainingRef.current) return Promise.resolve(undefined);
+    return track((async () => {
+      const bridge = incomingBridgeRef.current;
+      const run = async () => {
+        const id = newId();
+        const record: TransferRecord = {
+          id, receiveId: id, filename: name, peerName: bridge?.peerNameFor(name) ?? "incoming",
+          direction: "received", timestamp: Date.now(), status: "receiving",
+        };
+        setTransfers((prev) => pruneTransferHistory([record, ...prev]));
+        try {
+          const savedPath = await invoke<string>("accept_file", {
+            name, saveDir: settingsRef.current.saveDirectory, receiveId: id,
+          });
+          if (mountedRef.current) setTransfers((prev) => settleTransfer(prev, { ...record, status: "success", savedPath }));
+          return savedPath;
+        } catch (e) {
+          if (mountedRef.current) {
+            const error = toErrorMsg(e);
+            setTransfers((prev) => settleTransfer(prev, { ...record, status: "error", error }));
+            onSendErrorRef.current?.({ filename: name, error, direction: "received" });
+          }
+          throw e;
         }
-        throw e;
+      };
+      try {
+        const savedPath = await (bridge ? bridge.runAccept(name, run) : run());
+        if (mountedRef.current) await bridge?.refreshIncoming();
+        return savedPath;
+      } catch {
+        // Manual receive errors are already presented in history and the toast.
+        return undefined;
       }
-    };
-    try {
-      const savedPath = await (bridge ? bridge.runAccept(name, run) : run());
-      if (mountedRef.current) await bridge?.refreshIncoming();
-      return savedPath;
-    } catch {
-      // Manual receive errors are already presented in history and the toast.
-      return undefined;
-    }
-  }, [incomingBridgeRef, onSendErrorRef, settingsRef]);
+    })());
+  }, [incomingBridgeRef, onSendErrorRef, settingsRef, track]);
 
-  return { transfers, setTransfers, sendFile, acceptFile };
+  return { transfers, setTransfers, sendFile, acceptFile, beginFrontendDrain, cancelFrontendDrain, flushTransferPersistence };
 }

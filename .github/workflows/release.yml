@@ -7,11 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag (e.g. v0.1.0)'
+        description: 'Existing SemVer tag to release (e.g. v0.18.3)'
         required: true
 
-# Least privilege by default; jobs that create/upload/publish the release
-# override with contents: write.
+# Shared repository-wide publication lock across normal release and recovery
+# workflows (Finding #16). Never cancel an in-progress release mutation.
+concurrency:
+  group: taildrop-release-publish
+  cancel-in-progress: false
+
+# Least privilege by default; only create-release, upload-and-validate, and
+# publish-release request contents: write. Build jobs stay contents: read.
 permissions:
   contents: read
 
@@ -23,86 +29,103 @@ jobs:
     permissions:
       contents: write
     outputs:
-      release_id: ${{ steps.create-release.outputs.result }}
-      version: ${{ steps.get_version.outputs.VERSION }}
+      release_id: ${{ steps.create_release.outputs.release_id }}
+      version: ${{ steps.resolve_tag.outputs.tag }}
+      commit_sha: ${{ steps.resolve_tag.outputs.commit_sha }}
+      is_prerelease: ${{ steps.resolve_tag.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Checkout workflow scripts
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
-      - name: Get version
-        id: get_version
-        env:
-          DISPATCH_VERSION: ${{ github.event.inputs.version }}
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="$DISPATCH_VERSION"
-          else
-            VERSION="${GITHUB_REF#refs/tags/}"
-          fi
-          # Reject malformed versions before anything is created — a bad tag
-          # must not ship to users.
-          if ! echo "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::Invalid version '$VERSION' (expected vX.Y.Z, e.g. v0.12.5)"
-            exit 1
-          fi
-          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
-
-      - name: Create release
-        id: create-release
+      - name: Resolve and verify existing tag to peeled commit SHA
+        id: resolve_tag
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          RELEASE_VERSION: ${{ steps.get_version.outputs.VERSION }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME_FULL: ${{ github.ref }}
         with:
           script: |
-            const tag = process.env.RELEASE_VERSION;
-            // Dedupe: a prior run (or a tag re-move) may have left a DRAFT
-            // for this tag. Delete drafts only — a published release for this
-            // tag means the version already shipped and must NOT be silently
-            // removed: refuse loudly instead of deleting live assets.
-            try {
-              const existing = await github.rest.repos.getReleaseByTag({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                tag
-              });
-              if (existing.data.draft) {
-                await github.rest.repos.deleteRelease({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  release_id: existing.data.id
-                });
-                console.log(`Deleted superseded draft ${existing.data.id} for ${tag}`);
-              } else {
-                core.setFailed(
-                  `Release ${tag} already exists and is published (id ${existing.data.id}). ` +
-                  `Refusing to delete a published release — bump the version instead.`
-                );
-                return;
-              }
-            } catch (e) {
-              if (e.status !== 404) throw e;
-            }
-            const { data } = await github.rest.repos.createRelease({
+            const { resolveReleaseTag } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/release-workflow-core.mjs`
+            );
+            const resolved = await resolveReleaseTag({
+              github,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              tag_name: tag,
-              name: `TailDrop ${tag}`,
-              draft: true,
-              prerelease: false
+              eventName: process.env.EVENT_NAME,
+              githubRef: process.env.GITHUB_REF_NAME_FULL,
+              dispatchVersion: process.env.DISPATCH_VERSION,
             });
-            return data.id;
+            core.setOutput('tag', resolved.tag);
+            core.setOutput('version', resolved.version);
+            core.setOutput('commit_sha', resolved.commitSha);
+            core.setOutput('is_prerelease', String(resolved.isPrerelease));
+            core.info(`Resolved ${resolved.tag} -> ${resolved.commitSha} (prerelease=${resolved.isPrerelease})`);
 
-  # Tests/clippy/fmt must pass before the release is published. Publish
-  # (draft:false) is gated on this job — a bad tag or broken build cannot
-  # auto-ship to users.
+      - name: Checkout exact tagged commit for version verification
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ steps.resolve_tag.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Verify app versions match release tag
+        env:
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag }}
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { verifyCheckoutVersions } from "./.github/scripts/release-workflow-core.mjs";
+            verifyCheckoutVersions({
+              tag: process.env.RELEASE_TAG,
+              packageJson: JSON.parse(readFileSync("package.json", "utf8")),
+              cargoTomlText: readFileSync("src-tauri/Cargo.toml", "utf8"),
+              tauriConfJson: JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")),
+            });
+            console.log(`All checkout manifests match ${process.env.RELEASE_TAG}.`);
+          '
+
+      - name: Dedupe stale drafts and create draft release
+        id: create_release
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag }}
+          COMMIT_SHA: ${{ steps.resolve_tag.outputs.commit_sha }}
+          IS_PRERELEASE: ${{ steps.resolve_tag.outputs.is_prerelease }}
+        with:
+          script: |
+            const { dedupeAndCreateDraftRelease } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/release-workflow-core.mjs`
+            );
+            const result = await dedupeAndCreateDraftRelease({
+              github,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag: process.env.RELEASE_TAG,
+              commitSha: process.env.COMMIT_SHA,
+              isPrerelease: process.env.IS_PRERELEASE === 'true',
+            });
+            if (result.deletedDraftIds.length > 0) {
+              core.info(`Deleted superseded draft(s): ${result.deletedDraftIds.join(', ')}`);
+            }
+            core.setOutput('release_id', String(result.releaseId));
+            core.info(`Created draft release ${result.releaseId} for ${process.env.RELEASE_TAG}`);
+
+  # Tests/clippy/fmt/E2E/script checks must pass on the exact tagged commit
+  # before publication.
   quality-gate:
     name: Quality Gate
+    needs: create-release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ needs.create-release.outputs.commit_sha }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -138,18 +161,12 @@ jobs:
       - name: Frontend tests
         run: npm test
 
-      # The updater-manifest validator is a release-critical gate's own
-      # component: prove its synthetic cases (complete pass / missing
-      # platform / wrong version / missing artifact fail) on every release.
-      - name: Updater manifest validator tests
-        run: node --test .github/scripts/updater-manifest.test.mjs
+      - name: Release & updater manifest script tests
+        run: node --test .github/scripts/updater-manifest.test.mjs .github/scripts/release-recover.test.mjs
 
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
-      # Same UI E2E gate as branch CI: the TAGGED revision must pass the
-      # real-browser suite (layout, focus trap, contrast, recovery flow),
-      # not just an earlier branch run.
       - name: End-to-end tests
         run: npm run test:e2e
 
@@ -165,31 +182,34 @@ jobs:
         run: cargo test
         working-directory: src-tauri
 
+  # Build-only matrix jobs (contents: read). Never mutate GitHub Releases or
+  # compose latest.json here (Findings #17, #18, #19). Signed installers and
+  # `.sig` sidecars are handed to the serialized downstream upload job.
   build-release:
     name: Build Release (${{ matrix.os }})
     needs: create-release
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    # Uploads build artifacts to the draft release.
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
             target: universal-apple-darwin
-            label: macOS
+            label: macos
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            label: Windows
+            label: windows
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            label: Linux
+            label: linux
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ needs.create-release.outputs.commit_sha }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -223,16 +243,8 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      # macOS universal binary (arm64 + x86_64)
-      # Signed and notarized with Apple Developer ID
-      # Updater manifest: tauri-action's includeUpdaterJson MERGES platform
-      # entries into any latest.json already on the release (it downloads the
-      # existing asset and seeds its platforms map before re-uploading), so
-      # the three platform jobs compose rather than last-writer-wins. A
-      # residual same-instant upload race is still possible; the
-      # validate-manifest job re-fetches the composed manifest and fails the
-      # publish closed if any expected platform/artifact is missing.
-      - name: Build and upload (macOS universal)
+      - name: Build and sign (macOS universal)
+        id: build_macos
         if: matrix.os == 'macos-latest'
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
@@ -246,12 +258,11 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          includeUpdaterJson: true
+          includeUpdaterJson: false
           args: --target universal-apple-darwin
 
-      # Windows x64
-      - name: Build and upload (Windows)
+      - name: Build and sign (Windows)
+        id: build_windows
         if: matrix.os == 'windows-latest'
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
@@ -259,12 +270,11 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          includeUpdaterJson: true
+          includeUpdaterJson: false
           args: --target x86_64-pc-windows-msvc
 
-      # Linux x64
-      - name: Build and upload (Linux)
+      - name: Build and sign (Linux)
+        id: build_linux
         if: matrix.os == 'ubuntu-24.04'
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
@@ -272,90 +282,150 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          includeUpdaterJson: true
+          includeUpdaterJson: false
           args: --target x86_64-unknown-linux-gnu
 
-  # Fail-closed updater-manifest gate. The three parallel build jobs compose
-  # latest.json by download-merge-upload; a simultaneous-upload race can leave
-  # the LAST upload missing the other platforms. Build durations differ by
-  # minutes in practice, but correctness must not depend on that heuristic:
-  # before the release is published, re-fetch the composed manifest and prove
-  # it covers every platform this repo ships, points at the tagged version,
-  # and references artifacts that actually exist on the release.
-  validate-manifest:
-    name: Validate Updater Manifest
+      - name: Stage signed release artifacts and sidecars
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.build_macos.outputs.artifactPaths || steps.build_windows.outputs.artifactPaths || steps.build_linux.outputs.artifactPaths }}
+        run: |
+          node --input-type=module -e '
+            import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+            import { basename, join } from "node:path";
+            const raw = process.env.ARTIFACT_PATHS || "[]";
+            const paths = JSON.parse(raw);
+            if (!Array.isArray(paths) || paths.length === 0) {
+              throw new Error("tauri-action produced no artifactPaths");
+            }
+            const outDir = "staged-release-assets";
+            mkdirSync(outDir, { recursive: true });
+            const copied = new Set();
+            for (const p of paths) {
+              if (!existsSync(p)) throw new Error(`Missing built artifact: ${p}`);
+              const name = basename(p);
+              if (!copied.has(name)) {
+                copyFileSync(p, join(outDir, name));
+                copied.add(name);
+              }
+              const sig = `${p}.sig`;
+              if (existsSync(sig)) {
+                const sigName = `${name}.sig`;
+                if (!copied.has(sigName)) {
+                  copyFileSync(sig, join(outDir, sigName));
+                  copied.add(sigName);
+                }
+              }
+            }
+            console.log(`Staged ${copied.size} file(s):`, [...copied].sort().join(", "));
+          '
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-assets-${{ matrix.label }}
+          path: staged-release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Single serialized upload, manifest generation, and cryptographic validation
+  # job (Findings #6, #17, #18, #19, #20, #21, #22).
+  upload-and-validate:
+    name: Upload Assets & Validate Updater Manifest
     needs: [create-release, build-release]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
-      # contents: write is required even though this job only READS: the
-      # release is still a DRAFT at this point, and GitHub's API hides draft
-      # releases (and their assets) from read-only tokens — listReleaseAssets
-      # returns 403 "Resource not accessible by integration" with contents: read
-      # (observed on v0.16.0 run 44871231178). No write call is made here.
       contents: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ needs.create-release.outputs.commit_sha }}
           persist-credentials: false
 
-      - name: Fetch composed latest.json and release asset list
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-assets-*
+          path: downloaded-assets
+          merge-multiple: true
+
+      - name: Upload assets to draft release, compose tag-pinned latest.json, and verify signatures
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          RELEASE_TAG: ${{ needs.create-release.outputs.version }}
         with:
           script: |
-            const { writeFileSync } = require('node:fs');
-            const releaseId = Number(process.env.RELEASE_ID);
-            const assets = [];
-            for (let page = 1; ; page++) {
-              const res = await github.rest.repos.listReleaseAssets({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                release_id: releaseId,
-                per_page: 100,
-                page,
-              });
-              assets.push(...res.data);
-              if (res.data.length < 100) break;
-            }
-            writeFileSync('release-asset-names.json', JSON.stringify(assets.map((a) => a.name)));
-            const jsonAsset = assets.find((a) => a.name === 'latest.json');
-            if (!jsonAsset) {
-              core.setFailed('latest.json was not uploaded by the build jobs — updater manifest missing');
-              return;
-            }
-            const data = await github.rest.repos.getReleaseAsset({
+            const { readdirSync, readFileSync, writeFileSync } = require('node:fs');
+            const { join } = require('node:path');
+            const { uploadAssetsAndBuildManifest } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/release-workflow-core.mjs`
+            );
+            const dir = join(process.env.GITHUB_WORKSPACE, 'downloaded-assets');
+            const localFiles = readdirSync(dir).sort().map((name) => join(dir, name));
+            const tauriConfJson = JSON.parse(
+              readFileSync(join(process.env.GITHUB_WORKSPACE, 'src-tauri/tauri.conf.json'), 'utf8'),
+            );
+            const { manifest, uploadedAssets } = await uploadAssetsAndBuildManifest({
+              github,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              release_id: releaseId,
-              asset_id: jsonAsset.id,
-              headers: { accept: 'application/octet-stream' },
+              releaseId: Number(process.env.RELEASE_ID),
+              tag: process.env.RELEASE_TAG,
+              localFiles,
+              tauriConfJson,
             });
-            writeFileSync('latest.json', Buffer.from(data.data));
+            writeFileSync('latest.json', JSON.stringify(manifest, null, 2));
+            writeFileSync('release-assets-meta.json', JSON.stringify(uploadedAssets, null, 2));
+            core.info(`Uploaded ${uploadedAssets.length} assets and verified tag-pinned latest.json.`);
 
-      - name: Validate manifest (fail-closed)
+      - name: Independent CLI cryptographic manifest validation (fail-closed)
+        env:
+          RELEASE_TAG: ${{ needs.create-release.outputs.version }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           node .github/scripts/validate-updater-manifest.mjs \
             --manifest latest.json \
-            --version "${{ needs.create-release.outputs.version }}" \
-            --assets release-asset-names.json
+            --version "$RELEASE_TAG" \
+            --tag "$RELEASE_TAG" \
+            --repo "$REPO_SLUG" \
+            --assets-meta release-assets-meta.json \
+            --artifacts-dir downloaded-assets \
+            --tauri-conf src-tauri/tauri.conf.json
 
   publish-release:
     name: Publish Release
-    needs: [create-release, build-release, quality-gate, validate-manifest]
+    needs: [create-release, build-release, quality-gate, upload-and-validate]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.create-release.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Re-verify tag binding and publish release with SemVer make_latest
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          RELEASE_TAG: ${{ needs.create-release.outputs.version }}
+          COMMIT_SHA: ${{ needs.create-release.outputs.commit_sha }}
         with:
           script: |
-            await github.rest.repos.updateRelease({
+            const { publishVerifiedRelease } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/release-workflow-core.mjs`
+            );
+            const result = await publishVerifiedRelease({
+              github,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              release_id: ${{ needs.create-release.outputs.release_id }},
-              draft: false
+              releaseId: Number(process.env.RELEASE_ID),
+              tag: process.env.RELEASE_TAG,
+              expectedCommitSha: process.env.COMMIT_SHA,
             });
+            core.info(
+              `Published ${result.tag} (prerelease=${result.prerelease}, make_latest=${result.makeLatest}): ${result.htmlUrl}`,
+            );

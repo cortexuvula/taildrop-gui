@@ -1,205 +1,242 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { toErrorMsg } from "../lib/toErrorMsg";
 
-export type UpdateStatus =
-  | "idle"
-  | "checking"
-  | "available"
-  | "downloading"
-  | "ready"
-  | "error";
-
-export type UpdateErrorStep = "check" | "download" | "install";
-
-export interface UpdateCheckResult {
-  status: UpdateStatus;
-  error?: string;
+export const CHECK_TIMEOUT_MS = 30_000;
+export const DOWNLOAD_TIMEOUT_MS = 300_000;
+export type UpdateStatus = "idle" | "checking" | "available" | "downloading" | "downloaded" | "draining" | "applying" | "ready" | "relaunching" | "error";
+export type UpdateErrorStep = "check" | "download" | "apply" | "relaunch";
+export interface UpdateCheckResult { status: UpdateStatus; error?: string }
+export interface FrontendUpdateDrain {
+  beginFrontendDrain: () => Promise<void>;
+  cancelFrontendDrain: () => void;
+  flushTransferPersistence: () => void;
 }
-
 export interface UseUpdaterApi {
   status: UpdateStatus;
   version?: string;
   date?: string;
   body?: string;
   progress?: number;
+  activeCount?: number;
   error?: string;
   errorStep?: UpdateErrorStep;
   check: () => Promise<UpdateCheckResult>;
   download: () => Promise<void>;
+  apply: () => Promise<void>;
+  /** Relaunch an already applied update. */
   install: () => Promise<void>;
+  cancelDrain: () => Promise<void>;
   dismiss: () => void;
 }
 
-export function useUpdater(): UseUpdaterApi {
+export function useUpdater(frontend?: FrontendUpdateDrain): UseUpdaterApi {
   const [status, setStatus] = useState<UpdateStatus>("idle");
-  const [version, setVersion] = useState<string | undefined>();
-  const [date, setDate] = useState<string | undefined>();
-  const [body, setBody] = useState<string | undefined>();
-  const [progress, setProgress] = useState<number | undefined>();
-  const [error, setError] = useState<string | undefined>();
-  const [errorStep, setErrorStep] = useState<UpdateErrorStep | undefined>();
-  const errorRef = useRef<string | undefined>(undefined);
-  const errorStepRef = useRef<UpdateErrorStep | undefined>(undefined);
-  const setFailure = useCallback((detail?: string, step?: UpdateErrorStep) => {
-    errorRef.current = detail;
-    errorStepRef.current = step;
-    setError(detail);
-    setErrorStep(step);
+  const [version, setVersion] = useState<string>();
+  const [date, setDate] = useState<string>();
+  const [body, setBody] = useState<string>();
+  const [progress, setProgress] = useState<number>();
+  const [activeCount, setActiveCount] = useState<number>();
+  const [error, setError] = useState<string>();
+  const [errorStep, setErrorStep] = useState<UpdateErrorStep>();
+  const frontendRef = useRef(frontend);
+  frontendRef.current = frontend;
+  const stateRef = useRef<{ status: UpdateStatus; error?: string; step?: UpdateErrorStep }>({ status: "idle" });
+  const transition = useCallback((next: UpdateStatus, detail?: string, step?: UpdateErrorStep) => {
+    stateRef.current = { status: next, error: detail, step };
+    setStatus(next); setError(detail); setErrorStep(step);
   }, []);
-
-  // Update this mirror synchronously so stable callbacks see pending work
-  // before React has committed the next render.
-  const statusRef = useRef<UpdateStatus>(status);
-  const setStatusTracked = useCallback((next: UpdateStatus) => {
-    statusRef.current = next;
-    setStatus(next);
-  }, []);
-
-  // Lifecycle guard for the async download/install path.
   const mountedRef = useRef(true);
+  const generationRef = useRef(0);
+  const updateRef = useRef<Update | null>(null);
+  const busyRef = useRef(false);
+  const nativeBusyRef = useRef(new Set<Update>());
+  const disposalRef = useRef(new Set<Update>());
+  const closedRef = useRef(new WeakSet<Update>());
+  const dispose = useCallback((update: Update | null) => {
+    if (!update || closedRef.current.has(update)) return;
+    if (nativeBusyRef.current.has(update)) { disposalRef.current.add(update); return; }
+    closedRef.current.add(update);
+    disposalRef.current.delete(update);
+    void Promise.resolve().then(() => update.close()).catch(() => {});
+  }, []);
+  const replace = useCallback((update: Update | null) => {
+    if (updateRef.current !== update) dispose(updateRef.current);
+    updateRef.current = update;
+  }, [dispose]);
+  const releaseNative = useCallback((update: Update) => {
+    nativeBusyRef.current.delete(update);
+    if (disposalRef.current.has(update)) dispose(update);
+  }, [dispose]);
+  const drainEpochRef = useRef(0);
+  const cancelWaitRef = useRef<(() => void) | null>(null);
+  const reopen = useCallback(async () => {
+    // Reopen the backend before auto-accept can resume on the frontend.
+    await invoke("cancel_update_drain");
+    frontendRef.current?.cancelFrontendDrain();
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      ++generationRef.current;
+      ++drainEpochRef.current;
+      cancelWaitRef.current?.();
+      replace(null);
+      if (stateRef.current.status === "draining") void reopen().catch(() => {});
     };
+  }, [replace, reopen]);
+  useEffect(() => {
+    const subscription = listen<{ draining: boolean; activeCount: number }>("update-drain-status", ({ payload }) => {
+      if (mountedRef.current && stateRef.current.status === "draining") setActiveCount(payload.activeCount);
+    }).catch(() => () => {});
+    return () => { void subscription.then((fn) => fn()).catch(() => {}); };
   }, []);
 
-  // Hold the resolved Update object so download() can act on it without a
-  // re-check. Ref because it's not render-relevant state.
-  const updateRef = useRef<Update | null>(null);
-  // Guard against double-invocation (rapid button presses, StrictMode effects).
-  const checkingRef = useRef(false);
-  const downloadingRef = useRef(false);
-  const installingRef = useRef(false);
-
+  const checkRef = useRef<() => Promise<UpdateCheckResult>>(async () => ({ status: "idle" }));
   const check = useCallback(async (): Promise<UpdateCheckResult> => {
-    // Never discard a downloaded bundle or replace an update being installed.
-    if (checkingRef.current || downloadingRef.current || installingRef.current ||
-        statusRef.current === "ready" || errorStepRef.current === "install") {
-      return { status: statusRef.current, error: errorRef.current };
+    const current = stateRef.current;
+    if (busyRef.current || current.status === "ready" || current.status === "downloaded" || current.step === "apply" || current.step === "relaunch") {
+      return { status: current.status, error: current.error };
     }
-    checkingRef.current = true;
-    setStatusTracked("checking");
-    setFailure();
-    let result: UpdateCheckResult = { status: "idle" };
+    busyRef.current = true;
+    const generation = generationRef.current;
+    replace(null);
+    transition("checking");
     try {
-      const update = await checkForUpdate();
-      if (update) {
-        updateRef.current = update;
-        setVersion(update.version);
-        setDate(update.date);
-        setBody(update.body);
-        setStatusTracked("available");
-        result = { status: "available" };
-      } else {
-        updateRef.current = null;
-        setVersion(undefined);
-        setDate(undefined);
-        setBody(undefined);
-        setStatusTracked("idle");
-        result = { status: "idle" };
+      const update = await checkForUpdate({ timeout: CHECK_TIMEOUT_MS });
+      if (!mountedRef.current || generation !== generationRef.current) {
+        dispose(update);
+        return { status: "idle" };
       }
+      replace(update);
+      setVersion(update?.version); setDate(update?.date); setBody(update?.body);
+      transition(update ? "available" : "idle");
+      return { status: update ? "available" : "idle" };
     } catch (e) {
-      updateRef.current = null;
       const detail = toErrorMsg(e);
-      setFailure(detail, "check");
-      setStatusTracked("error");
-      result = { status: "error", error: detail };
+      if (mountedRef.current && generation === generationRef.current) transition("error", detail, "check");
+      return { status: "error", error: detail };
     } finally {
-      checkingRef.current = false;
+      busyRef.current = false;
+      // StrictMode may have remounted while the first native check settled.
+      if (mountedRef.current && generation !== generationRef.current) void checkRef.current();
     }
-    return result;
-  }, [setFailure, setStatusTracked]);
+  }, [dispose, replace, transition]);
+  checkRef.current = check;
+
+  const drain = useCallback(async (): Promise<boolean> => {
+    const epoch = ++drainEpochRef.current;
+    transition("draining");
+    setActiveCount(undefined);
+    const cancelled = new Promise<false>((resolve) => { cancelWaitRef.current = () => resolve(false); });
+    try {
+      const frontendDone = await Promise.race([
+        (frontendRef.current?.beginFrontendDrain() ?? Promise.resolve()).then(() => true), cancelled,
+      ]);
+      if (!frontendDone || epoch !== drainEpochRef.current || !mountedRef.current) return false;
+      const drained = await invoke<boolean>("begin_update_drain");
+      // Let invoke continuations publish their final records before the flush.
+      await Promise.resolve();
+      return drained && mountedRef.current && epoch === drainEpochRef.current;
+    } finally { cancelWaitRef.current = null; }
+  }, [transition]);
+  const apply = useCallback(async () => {
+    if (busyRef.current || (stateRef.current.status !== "downloaded" && stateRef.current.step !== "apply")) return;
+    const update = updateRef.current;
+    if (!update) return;
+    busyRef.current = true;
+    try {
+      if (!await drain()) { if (mountedRef.current) transition("downloaded"); return; }
+      transition("applying");
+      nativeBusyRef.current.add(update);
+      frontendRef.current?.flushTransferPersistence();
+      await update.install();
+      if (mountedRef.current) transition("ready");
+      replace(null);
+    } catch (e) {
+      if (mountedRef.current) transition("error", toErrorMsg(e), "apply");
+    } finally {
+      releaseNative(update);
+      try { await reopen(); }
+      catch (e) { if (mountedRef.current && stateRef.current.status !== "ready") transition("error", toErrorMsg(e), "apply"); }
+      busyRef.current = false;
+    }
+  }, [drain, releaseNative, reopen, replace, transition]);
 
   const download = useCallback(async () => {
-    if (checkingRef.current || downloadingRef.current || installingRef.current ||
-        statusRef.current === "ready" || errorStepRef.current === "install") return;
+    if (busyRef.current) return;
+    if (stateRef.current.step === "download") {
+      // Failed verification or expired URLs require fresh metadata and ownership.
+      const result = await check();
+      if (result.status !== "available") return;
+    }
+    if (busyRef.current || stateRef.current.status !== "available") return;
     const update = updateRef.current;
-    if (!update) return; // no-op unless an update is available
-    downloadingRef.current = true;
-    setStatusTracked("downloading");
-    setProgress(0);
-    setFailure();
+    if (!update) return;
+    busyRef.current = true;
+    nativeBusyRef.current.add(update);
+    transition("downloading");
+    setProgress(undefined);
+    let downloaded = false;
     try {
       let total = 0;
-      let downloaded = 0;
-      await update.downloadAndInstall((event) => {
+      let received = 0;
+      await update.download((event) => {
         if (!mountedRef.current) return;
-        switch (event.event) {
-          case "Started":
-            total = event.data.contentLength ?? 0;
-            break;
-          case "Progress":
-            downloaded += event.data.chunkLength ?? 0;
-            if (total > 0) {
-              setProgress(Math.min(100, Math.round((downloaded / total) * 100)));
-            }
-            break;
-          case "Finished":
-            setProgress(100);
-            break;
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+          setProgress(total > 0 ? 0 : undefined);
+        } else if (event.event === "Progress") {
+          received += event.data.chunkLength;
+          if (total > 0) setProgress(Math.min(100, Math.round(received / total * 100)));
         }
-      });
-      // downloadAndInstall has written the new bundle; await relaunch.
-      if (mountedRef.current) setStatusTracked("ready");
+        // Finished precedes signature verification; only promise resolution is verified.
+      }, { timeout: DOWNLOAD_TIMEOUT_MS });
+      downloaded = true;
+      if (mountedRef.current) { setProgress(100); transition("downloaded"); }
     } catch (e) {
-      if (mountedRef.current) {
-        setFailure(toErrorMsg(e), "download");
-        setStatusTracked("error");
-      }
+      if (mountedRef.current) transition("error", toErrorMsg(e), "download");
     } finally {
-      downloadingRef.current = false;
+      releaseNative(update);
+      busyRef.current = false;
     }
-  }, [setFailure, setStatusTracked]);
+    if (downloaded && mountedRef.current) await apply();
+  }, [apply, check, releaseNative, transition]);
 
   const install = useCallback(async () => {
-    if (installingRef.current ||
-        (statusRef.current !== "ready" && errorStepRef.current !== "install")) return;
-    installingRef.current = true;
-    setFailure();
-    setStatusTracked("ready");
+    if (busyRef.current || (stateRef.current.status !== "ready" && stateRef.current.step !== "relaunch")) return;
+    busyRef.current = true;
     try {
+      if (!await drain()) { if (mountedRef.current) transition("ready"); return; }
+      transition("relaunching");
+      frontendRef.current?.flushTransferPersistence();
       await relaunch();
     } catch (e) {
-      if (mountedRef.current) {
-        setFailure(toErrorMsg(e), "install");
-        setStatusTracked("error");
-      }
+      if (mountedRef.current) transition("error", toErrorMsg(e), "relaunch");
     } finally {
-      installingRef.current = false;
+      try { await reopen(); }
+      catch (e) { if (mountedRef.current) transition("error", toErrorMsg(e), "relaunch"); }
+      busyRef.current = false;
     }
-  }, [setFailure, setStatusTracked]);
-
+  }, [drain, reopen, transition]);
+  const cancelDrain = useCallback(async () => {
+    if (stateRef.current.status !== "draining") return;
+    ++drainEpochRef.current;
+    cancelWaitRef.current?.();
+    try { await reopen(); }
+    catch (e) { if (mountedRef.current) transition("error", toErrorMsg(e), "apply"); }
+  }, [reopen, transition]);
   const dismiss = useCallback(() => {
-    if (checkingRef.current || downloadingRef.current || installingRef.current) return;
-    setStatusTracked("idle");
-    setVersion(undefined);
-    setDate(undefined);
-    setBody(undefined);
-    setProgress(undefined);
-    setFailure();
-    updateRef.current = null;
-  }, [setFailure, setStatusTracked]);
-
-  // Auto-check on launch (once per mount). Failures are silent here — the
-  // caller decides whether to surface them (auto-check: no; manual: yes).
-  useEffect(() => {
-    void check();
-  }, [check]);
-
-  return {
-    status,
-    version,
-    date,
-    body,
-    progress,
-    error,
-    errorStep,
-    check,
-    download,
-    install,
-    dismiss,
-  };
+    if (busyRef.current) return;
+    replace(null);
+    setVersion(undefined); setDate(undefined); setBody(undefined); setProgress(undefined);
+    transition("idle");
+  }, [replace, transition]);
+  useEffect(() => { void check(); }, [check]);
+  return { status, version, date, body, progress, activeCount, error, errorStep, check, download, apply, install, cancelDrain, dismiss };
 }

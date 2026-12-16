@@ -47,6 +47,8 @@ export interface IncomingBridge {
 
 export interface UseIncomingFilesResult {
   incomingFiles: IncomingFile[];
+  beginFrontendDrain: () => Promise<void>;
+  cancelFrontendDrain: () => void;
   /** Incoming-state operations exposed for useTransfers via the facade bridge. */
   bridgeRef: RefObject<IncomingBridge>;
   /**
@@ -73,6 +75,8 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
   const [incomingFiles, setIncomingFiles] = useState<IncomingFile[]>([]);
   const [pollError, setPollError] = useState<string | null>(null);
 
+  const drainingRef = useRef(false);
+  const autoPromiseRef = useRef<Promise<void> | null>(null);
   const autoAcceptingRef = useRef(false);
   const autoQueueRef = useRef<IncomingFile[]>([]);
   const batchFilesRef = useRef(new Set<string>());
@@ -129,6 +133,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
   const runAccept = useCallback((name: string, run: () => Promise<string>) => {
     const active = claimsRef.current.get(name);
     if (active) return active.promise;
+    if (drainingRef.current) return Promise.reject(new Error("Update is waiting for transfers"));
     const file = authoritativeFilesRef.current.find((entry) => entry.name === name);
     const identity = file ? incomingIdentity(file) : undefined;
     // Claim before any callback/IPC runs and remove retained automatic work.
@@ -165,7 +170,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
     autoAcceptingRef.current = true;
     batchFilesRef.current = new Set(files.map((file) => file.name));
     try {
-      while (mountedRef.current && settingsRef.current.autoAccept && autoQueueRef.current.length > 0) {
+      while (mountedRef.current && !drainingRef.current && settingsRef.current.autoAccept && autoQueueRef.current.length > 0) {
         const file = autoQueueRef.current.shift()!;
         // Every dispatch revalidates the latest snapshot and shared ownership.
         if (claimsRef.current.has(file.name) || suppressed(file) ||
@@ -271,9 +276,9 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
       if (autoAcceptingRef.current) {
         autoQueueRef.current = filtered;
         showIncoming(filtered.filter((file) => !batchFilesRef.current.has(file.name)));
-      } else if (settingsRef.current.autoAccept && filtered.length > 0) {
+      } else if (!drainingRef.current && settingsRef.current.autoAccept && filtered.length > 0) {
         showIncoming([]);
-        void autoAcceptFiles(filtered);
+        autoPromiseRef.current = autoAcceptFiles(filtered);
       } else {
         showIncoming(filtered);
       }
@@ -349,13 +354,14 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
   const catchUpRef = useRef<Promise<void> | null>(null);
   const catchUpQueuedRef = useRef(false);
   const refreshIncoming = useCallback((): Promise<void> => {
-    if (!hydratedRef.current || !mountedRef.current) return Promise.resolve();
+    if (drainingRef.current || !hydratedRef.current || !mountedRef.current) return Promise.resolve();
     if (catchUpRef.current) {
       catchUpQueuedRef.current = true;
       return catchUpRef.current;
     }
     const request = Promise.resolve().then(async () => {
       do {
+        if (drainingRef.current) return;
         catchUpQueuedRef.current = false;
         const version = incomingVersionRef.current;
         try {
@@ -368,7 +374,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
         } catch (e) {
           logger.debug("useIncomingFiles", "catch-up fetch failed:", toErrorMsg(e));
         }
-      } while (catchUpQueuedRef.current && mountedRef.current && hydratedRef.current);
+      } while (!drainingRef.current && catchUpQueuedRef.current && mountedRef.current && hydratedRef.current);
     }).finally(() => { catchUpRef.current = null; });
     catchUpRef.current = request;
     return request;
@@ -437,7 +443,18 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
     bridgeRef.current.runAccept = runAccept;
   }, [refresh, runAccept]);
 
-  return { incomingFiles, bridgeRef, pollError };
+  const beginFrontendDrain = useCallback(async () => {
+    drainingRef.current = true;
+    await Promise.allSettled([
+      ...[...claimsRef.current.values()].map((claim) => claim.promise),
+      autoPromiseRef.current, catchUpRef.current,
+    ]);
+  }, []);
+  const cancelFrontendDrain = useCallback(() => {
+    drainingRef.current = false;
+    reconcileRef.current();
+  }, []);
+  return { incomingFiles, bridgeRef, pollError, beginFrontendDrain, cancelFrontendDrain };
 }
 
 export { MAX_TRANSFER_HISTORY };

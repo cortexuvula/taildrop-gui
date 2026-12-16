@@ -117,6 +117,8 @@ function SettingsHarnessApp() {
     },
     download: async () => {},
     install: async () => {},
+    apply: async () => {},
+    cancelDrain: async () => {},
     dismiss: () => {},
   };
 
