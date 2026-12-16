@@ -3204,15 +3204,21 @@ mod tests {
     #[test]
     fn u1_updater_crate_locked_to_fixed_release() {
         let lock = include_str!("../Cargo.lock");
-        let needle = "name = \"tauri-plugin-updater\"\nversion = \"";
-        let start = lock
-            .find(needle)
-            .expect("tauri-plugin-updater must appear in Cargo.lock")
-            + needle.len();
-        let end = lock[start..]
-            .find('"')
-            .expect("closing quote for tauri-plugin-updater version");
-        let ver = &lock[start..start + end];
+        let mut lines = lock.lines();
+        let mut ver = None;
+        while let Some(line) = lines.next() {
+            if line.trim() == "name = \"tauri-plugin-updater\"" {
+                if let Some(next_line) = lines.next() {
+                    if let Some(rest) = next_line.trim().strip_prefix("version = \"") {
+                        if let Some(v) = rest.strip_suffix('"') {
+                            ver = Some(v);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let ver = ver.expect("tauri-plugin-updater must appear in Cargo.lock");
         let parts: Vec<u32> = ver
             .split('.')
             .map(|p| p.parse::<u32>().expect("numeric semver component"))
