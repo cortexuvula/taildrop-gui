@@ -622,4 +622,37 @@ test.describe('browser peer behaviors', () => {
     expect(footerBox!.y + footerBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height + 1);
     expect(newFolderBox!.y + newFolderBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height + 1);
   });
+
+  test('audit fixes (#48, #51, #68): MachinePicker outside click activates other pane, ConfirmDialog ignores modifier+y, path wraps in LTR bdi', async ({ page }) => {
+    await page.setViewportSize({ width: 1180, height: 740 });
+    await openFilesView(page);
+
+    // #68: displayed path is wrapped in <bdi dir="ltr"> so leading '/' stays on the left.
+    const pathBdi = pane(page, 'left').locator('.path-display bdi');
+    await expect(pathBdi).toHaveAttribute('dir', 'ltr');
+    await expect(pathBdi).toHaveText('/');
+
+    // #48: opening Left's MachinePicker and clicking Right pane closes picker and activates Right (no snap-back).
+    await pane(page, 'left').locator('.machine-picker-button').click();
+    await expect(machineMenu(page, 'left')).toBeVisible();
+    await pane(page, 'right').locator('.pane-row[data-name="notes.txt"]').click();
+    await expect(machineMenu(page, 'left')).toHaveCount(0);
+    await expect(pane(page, 'right')).toHaveAttribute('data-active', 'true');
+    await expect(pane(page, 'left')).toHaveAttribute('data-active', 'false');
+
+    // #51: Ctrl+Y / Meta+Y in destructive Delete ConfirmDialog must NOT confirm deletion.
+    await focusList(page, 'right');
+    await page.keyboard.press('D');
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press('Control+y');
+    await page.keyboard.press('Meta+y');
+    await expect(dialog).toBeVisible();
+    const deletes = await page.evaluate(() =>
+      window.__e2e!.calls.filter((c) => c.cmd === 'browser_delete').length,
+    );
+    expect(deletes).toBe(0);
+    await page.keyboard.press('n');
+    await expect(dialog).toHaveCount(0);
+  });
 });

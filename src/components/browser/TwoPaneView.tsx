@@ -273,6 +273,10 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
 
   const requireWritable = useCallback((p: BrowserPane): boolean => {
     if (writableFor(p)) return true;
+    if (!listingReady(p)) {
+      notice("Wait for the folder to finish loading", true);
+      return false;
+    }
     notice(`Writes to ${nameFor(p.target)} are unavailable for this account — browse and pull only until safety capability is proven`, true);
     return false;
   }, [writableFor, nameFor, notice]);
@@ -390,13 +394,9 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
           );
           const p = panesRef.current[d.paneId];
           if (p.currentNavGen() === startNavGen && p.target === d.host) {
-            const nextPath =
-              p.loadedTarget === d.host && !p.error
-                ? p.loadedPath || ""
-                : p.failedRequest?.target === d.host
-                  ? p.failedRequest.path
-                  : "";
-            void p.load(d.host, nextPath, user === "" ? null : user);
+            // Load "" so the server resolves the new account's own home folder
+            // instead of retrying the previous user's private directory.
+            void p.load(d.host, "", user === "" ? null : user);
           }
         })
         .catch((e) => notice(toBrowserError(e).message, true));
@@ -465,6 +465,7 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
       void api
         .browserMkdir(d.scope.target, joinPath(d.scope.path, name), asUser)
         .then(() => {
+          panesRef.current[otherId(d.paneId)].refreshBackground(d.scope);
           if (!stillCurrent()) return;
           p.setSelectAfterLoad(name);
           return p.load(d.scope.target, d.scope.path, asUser);
@@ -480,6 +481,7 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
           asUser,
         )
         .then(() => {
+          panesRef.current[otherId(d.paneId)].refreshBackground(d.scope);
           if (!stillCurrent()) return;
           p.setSelectAfterLoad(next);
           return p.load(d.scope.target, d.scope.path, asUser);
@@ -487,22 +489,28 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
         .catch((e) => notice(toBrowserError(e).message, true));
     } else if (d.kind === "delete") {
       const full = d.names.map((n) => joinPath(d.scope.path, n));
+      const startSelRev = p.currentSelectionRev();
       void api
         .browserDelete(d.scope.target, full, asUser)
         .then((out) => {
-          if (stillCurrent()) p.clearMarks();
+          panesRef.current[otherId(d.paneId)].refreshBackground(d.scope);
+          const cur = panesRef.current[d.paneId];
+          if (stillCurrent() && cur.currentSelectionRev() === startSelRev) {
+            cur.clearMarks();
+          }
           notice(
             out.trashed
               ? `Moved ${out.done} ${out.done === 1 ? "item" : "items"} to Trash`
               : `Deleted ${out.done} ${out.done === 1 ? "item" : "items"}`,
           );
-          if (stillCurrent()) return p.load(d.scope.target, d.scope.path, asUser);
+          if (stillCurrent()) cur.refreshBackground(d.scope);
         })
         .catch((e) => {
           const err = toBrowserError(e);
           notice(err.message, true);
-          // Partial progress: still refresh so the pane shows the truth.
-          if (stillCurrent()) void p.load(d.scope.target, d.scope.path, asUser);
+          // Partial progress: refresh both panes without wiping newer marks.
+          panesRef.current[otherId(d.paneId)].refreshBackground(d.scope);
+          if (stillCurrent()) panesRef.current[d.paneId].refreshBackground(d.scope);
         });
     }
   };
@@ -518,6 +526,10 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
       }
       if (dst.blocked || dst.error) {
         notice("Fix the destination pane's error first", true);
+        return;
+      }
+      if (!listingReady(dst)) {
+        notice("Wait for the folder to finish loading", true);
         return;
       }
       if (src.selection.length === 0) {

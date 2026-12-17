@@ -231,7 +231,8 @@ describe("TwoPaneView Replace safety & selective replaceNames (#1, #2, #10)", ()
     fireEvent.change(input, { target: { value: "alice" } });
     fireEvent.click(within(userDialog).getByRole("button", { name: "Save" }));
     await waitFor(() => {
-      expect(mockApi.browserLs).toHaveBeenCalledWith("studio-mac", "/dst", "alice");
+      // #17: account switch loads "" so the server resolves the new user's home.
+      expect(mockApi.browserLs).toHaveBeenCalledWith("studio-mac", "", "alice");
     });
 
     // Now Replace opens, names alice@studio-mac:/dst, and dispatches selective replaceNames: ["a.txt"].
@@ -345,12 +346,17 @@ describe("TwoPaneView pending-navigation mutation guard, source loading guard & 
     fireEvent.keyDown(screen.getByTestId("browser-view"), { key: "c" });
     expect(mockApi.browserCopy).not.toHaveBeenCalled();
 
-    // Now mkdir resolves while /local/sub is STILL pending -> must NOT reload /local!
+    // Now mkdir resolves while /local/sub is STILL pending -> left pane must NOT
+    // reload /local (opposite right pane is still at /local and refreshes once for #45).
     await act(async () => {
       mkdirDef.resolve();
       await mkdirDef.promise;
     });
-    expect(mockApi.browserLs.mock.calls.length).toBe(lsCountBeforeNav + 1);
+    expect(copyRightBtn.disabled).toBe(true);
+    expect(mockApi.browserLs.mock.calls.slice(lsCountBeforeNav)).toEqual([
+      ["local", "/local/sub", null],
+      ["local", "/local", null],
+    ]);
 
     // Resolve the pending /local/sub navigation -> left pane lands on /local/sub cleanly.
     await act(async () => {

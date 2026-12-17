@@ -160,15 +160,24 @@ export function useBrowserTransfers() {
     };
   }, [resync]);
 
-  // Retry snapshot failures even when listening succeeded or no rows loaded.
-  // Active/cancelling rows also reconcile after missed lifecycle events.
-  const hasActiveJobs = jobs.some((job) => !terminal(job)) || pendingCancels.size > 0;
+  // Retry snapshot failures with exponential backoff, independent of `jobs`
+  // so 4 Hz progress events never starve the retry timer.
   useEffect(() => {
-    if (!snapshotError && !liveError && !hasActiveJobs) return;
-    const delay = snapshotError ? Math.min(500 * 2 ** Math.max(0, retryAttempt - 1), 10000) : 2000;
+    if (!snapshotError) return;
+    const delay = Math.min(500 * 2 ** Math.max(0, retryAttempt - 1), 10000);
     const timer = window.setTimeout(() => void resync(), delay);
     return () => window.clearTimeout(timer);
-  }, [snapshotError, liveError, hasActiveJobs, jobs, retryAttempt, resync]);
+  }, [snapshotError, retryAttempt, resync]);
+
+  // Active/cancelling rows or live-channel fallback reconcile on a stable 2 s
+  // interval without resetting on each progress tick.
+  const hasActiveJobs = jobs.some((job) => !terminal(job)) || pendingCancels.size > 0;
+  const shouldReconcile = !snapshotError && (Boolean(liveError) || hasActiveJobs);
+  useEffect(() => {
+    if (!shouldReconcile) return;
+    const timer = window.setInterval(() => void resync(), 2000);
+    return () => window.clearInterval(timer);
+  }, [shouldReconcile, resync]);
 
   /** Enqueue a copy. Returns the job id (throws the typed BrowserError). */
   const startCopy = useCallback(

@@ -161,4 +161,41 @@ describe("Windows host/account capability in real UI", () => {
     key("n");
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("#49: does not flash read-only while probing or re-probe on subfolder cd", async () => {
+    const pending = deferred();
+    probeFor = () => pending.promise;
+    mockInvoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "browser_peers") return [peer("win-a", "windows")];
+      if (cmd === "browser_config") return { hosts: {}, last: "" };
+      if (cmd === "browser_ls") {
+        const p = String(args?.path || "/C:/Users/alice");
+        return {
+          path: p, home: "/C:/Users/alice", user: args?.target === "local" ? "" : "alice", skipped: 0,
+          entries: [{ name: "Docs", type: "dir", link: false, size: 0, mtime: 1, perm: 493 }],
+        };
+      }
+      if (cmd === "browser_probe") return probeFor(String(args?.host), args?.asUser);
+      if (cmd === "browser_copy_jobs") return [];
+      return null;
+    }) as typeof invoke);
+
+    await mountWindows();
+    await waitFor(() => expect(calls("browser_probe")).toHaveLength(1));
+    // While probe is pending, writes stay disabled (fail-closed) but no premature read-only banner flashes.
+    await expectWriteButtons(false);
+    expect(right().queryByText(/browse and pull only/)).toBeNull();
+    expect(right().queryByText("read-only")).toBeNull();
+
+    await act(async () => pending.resolve(probe(true)));
+    fireEvent.click(right().getByText("Docs"));
+    await expectWriteButtons(true);
+
+    // Double-click Docs to cd -> must NOT call browser_probe again or flash read-only.
+    fireEvent.click(right().getByText("Docs"), { detail: 2 });
+    await waitFor(() => expect(right().getByTitle(/\/C:\/Users\/alice\/Docs/)).toBeTruthy());
+    expect(calls("browser_probe")).toHaveLength(1);
+    expect(right().queryByText(/browse and pull only/)).toBeNull();
+    expect((right().getByRole("button", { name: "New folder" }) as HTMLButtonElement).disabled).toBe(false);
+  });
 });

@@ -22,6 +22,9 @@ export function normalizeWindowsDrivePath(p: string): string {
     const rest = slashed.slice(2).replace(/^\/+|\/+$/g, "");
     return rest ? `/${drive}/${rest}` : `/${drive}/`;
   }
+  if (/^\/[A-Za-z]:\/?$/.test(p)) {
+    return `/${p.slice(1, 3)}/`;
+  }
   return p;
 }
 
@@ -57,19 +60,22 @@ export function baseName(p: string): string {
 /** Join a folder and a name with exactly one "/" between them. */
 export function join(base: string, name: string): string {
   const norm = normalizeWindowsDrivePath(base || "");
-  if (!norm || norm === "/") return "/" + name;
+  if (!norm || norm === "/") {
+    if (/^[A-Za-z]:\/?$/.test(name)) return `/${name.slice(0, 2)}/`;
+    return "/" + name;
+  }
   return norm.replace(/\/+$/, "") + "/" + name;
 }
 
 /**
- * "~" expansion for the path bar (Ctrl+L). "~" alone → home; "~/x" →
- * home-relative join; anything else passes through trimmed. An empty home
- * (listing failed) falls back to "/".
+ * "~" expansion for the path bar (Ctrl+L). "~" alone → home (or "" when
+ * home is unknown so the server resolves the target's real home); "~/x" →
+ * home-relative join; anything else passes through trimmed.
  */
 export function expandHome(input: string, home: string): string {
   const normHome = normalizeWindowsDrivePath(home || "");
   const t = (input || "").trim();
-  if (t === "~") return normHome || "/";
+  if (t === "~") return normHome;
   if (t.startsWith("~/")) return join(normHome || "/", t.substring(2));
   return normalizeWindowsDrivePath(t);
 }

@@ -64,9 +64,13 @@ describe("join", () => {
     expect(join("/", "b")).toBe("/b");
     expect(join("", "b")).toBe("/b");
   });
-  it("Windows drive base", () => {
+  it("Windows drive base and drive-root entries under / (#29)", () => {
     expect(join("/C:/", "Users")).toBe("/C:/Users");
     expect(join("/C:", "Users")).toBe("/C:/Users");
+    expect(join("/", "C:")).toBe("/C:/");
+    expect(join("/", "D:")).toBe("/D:/");
+    expect(join("", "C:")).toBe("/C:/");
+    expect(join("/", "C:/")).toBe("/C:/");
   });
 });
 
@@ -79,8 +83,8 @@ describe("expandHome", () => {
     expect(expandHome("~/docs", "/home/u")).toBe("/home/u/docs");
     expect(expandHome("~/a/b", "/home/u/")).toBe("/home/u/a/b");
   });
-  it("empty home falls back to /", () => {
-    expect(expandHome("~", "")).toBe("/");
+  it("empty home leaves bare ~ empty so server resolves real home (#17)", () => {
+    expect(expandHome("~", "")).toBe("");
     expect(expandHome("~/x", "")).toBe("/x");
   });
   it("other input passes through trimmed", () => {
@@ -98,12 +102,15 @@ describe("atRoot", () => {
     expect(atRoot("/C:/")).toBe(false); // Up goes to "/" (drive list)
   });
 
-  it("normalizes raw Windows drive paths defensively without altering POSIX backslashes (#9)", () => {
+  it("normalizes raw Windows drive paths defensively without altering POSIX backslashes (#9, #29)", () => {
     expect(parentOf("C:\\Users\\alice\\Docs")).toBe("/C:/Users/alice");
     expect(parentOf("C:\\Users")).toBe("/C:/");
     expect(parentOf("C:\\")).toBe("/");
+    expect(parentOf("/C:")).toBe("/");
+    expect(baseName("/C:/")).toBe("C:");
     expect(baseName("C:\\Users\\alice")).toBe("alice");
     expect(join("C:\\Users\\alice", "notes.txt")).toBe("/C:/Users/alice/notes.txt");
+    expect(expandHome("/C:", "/C:/Users/alice")).toBe("/C:/");
     // Literal backslash on a POSIX path stays untouched.
     expect(parentOf("/home/u/dir\\with\\bs/file")).toBe("/home/u/dir\\with\\bs");
     expect(baseName("/home/u/a\\b")).toBe("a\\b");

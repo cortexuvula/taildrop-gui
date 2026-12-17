@@ -83,7 +83,7 @@ export function MachinePicker({ paneId, viewHidden = false, machines, target, us
     menuRef.current?.focus();
     const onDown = (event: MouseEvent) => {
       const node = event.target as Node;
-      if (!triggerRef.current?.contains(node) && !popoverRef.current?.contains(node)) close();
+      if (!triggerRef.current?.contains(node) && !popoverRef.current?.contains(node)) setOpen(false);
     };
     const onFocus = (event: FocusEvent) => {
       const node = event.target as Node;
@@ -95,7 +95,7 @@ export function MachinePicker({ paneId, viewHidden = false, machines, target, us
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("focusin", onFocus);
     };
-  }, [open, close]);
+  }, [open]);
 
   useEffect(() => {
     if (open && !machines.some((machine) => machine.host === highlight)) {

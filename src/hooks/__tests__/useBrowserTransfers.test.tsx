@@ -140,4 +140,54 @@ describe("useBrowserTransfers", () => {
     act(() => result.current.dismiss(1));
     expect(result.current.jobs).toHaveLength(0);
   });
+
+  it("#19: snapshotError retry timer is not starved by 4 Hz progress events", async () => {
+    vi.useFakeTimers();
+    try {
+      let snapCalls = 0;
+      let failOnce = false;
+      mockInvoke.mockImplementation((async (cmd: string) => {
+        if (cmd === "browser_copy_jobs") {
+          snapCalls += 1;
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("transient ipc failure");
+          }
+          return [job({ id: 1, state: "running", pct: 10, rev: 1 })];
+        }
+        return null;
+      }) as unknown as typeof invoke);
+
+      const { result } = renderHook(() => useBrowserTransfers());
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.jobs).toHaveLength(1);
+
+      // Force a transient resync failure -> sets snapshotError with 500ms backoff.
+      failOnce = true;
+      await act(async () => {
+        await result.current.resync();
+      });
+      expect(result.current.snapshotError).toMatch(/transient ipc failure/i);
+      const callsAfterError = snapCalls;
+
+      // Emit 4 Hz (every 200ms) progress events for 600ms -> MUST NOT reset the 500ms retry timer!
+      for (let i = 1; i <= 3; i++) {
+        await act(async () => {
+          vi.advanceTimersByTime(200);
+          eventCb!({ payload: { jobId: 1, event: "progress", rev: 1 + i, pct: 10 + i * 10, rate: "5 MB/s", file: "a.txt" } });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+
+      // The 500ms retry fired at t=500ms and cleared snapshotError!
+      expect(snapCalls).toBeGreaterThan(callsAfterError);
+      expect(result.current.snapshotError).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

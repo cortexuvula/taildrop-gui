@@ -386,4 +386,250 @@ describe("useBrowserPane rows", () => {
     act(() => remotePane.current.goUp());
     await waitFor(() => expect(remotePane.current.loadedPath).toBe("/home/u"));
   });
+
+  it("#29: Windows local drive root /C:/ goes Up to / drive list and opens /D:/ without dropping drive letters", async () => {
+    const requestedPaths: string[] = [];
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "browser_ls") return Promise.resolve(null);
+      const p = String((args as Record<string, unknown>)?.path ?? "");
+      requestedPaths.push(p);
+      if (p === "/C:/") {
+        return Promise.resolve({
+          path: "/C:/",
+          home: "/C:/Users/alice",
+          entries: [{ name: "Users", type: "dir", link: false, size: 0, mtime: 1, perm: 493 }],
+          skipped: 0,
+          user: "alice",
+        });
+      }
+      if (p === "/") {
+        return Promise.resolve({
+          path: "/",
+          home: "/C:/Users/alice",
+          entries: [
+            { name: "C:", type: "dir", link: false, size: 0, mtime: 1, perm: 493 },
+            { name: "D:", type: "dir", link: false, size: 0, mtime: 1, perm: 493 },
+          ],
+          skipped: 0,
+          user: "alice",
+        });
+      }
+      if (p === "/D:/") {
+        return Promise.resolve({
+          path: "/D:/",
+          home: "/C:/Users/alice",
+          entries: [{ name: "Games", type: "dir", link: false, size: 0, mtime: 1, perm: 493 }],
+          skipped: 0,
+          user: "alice",
+        });
+      }
+      return Promise.resolve(listing(p || "/", []));
+    });
+
+    const { result } = renderHook(() =>
+      useBrowserPane({ initialTarget: "local", initialPath: "/C:/", userFor: () => null }),
+    );
+    await waitFor(() => expect(result.current.loadedPath).toBe("/C:/"));
+    // Up-row is shown at /C:/ because / is the drive-list root.
+    expect(result.current.rows[0].rowKind).toBe("up");
+
+    act(() => result.current.goUp());
+    await waitFor(() => expect(result.current.loadedPath).toBe("/"));
+    expect(result.current.rows.map((r) => (r.rowKind === "entry" ? r.entry.name : r.name))).toEqual(["C:", "D:"]);
+    // Cursor lands on "C:" (the drive we climbed out of).
+    expect(result.current.selection).toEqual(["C:"]);
+
+    // Open "D:" from "/" -> requests "/D:/" (not "/D:" or drive-less path).
+    const dRow = result.current.rows[1];
+    expect(dRow.rowKind).toBe("entry");
+    act(() => result.current.activateRow(dRow));
+    await waitFor(() => expect(result.current.loadedPath).toBe("/D:/"));
+    expect(requestedPaths).toEqual(["/C:/", "/", "/D:/"]);
+  });
+
+  it("#17 & #52: goHome always passes empty path and failed-pane refresh reads the latest saved user", async () => {
+    let savedUser: string | null = "baduser";
+    const lsCalls: Array<{ target: unknown; path: unknown; asUser: unknown }> = [];
+    mockInvoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "browser_ls") {
+        lsCalls.push({ target: args?.target, path: args?.path, asUser: args?.asUser });
+        if (args?.asUser === "baduser") throw { message: "auth refused", kind: "auth" };
+        return {
+          path: "/home/gooduser",
+          home: "/home/gooduser",
+          entries: [{ name: "ok.txt", type: "file", link: false, size: 1, mtime: 1, perm: 420 }],
+          skipped: 0,
+          user: String(args?.asUser ?? "gooduser"),
+        };
+      }
+      if (cmd === "browser_probe") {
+        return { system: "linux", posix: true, home: "/home/gooduser", flavor: "openssh", user: "gooduser", extensions: {}, winAgent: false };
+      }
+      return null;
+    }) as typeof invoke);
+
+    const { result, rerender } = renderHook(() =>
+      useBrowserPane({ initialTarget: "linux-box", initialPath: "/home/alice", userFor: () => savedUser }),
+    );
+    await waitFor(() => expect(result.current.error?.kind).toBe("auth"));
+    expect(lsCalls[0]).toEqual({ target: "linux-box", path: "/home/alice", asUser: "baduser" });
+
+    // Update saved user externally (e.g., via the other pane), then retry via refresh().
+    savedUser = "gooduser";
+    rerender();
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.error).toBeNull();
+    expect(lsCalls[1]).toEqual({ target: "linux-box", path: "/home/alice", asUser: "gooduser" });
+
+    // goHome() must request "" so the server resolves the active account's real home.
+    act(() => result.current.goHome());
+    await waitFor(() => expect(lsCalls.length).toBe(3));
+    expect(lsCalls[2]).toEqual({ target: "linux-box", path: "", asUser: "gooduser" });
+  });
+
+  it("#18: broadcast refreshBackground for an unrelated folder does not clobber a queued refresh", async () => {
+    const firstRefresh = deferred<unknown>();
+    const secondRefresh = deferred<unknown>();
+    let refreshCalls = 0;
+    mockInvoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd !== "browser_ls") return null;
+      if (args?.path === "/dir1") {
+        refreshCalls += 1;
+        if (refreshCalls === 1) return listing("/dir1", ["orig.txt"]);
+        if (refreshCalls === 2) return firstRefresh.promise;
+        return secondRefresh.promise;
+      }
+      return listing(String(args?.path ?? "/"), []);
+    }) as typeof invoke);
+
+    const { result } = renderHook(() =>
+      useBrowserPane({ initialTarget: "local", initialPath: "/dir1", userFor: () => null }),
+    );
+    await waitFor(() => expect(result.current.loadedPath).toBe("/dir1"));
+    expect(refreshCalls).toBe(1);
+
+    // Copy #1 starts background refresh of /dir1 (in-flight).
+    act(() => result.current.refreshBackground({ target: "local", path: "/dir1", user: null }));
+    expect(refreshCalls).toBe(2);
+
+    // Copy #2 queues another refresh for /dir1 while Copy #1's refresh is still busy.
+    act(() => result.current.refreshBackground({ target: "local", path: "/dir1", user: null }));
+
+    // Copy #3 finishes in the OTHER pane (/dir2) and broadcasts to both panes -> must NOT clobber /dir1!
+    act(() => result.current.refreshBackground({ target: "local", path: "/dir2", user: null }));
+
+    // Resolve Copy #1's refresh -> Copy #2's queued /dir1 refresh MUST now run!
+    await act(async () => {
+      firstRefresh.resolve(listing("/dir1", ["orig.txt", "copy1.txt"]));
+      await firstRefresh.promise;
+    });
+    await waitFor(() => expect(refreshCalls).toBe(3));
+
+    await act(async () => {
+      secondRefresh.resolve(listing("/dir1", ["orig.txt", "copy1.txt", "copy2.txt"]));
+      await secondRefresh.promise;
+    });
+    await waitFor(() => expect(rowNames(result.current.rows)).toContain("copy2.txt"));
+  });
+
+  it("#46: selectAfterLoad survives in-flight sort/hidden changes and clears on failed/superseded loads", async () => {
+    const parentLoad = deferred<unknown>();
+    const failLoad = deferred<unknown>();
+    mockInvoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd !== "browser_ls") return null;
+      if (args?.path === "/a/sub") return listing("/a/sub", [".dot", "z.txt", "a.txt"]);
+      if (args?.path === "/a") return parentLoad.promise;
+      if (args?.path === "/fail/child") return listing("/fail/child", ["x.txt"]);
+      if (args?.path === "/fail") return failLoad.promise;
+      if (args?.path === "") return listing("/home/u", ["aaa.txt", "child", "zzz.txt"]);
+      return listing(String(args?.path ?? "/"), []);
+    }) as typeof invoke);
+
+    const { result } = renderHook(() =>
+      useBrowserPane({ initialTarget: "local", initialPath: "/a/sub", userFor: () => null }),
+    );
+    await waitFor(() => expect(result.current.loadedPath).toBe("/a/sub"));
+
+    // Start goUp() from /a/sub -> /a (pending select "sub").
+    act(() => result.current.goUp());
+    // While /a is in flight, toggle hidden and cycle sort -> rows recompute, MUST NOT eat selectAfterLoad!
+    act(() => {
+      result.current.setHidden();
+      result.current.cycleSort();
+    });
+    await act(async () => {
+      parentLoad.resolve({
+        path: "/a",
+        home: "/home/u",
+        skipped: 0,
+        user: "",
+        entries: [
+          { name: "alpha", type: "dir", link: false, size: 0, mtime: 1, perm: 493 },
+          { name: "sub", type: "dir", link: false, size: 0, mtime: 2, perm: 493 },
+        ],
+      });
+      await parentLoad.promise;
+    });
+    await waitFor(() => expect(result.current.loadedPath).toBe("/a"));
+    expect(result.current.selection).toEqual(["sub"]);
+
+    // Now test failed goUp(): error clears selectAfterLoad so next goHome() starts at cursor 0.
+    await act(async () => { await result.current.load("local", "/fail/child"); });
+    act(() => result.current.goUp());
+    await act(async () => {
+      failLoad.reject({ message: "denied", kind: "denied" });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.error?.kind).toBe("denied"));
+    expect(result.current.selectAfterLoad).toBeNull();
+
+    // goHome() loads /home/u which happens to contain "child" at index 2 -> cursor must land on 0 (".."), NOT "child"!
+    act(() => result.current.goHome());
+    await waitFor(() => expect(result.current.loadedPath).toBe("/home/u"));
+    expect(result.current.cursor).toBe(0);
+  });
+
+  it("#49: subfolder navigation on a Windows peer does not re-run browserProbe or drop capability", async () => {
+    let probeCount = 0;
+    mockInvoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "browser_ls") {
+        const p = String(args?.path || "/C:/Users/alice");
+        return {
+          path: p,
+          home: "/C:/Users/alice",
+          entries: [{ name: "Docs", type: "dir", link: false, size: 0, mtime: 1, perm: 493 }],
+          skipped: 0,
+          user: "alice",
+        };
+      }
+      if (cmd === "browser_probe") {
+        probeCount += 1;
+        return {
+          system: "Windows", posix: false, home: "/C:/Users/alice", flavor: "openssh-windows",
+          user: "alice", extensions: {}, winAgent: false,
+        };
+      }
+      return null;
+    }) as typeof invoke);
+
+    const { result } = renderHook(() =>
+      useBrowserPane({ initialTarget: "win-no-agent", initialPath: "/C:/Users/alice", userFor: () => "alice" }),
+    );
+    await waitFor(() => expect(result.current.probe).not.toBeNull());
+    expect(probeCount).toBe(1);
+
+    // Navigate into Docs, then goUp -> browserProbe MUST NOT re-run for same (target, user).
+    act(() => result.current.activateRow(result.current.rows[1]));
+    await waitFor(() => expect(result.current.loadedPath).toBe("/C:/Users/alice/Docs"));
+    expect(probeCount).toBe(1);
+    expect(result.current.probe?.flavor).toBe("openssh-windows");
+
+    act(() => result.current.goUp());
+    await waitFor(() => expect(result.current.loadedPath).toBe("/C:/Users/alice"));
+    expect(probeCount).toBe(1);
+
+    // Explicit refresh() DOES re-probe.
+    await act(async () => { await result.current.refresh(); });
+    await waitFor(() => expect(probeCount).toBe(2));
+  });
 });

@@ -86,6 +86,7 @@ function FilePaneImpl({
   filterOpen,
   onFilterClose,
 }: FilePaneProps) {
+  const paneRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const optionId = useId();
   const pathInputRef = useRef<HTMLInputElement>(null);
@@ -93,9 +94,19 @@ function FilePaneImpl({
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT);
 
+  const hasCurrentListing = pane.target === pane.loadedTarget && !pane.error;
+  const effectiveHome = hasCurrentListing ? pane.home : "";
+  const displayedPath = hasCurrentListing
+    ? (pane.loadedPath || "/")
+    : pane.failedRequest?.target === pane.target
+      ? (pane.failedRequest.path || "~")
+      : pane.loadedTarget === "" && pane.path
+        ? pane.path
+        : "~";
+
   // Live error-pane UI fix: never show write-capability warning banner or
-  // read-only indicator when the pane is simply showing a load/timeout error.
-  const writesBlocked = !writable && pane.target !== "local" && !pane.loading && !pane.error;
+  // read-only indicator when loading, probing, or showing an error.
+  const writesBlocked = !writable && pane.target !== "local" && !pane.loading && !pane.probing && !pane.error;
   const totalRows = pane.rows.length;
   const virtualized = totalRows > VIRTUALIZE_THRESHOLD;
   const activeCursor = totalRows > 0 ? Math.min(pane.cursor, totalRows - 1) : 0;
@@ -142,19 +153,43 @@ function FilePaneImpl({
     rowEl?.scrollIntoView?.({ block: "nearest" });
   }, [activeCursor, totalRows, virtualized, viewportHeight]);
 
-  // Focus the path input when path editing starts (Ctrl+L).
+  // Keep keyboard focus inside the active pane when entering/leaving ErrorPane
+  // (unmounting .pane-list or ErrorPane otherwise drops focus to document.body).
+  const prevHadError = useRef(Boolean(pane.error));
   useEffect(() => {
-    if (pane.pathEditing) {
-      setPathDraft(pane.loadedPath || pane.path || "~");
+    const hasError = Boolean(pane.error);
+    const transitioned = prevHadError.current !== hasError;
+    prevHadError.current = hasError;
+    if (!transitioned || viewHidden) return;
+    const ae = document.activeElement;
+    const focusLost = !ae || ae === document.body || ae === document.documentElement;
+    const focusInThisPane = !!(ae && paneRef.current?.contains(ae));
+    if (!active && !focusInThisPane) return;
+    if (!focusLost && !focusInThisPane) return;
+    if (hasError) {
+      paneRef.current?.focus();
+    } else {
+      listRef.current?.focus();
+    }
+  }, [pane.error, active, viewHidden]);
+
+  // Seed pathDraft and focus/select ONLY on pathEditing false -> true so an
+  // earlier in-flight load() resolving never overwrites user typing.
+  const prevPathEditing = useRef(false);
+  useEffect(() => {
+    const started = pane.pathEditing && !prevPathEditing.current;
+    prevPathEditing.current = pane.pathEditing;
+    if (started) {
+      setPathDraft(displayedPath);
       pathInputRef.current?.focus();
       pathInputRef.current?.select();
     }
-  }, [pane.pathEditing, pane.loadedPath, pane.path]);
+  }, [pane.pathEditing, displayedPath]);
 
   const commitPathEdit = () => {
-    const expanded = expandHome(pathDraft, pane.home);
+    const expanded = expandHome(pathDraft, effectiveHome);
     pane.setPathEditing(false);
-    listRef.current?.focus();
+    (listRef.current ?? paneRef.current)?.focus();
     void pane.load(undefined, expanded);
   };
 
@@ -229,6 +264,7 @@ function FilePaneImpl({
 
   return (
     <section
+      ref={paneRef}
       className={`file-pane ${active ? "active" : ""}`}
       data-testid={`pane-${paneId}`}
       data-active={active}
@@ -264,7 +300,7 @@ function FilePaneImpl({
               } else if (e.key === "Escape") {
                 e.preventDefault();
                 pane.setPathEditing(false);
-                listRef.current?.focus();
+                (listRef.current ?? paneRef.current)?.focus();
               }
             }}
             onBlur={() => pane.setPathEditing(false)}
@@ -273,13 +309,13 @@ function FilePaneImpl({
           <button
             type="button"
             className="path-display"
-            title={`${pane.loadedPath || "/"} — Ctrl+L to edit`}
+            title={`${displayedPath} — Ctrl+L to edit`}
             onClick={() => {
               onFocusPane();
               pane.setPathEditing(true);
             }}
           >
-            {pane.loadedPath || "/"}
+            <bdi dir="ltr">{displayedPath}</bdi>
           </button>
         )}
         <button
@@ -312,11 +348,11 @@ function FilePaneImpl({
                 e.preventDefault();
                 pane.setFilterText("");
                 onFilterClose();
-                listRef.current?.focus();
+                (listRef.current ?? paneRef.current)?.focus();
               } else if (e.key === "Enter") {
                 e.preventDefault();
                 onFilterClose();
-                listRef.current?.focus();
+                (listRef.current ?? paneRef.current)?.focus();
               }
             }}
             onBlur={onFilterClose}
@@ -329,7 +365,7 @@ function FilePaneImpl({
           <span>Filter: {pane.filterText}</span>
           <button type="button" className="pane-action" aria-label="Clear filter" onClick={() => {
             pane.setFilterText("");
-            listRef.current?.focus();
+            (listRef.current ?? paneRef.current)?.focus();
           }}>Clear</button>
         </div>
       )}
@@ -352,8 +388,13 @@ function FilePaneImpl({
           error={pane.error}
           machineName={machines.find((m) => m.host === failedTarget)?.name ?? failedTarget}
           failedRequest={failed}
-          onRetry={() => { if (failed) void pane.load(failed.target, failed.path, failed.user); }}
+          loading={pane.loading}
+          onRetry={() => {
+            paneRef.current?.focus();
+            if (failed) void pane.load(failed.target, failed.path);
+          }}
           onReturn={pane.loadedTarget && pane.loadedPath ? () => {
+            paneRef.current?.focus();
             void pane.load(pane.loadedTarget, pane.loadedPath, pane.loadedUser);
           } : undefined}
           onChangeUser={() => onChangeUser(failedTarget)}
@@ -362,7 +403,8 @@ function FilePaneImpl({
             (pane.error.kind === "auth" ||
               pane.error.kind === "account" ||
               pane.error.kind === "hostkey" ||
-              pane.error.kind === "unreachable")
+              pane.error.kind === "unreachable" ||
+              pane.error.kind === "denied")
           }
         />
       ) : (
@@ -408,7 +450,7 @@ function FilePaneImpl({
         {pane.loadedUser && pane.target !== "local" && (
           <span className="footer-user">{pane.loadedUser}@</span>
         )}
-        {!writable && pane.target !== "local" && !pane.loading && !pane.error && (
+        {writesBlocked && (
           <span className="footer-ro">read-only</span>
         )}
         <span className="pane-actions">
@@ -434,6 +476,7 @@ export function ErrorPane({
   error,
   machineName,
   failedRequest,
+  loading = false,
   onRetry,
   onReturn,
   onChangeUser,
@@ -442,6 +485,7 @@ export function ErrorPane({
   error: BrowserError;
   machineName: string;
   failedRequest?: PaneEndpoint | null;
+  loading?: boolean;
   onRetry: () => void;
   onReturn?: () => void;
   onChangeUser: () => void;
@@ -456,7 +500,7 @@ export function ErrorPane({
   else if (error.kind === "notfound") title = "Folder not found";
 
   return (
-    <div className="pane-error" role="alert" data-kind={error.kind}>
+    <div className="pane-error" role="alert" data-kind={error.kind} aria-busy={loading}>
       <div className="pane-error-icon" aria-hidden="true">⚠</div>
       <p className="pane-error-title">{title}</p>
       <p className="pane-error-message">{error.message}</p>
@@ -475,14 +519,18 @@ export function ErrorPane({
       )}
       <div className="pane-error-actions">
         {showChangeUser && (
-          <button type="button" className="btn-secondary" onClick={onChangeUser}>
+          <button type="button" className="btn-secondary" disabled={loading} onClick={onChangeUser}>
             Change user
           </button>
         )}
-        <button type="button" className="btn-primary" onClick={onRetry}>
+        <button type="button" className="btn-primary" disabled={loading} onClick={onRetry}>
           Retry
         </button>
-        {onReturn && <button type="button" className="btn-secondary" onClick={onReturn}>Return to previous folder</button>}
+        {onReturn && (
+          <button type="button" className="btn-secondary" disabled={loading} onClick={onReturn}>
+            Return to previous folder
+          </button>
+        )}
       </div>
     </div>
   );

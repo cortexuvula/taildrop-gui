@@ -142,6 +142,7 @@ export function ConfirmDialog({
 
   const handleKey = (e: React.KeyboardEvent) => {
     if (!danger) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "y" || e.key === "Y") {
       e.preventDefault();
       onConfirm();
