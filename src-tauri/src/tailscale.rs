@@ -670,23 +670,26 @@ fn accept_file_inner_cancellable_with_landing(
                         requested_path = Some(dest);
                     } else {
                         // Oracle R2 P1: correlate collateral landings strictly
-                        // with the active inbox arrival identity assigned at
-                        // discovery (falling back to the pre-drain snapshot if
-                        // a concurrent empty poll ran mid-drain, never
-                        // oldest/newest filename heuristics).
-                        let collateral_lid =
-                            crate::receipts::ReceiptStore::take_active_inbox_arrival(
-                                &file_name, size, None,
-                            )
-                            .or_else(|| {
-                                let pos = pre_drain_arrivals.iter().position(|a| {
-                                    a.filename == file_name
-                                        && a.size == size
-                                        && !crate::receipts::ReceiptStore::has_saved_landing_id(
-                                            &a.arrival_id,
-                                        )
-                                })?;
-                                Some(pre_drain_arrivals.remove(pos).arrival_id)
+                        // with discovery's PRE-DRAIN snapshot. A concurrent
+                        // poll may already describe a newer same-name arrival;
+                        // never consume that live identity for these older
+                        // bytes. Undiscovered collateral remains uncorrelated.
+                        let collateral_lid = pre_drain_arrivals
+                            .iter()
+                            .position(|a| {
+                                a.filename == file_name
+                                    && a.size == size
+                                    && !crate::receipts::ReceiptStore::has_saved_landing_id(
+                                        &a.arrival_id,
+                                    )
+                            })
+                            .and_then(|pos| {
+                                let arrival = pre_drain_arrivals.remove(pos);
+                                crate::receipts::ReceiptStore::take_active_inbox_arrival(
+                                    &file_name,
+                                    size,
+                                    Some(&arrival.arrival_id),
+                                )
                             });
                         crate::receipts::ReceiptStore::record_saved_with_landing(
                             &file_name,
@@ -4220,6 +4223,72 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn oracle_r3_collateral_drain_does_not_claim_arrival_discovered_mid_drain() {
+        let _iso = super::staging_guard::StagingRootGuard::new("oracle_r3_collateral");
+        let _g = crate::receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::receipts::ReceiptStore::reset_for_tests();
+        let dir = temp_test_dir("oracle_r3_collateral");
+        let dir_str = dir.to_str().unwrap();
+        let batch = parse_and_correlate_incoming_files(
+            br#"[{"Name":"A.txt","Size":5},{"Name":"B.txt","Size":6}]"#,
+        )
+        .unwrap();
+        let id_a = batch[0].landing_id.as_deref().unwrap();
+        let id_b1 = batch[1].landing_id.as_deref().unwrap();
+        let mut id_b2 = String::new();
+        accept_file_inner_cancellable_with_landing(
+            "A.txt",
+            dir_str,
+            |staging| {
+                std::fs::write(staging.join("A.txt"), "new A").unwrap();
+                std::fs::write(staging.join("B.txt"), "old B1").unwrap();
+                // The first batch has left the daemon, but moving its bytes
+                // to save_dir is still in flight when a fresh B2 arrives.
+                assert!(parse_and_correlate_incoming_files(b"[]")
+                    .unwrap()
+                    .is_empty());
+                let next =
+                    parse_and_correlate_incoming_files(br#"[{"Name":"B.txt","Size":6}]"#).unwrap();
+                id_b2 = next[0].landing_id.clone().unwrap();
+                Ok(())
+            },
+            false,
+            Some("rid-r3-a"),
+            Some(id_a),
+            None,
+        )
+        .unwrap();
+        assert_ne!(id_b1, id_b2);
+        assert_eq!(
+            acknowledge_already_received("B.txt", dir_str, Some("rid-r3-b2"), Some(&id_b2)),
+            None,
+            "B2 has not been drained and must never acknowledge B1's bytes"
+        );
+        let old = acknowledge_already_received("B.txt", dir_str, Some("rid-r3-b1"), Some(id_b1))
+            .expect("the pre-drain B1 identity must resolve B1's saved bytes");
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "old B1");
+        assert!(
+            crate::receipts::ReceiptStore::snapshot_active_inbox_arrivals()
+                .iter()
+                .any(|a| a.arrival_id == id_b2)
+        );
+        let fresh = accept_file_inner_cancellable_with_landing(
+            "B.txt",
+            dir_str,
+            fake_cli_delivering(vec![("B.txt", "new B2")]),
+            false,
+            Some("rid-r3-b2"),
+            Some(&id_b2),
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(fresh).unwrap(), "new B2");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
