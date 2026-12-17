@@ -16,8 +16,8 @@
  *     [--tauri-conf src-tauri/tauri.conf.json] \
  *     [--pubkey <base64>]
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { assetNameFromUrl, validateUpdaterManifest } from "./updater-manifest-core.mjs";
 
 function usage() {
@@ -97,6 +97,20 @@ let artifactBytesByName;
 if (artifactsDir) {
   sidecarSignatures = {};
   artifactBytesByName = {};
+  const resolvedArtifactsDir = resolve(artifactsDir);
+  const readRegularFile = (fileName, encoding) => {
+    const candidate = resolve(resolvedArtifactsDir, fileName);
+    const rel = relative(resolvedArtifactsDir, candidate);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+    let st;
+    try {
+      st = statSync(candidate);
+    } catch {
+      return undefined;
+    }
+    if (!st.isFile()) return undefined;
+    return encoding ? readFileSync(candidate, encoding) : readFileSync(candidate);
+  };
   const platforms = manifest?.platforms && typeof manifest.platforms === "object"
     ? Object.values(manifest.platforms)
     : [];
@@ -106,14 +120,14 @@ if (artifactsDir) {
     if (name) referenced.add(name);
   }
   for (const name of referenced) {
-    const artifactPath = join(artifactsDir, name);
-    if (existsSync(artifactPath)) {
-      artifactBytesByName[name] = readFileSync(artifactPath);
+    const artifactBytes = readRegularFile(name);
+    if (artifactBytes !== undefined) {
+      artifactBytesByName[name] = artifactBytes;
     }
     const sigName = `${name}.sig`;
-    const sigPath = join(artifactsDir, sigName);
-    if (existsSync(sigPath)) {
-      sidecarSignatures[sigName] = readFileSync(sigPath, "utf8");
+    const sigText = readRegularFile(sigName, "utf8");
+    if (sigText !== undefined) {
+      sidecarSignatures[sigName] = sigText;
     }
   }
 }

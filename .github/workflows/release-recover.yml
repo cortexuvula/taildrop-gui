@@ -101,6 +101,14 @@ jobs:
                 repo: context.repo.repo,
                 ref: 'heads/master',
               });
+              if (
+                !refData ||
+                Array.isArray(refData) ||
+                (refData.ref !== undefined && refData.ref !== 'refs/heads/master') ||
+                !refData.object?.sha
+              ) {
+                throw new Error('Unexpected response for refs/heads/master');
+              }
               remoteSha = refData.object.sha;
             } catch (e) {
               errors.push(`Failed to fetch remote master ref: ${e.message}`);
@@ -150,6 +158,14 @@ jobs:
                 repo: context.repo.repo,
                 ref: 'tags/' + pin.tagName,
               });
+              if (
+                !data ||
+                Array.isArray(data) ||
+                (data.ref !== undefined && data.ref !== 'refs/tags/' + pin.tagName) ||
+                !data.object?.sha
+              ) {
+                throw new Error(`Exact tag ref refs/tags/${pin.tagName} not found`);
+              }
               tag = data;
             } catch (e) {
               core.setFailed(`Failed to fetch tag ref: ${e.message}`);
@@ -345,13 +361,16 @@ jobs:
             }
 
             core.info(`All ${assets.length} assets verified against pin — id, name, size, digest OK`);
-            // Write asset names and download URLs for the next step.
+            // Write asset names and canonical tag-pinned download URLs for downstream steps.
+            // Draft API responses expose temporary untagged-* URLs that contradict Phase 7's
+            // canonical tag-pinned URL check, so synthesize the published tag URL here.
+            const tagDownloadBase = `https://github.com/${context.repo.owner}/${context.repo.repo}/releases/download/${encodeURIComponent(pin.tagName)}`;
             core.setOutput('asset_names', JSON.stringify(assets.map((a) => a.name)));
             core.setOutput('asset_list', JSON.stringify(assets.map((a) => ({
               id: a.id,
               name: a.name,
               url: a.url,
-              browser_download_url: a.browser_download_url,
+              browser_download_url: `${tagDownloadBase}/${encodeURIComponent(a.name)}`,
               size: a.size,
             }))));
 
@@ -362,6 +381,7 @@ jobs:
         env:
           ASSETS_JSON: ${{ steps.assets.outputs.asset_list }}
           PIN: ${{ steps.identity.outputs.pin }}
+          REPO_SLUG: ${{ github.repository }}
           # gh needs GH_TOKEN explicitly mapped for shell steps; github-script
           # steps get the token injected via octokit, but raw bash does not inherit it.
           GH_TOKEN: ${{ github.token }}
@@ -369,8 +389,8 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/recovery-assets
 
-          # Parse asset list from step output.
-          ASSETS='${{ steps.assets.outputs.asset_list }}'
+          # Parse asset list from env (avoid shell interpolation of step outputs).
+          ASSETS="$ASSETS_JSON"
           if [ -z "$ASSETS" ] || [ "$ASSETS" = "[]" ]; then
             echo "::error::Asset list is empty"
             exit 1
@@ -380,7 +400,7 @@ jobs:
           # Accept header for binary content.  We use gh api instead
           # of the browser_download_url because draft releases are
           # behind an untagged URL that requires authentication.
-          echo "$ASSETS" | node -e "
+          printf '%s\n' "$ASSETS" | node -e "
             const assets = JSON.parse(require('fs').readFileSync('/dev/stdin', 'utf8').trim());
             for (const a of assets) {
               console.log(a.id + '|' + a.name);
@@ -389,9 +409,9 @@ jobs:
             echo "Downloading ${name} (id=${id})..."
             gh api \
               --header 'Accept: application/octet-stream' \
-              "/repos/${{ github.repository }}/releases/assets/${id}" \
-              > "/tmp/recovery-assets/${name}" 2>/dev/null
-            actual_size=$(stat -f %z "/tmp/recovery-assets/${name}" 2>/dev/null || stat -c %s "/tmp/recovery-assets/${name}" 2>/dev/null)
+              "/repos/${REPO_SLUG}/releases/assets/${id}" \
+              > "/tmp/recovery-assets/${name}"
+            actual_size=$(stat -c %s "/tmp/recovery-assets/${name}")
             echo "Downloaded ${name}: ${actual_size} bytes"
           done
 
@@ -533,6 +553,14 @@ jobs:
                 repo: context.repo.repo,
                 ref: 'tags/' + pin.tagName,
               });
+              if (
+                !refData ||
+                Array.isArray(refData) ||
+                (refData.ref !== undefined && refData.ref !== 'refs/tags/' + pin.tagName) ||
+                !refData.object?.sha
+              ) {
+                throw new Error(`Exact tag ref refs/tags/${pin.tagName} not found`);
+              }
               tagRef = refData;
               const { data: objData } = await github.rest.git.getTag({
                 owner: context.repo.owner,
@@ -673,6 +701,14 @@ jobs:
                 repo: context.repo.repo,
                 ref: 'tags/' + pin.tagName,
               });
+              if (
+                !refData ||
+                Array.isArray(refData) ||
+                (refData.ref !== undefined && refData.ref !== 'refs/tags/' + pin.tagName) ||
+                !refData.object?.sha
+              ) {
+                throw new Error(`Exact tag ref refs/tags/${pin.tagName} not found`);
+              }
               tagRef = refData;
               const { data: objData } = await github.rest.git.getTag({
                 owner: context.repo.owner,

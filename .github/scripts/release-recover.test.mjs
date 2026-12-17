@@ -914,3 +914,35 @@ test("#16 & #23 recovery workflow contract: shared concurrency lock and make_lat
   assert.match(wf, /group:\s*taildrop-release-publish/);
   assert.match(wf, /make_latest:\s*'false'/);
 });
+
+test("#53 recovery Phase 7 contract: canonical tag-pinned releaseAssets pass while untagged-* draft URLs fail", async () => {
+  const { tinyPin, reality } = makeTinyValidRecoveryFixture();
+  const canonicalAssets = tinyPin.assets.map((a) => ({
+    id: a.id,
+    name: a.name,
+    browser_download_url: `https://github.com/${PIN.repo}/releases/download/${encodeURIComponent(PIN.tagName)}/${encodeURIComponent(a.name)}`,
+  }));
+  let canonicalCalls = 0;
+  const rOk = await evaluateRecovery(
+    { ...reality, releaseAssets: canonicalAssets },
+    tinyPin,
+    async () => { canonicalCalls++; },
+  );
+  assert.equal(rOk.ok, true, `expected canonical releaseAssets to pass, got: ${JSON.stringify(rOk.errors)}`);
+  assert.equal(canonicalCalls, 1);
+
+  const untaggedAssets = tinyPin.assets.map((a) => ({
+    id: a.id,
+    name: a.name,
+    browser_download_url: `https://github.com/${PIN.repo}/releases/download/untagged-abc123/${encodeURIComponent(a.name)}`,
+  }));
+  let draftCalls = 0;
+  const rBad = await evaluateRecovery(
+    { ...reality, releaseAssets: untaggedAssets },
+    tinyPin,
+    async () => { draftCalls++; },
+  );
+  assert.equal(rBad.ok, false);
+  assert.equal(draftCalls, 0);
+  assert.ok(rBad.errors.some((m) => m.includes("browser_download_url")));
+});

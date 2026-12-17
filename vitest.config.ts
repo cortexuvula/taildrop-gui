@@ -1,17 +1,32 @@
 import { defineConfig } from "vitest/config";
 
+const DOM_TEST_GLOBS = [
+  "src/hooks/__tests__/**/*.test.{ts,tsx}",
+  "src/components/**/*.test.{ts,tsx}",
+];
+
 export default defineConfig({
   test: {
-    environment: "node",
+    // Vitest 4 replaced `environmentMatchGlobs` with `test.projects`.
     // Vitest must not discover Playwright's e2e/*.test.ts files — importing
     // them outside the Playwright runner throws "test() called here" and
     // fails the whole suite. They run via `npm run test:e2e` instead.
-    include: ["src/**/*.test.{ts,tsx}"],
-    // Hook/interaction tests opt into jsdom per-file via a docblock:
-    //   // @vitest-environment jsdom
-    environmentMatchGlobs: [
-      ["src/hooks/__tests__/**", "jsdom"],
-      ["src/components/__tests__/**", "jsdom"],
+    projects: [
+      {
+        test: {
+          name: "dom",
+          environment: "jsdom",
+          include: DOM_TEST_GLOBS,
+        },
+      },
+      {
+        test: {
+          name: "node",
+          environment: "node",
+          include: ["src/**/*.test.{ts,tsx}"],
+          exclude: DOM_TEST_GLOBS,
+        },
+      },
     ],
   },
 });

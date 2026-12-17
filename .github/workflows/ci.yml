@@ -70,6 +70,12 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: npm test
 
+      - name: Release & updater manifest script tests
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          node --test .github/scripts/updater-manifest.test.mjs .github/scripts/release-recover.test.mjs
+          node .github/scripts/release-recover-probe.mjs
+
       - name: Install Playwright browsers
         if: matrix.os == 'ubuntu-24.04'
         run: npx playwright install --with-deps chromium

@@ -14,8 +14,28 @@ export const EXPECTED_PLATFORMS = [
   "windows-x86_64",
 ];
 
+const CONDITIONAL_INSTALLER_PLATFORMS = [
+  {
+    platform: "windows-x86_64-msi",
+    matches: (name) => name.endsWith(".msi") || name.endsWith(".msi.zip"),
+  },
+  {
+    platform: "linux-x86_64-deb",
+    matches: (name) => name.endsWith(".deb"),
+  },
+  {
+    platform: "linux-x86_64-rpm",
+    matches: (name) => name.endsWith(".rpm"),
+  },
+];
+
 // RFC 8410 Ed25519 SubjectPublicKeyInfo (SPKI) DER prefix for a 32-byte raw key.
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+const STRICT_STANDARD_BASE64_RE =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 const SEMVER_RE =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
@@ -112,14 +132,25 @@ export function shouldMarkLatest({ candidateTag, existingStableTags = [] }) {
   return true;
 }
 
+/** Check that a decoded asset basename cannot traverse paths or address a directory. */
+export function isSafeAssetBasename(name) {
+  if (typeof name !== "string" || name.length === 0) return false;
+  if (name === "." || name === "..") return false;
+  if (name.includes("/") || name.includes("\\") || name.includes("\0")) return false;
+  return true;
+}
+
 /** Read the referenced asset name out of an updater URL (last path segment). */
 export function assetNameFromUrl(url) {
   if (typeof url !== "string") return null;
   try {
     const parsed = new URL(url);
+    if (parsed.pathname.endsWith("/")) return null;
     const segments = parsed.pathname.split("/").filter(Boolean);
     const last = segments[segments.length - 1];
-    return last ? decodeURIComponent(last) : null;
+    if (!last) return null;
+    const decoded = decodeURIComponent(last);
+    return isSafeAssetBasename(decoded) ? decoded : null;
   } catch {
     return null;
   }
@@ -154,14 +185,80 @@ export function expectedExtensionsForTarget(target) {
   }
 }
 
-function decodeMinisignText(input) {
+/** Return true iff `value` is strict RFC 4648 standard Base64 (no whitespace, canonical padding). */
+export function isStrictStandardBase64(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length % 4 !== 0) {
+    return false;
+  }
+  if (!STRICT_STANDARD_BASE64_RE.test(value)) {
+    return false;
+  }
+  return Buffer.from(value, "base64").toString("base64") === value;
+}
+
+/**
+ * Extract the `version:` field from a minisign trusted comment (`\t`-separated key:value pairs),
+ * matching `tauri-plugin-updater` v2.14.1 (`signed_version`).
+ */
+export function extractSignedVersion(trustedComment) {
+  if (typeof trustedComment !== "string") return null;
+  for (const field of trustedComment.split("\t")) {
+    if (field.startsWith("version:")) {
+      return field.slice("version:".length);
+    }
+  }
+  return null;
+}
+
+function parseExactRustSemver(value) {
+  if (typeof value !== "string") return null;
+  const stripped = value.replace(/^v+/, "");
+  if (stripped !== stripped.trim() || stripped.startsWith("V")) return null;
+  return parseSemver(stripped);
+}
+
+function signedVersionMatches(signedVersion, expectedVersion) {
+  const parsedSigned = parseExactRustSemver(signedVersion);
+  const parsedExpected = parseExactRustSemver(String(expectedVersion));
+  return parsedSigned && parsedExpected
+    ? parsedSigned.version === parsedExpected.version
+    : signedVersion === String(expectedVersion);
+}
+
+function decodeMinisignText(input, { strictBase64 = false } = {}) {
   if (typeof input !== "string" || input.trim() === "") {
     throw new Error("empty minisign payload");
+  }
+  if (strictBase64) {
+    if (!isStrictStandardBase64(input)) {
+      throw new Error(
+        "minisign payload must be strict standard base64 without whitespace or missing padding",
+      );
+    }
+    let decoded;
+    try {
+      decoded = UTF8_FATAL_DECODER.decode(Buffer.from(input, "base64")).trim();
+    } catch {
+      throw new Error("base64-decoded minisign payload is not valid UTF-8");
+    }
+    if (!decoded.startsWith("untrusted comment:")) {
+      throw new Error("base64-decoded payload is not minisign text");
+    }
+    return decoded;
   }
   const trimmed = input.trim();
   if (trimmed.startsWith("untrusted comment:")) return trimmed;
   // Tauri stores base64-encoded minisign text in tauri.conf.json pubkey and latest.json signature.
-  const decoded = Buffer.from(trimmed, "base64").toString("utf8").trim();
+  const compact = trimmed.replace(/\s+/g, "");
+  if (!isStrictStandardBase64(compact)) {
+    throw new Error("payload is neither raw nor valid base64-encoded minisign text");
+  }
+  let decoded;
+  try {
+    decoded = UTF8_FATAL_DECODER.decode(Buffer.from(compact, "base64")).trim();
+  } catch {
+    throw new Error("base64-decoded minisign payload is not valid UTF-8");
+  }
   if (!decoded.startsWith("untrusted comment:")) {
     throw new Error("payload is neither raw nor base64-encoded minisign text");
   }
@@ -174,6 +271,9 @@ export function parseMinisignPublicKey(pubkeyInput) {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length < 2 || !lines[0].startsWith("untrusted comment:")) {
     throw new Error("invalid minisign public key format");
+  }
+  if (!isStrictStandardBase64(lines[1])) {
+    throw new Error("invalid base64 in minisign public key line");
   }
   const raw = Buffer.from(lines[1], "base64");
   if (raw.length !== 42) {
@@ -191,8 +291,8 @@ export function parseMinisignPublicKey(pubkeyInput) {
 }
 
 /** Parse a Tauri / minisign signature (base64-wrapped or raw 4-line `.sig` text). */
-export function parseMinisignSignature(signatureInput) {
-  const text = decodeMinisignText(signatureInput);
+export function parseMinisignSignature(signatureInput, { strictBase64 = false } = {}) {
+  const text = decodeMinisignText(signatureInput, { strictBase64 });
   const lines = text.split(/\r?\n/);
   if (lines.length < 4) {
     throw new Error(`invalid minisign signature: expected 4 lines, got ${lines.length}`);
@@ -200,7 +300,11 @@ export function parseMinisignSignature(signatureInput) {
   if (!lines[0].startsWith("untrusted comment:")) {
     throw new Error("minisign signature missing untrusted comment header");
   }
-  const sigBlock = Buffer.from(lines[1].trim(), "base64");
+  const sigLine = lines[1].trim();
+  if (!isStrictStandardBase64(sigLine)) {
+    throw new Error("invalid base64 in minisign signature block");
+  }
+  const sigBlock = Buffer.from(sigLine, "base64");
   if (sigBlock.length !== 74) {
     throw new Error(`invalid minisign signature block length: expected 74 bytes, got ${sigBlock.length}`);
   }
@@ -214,7 +318,11 @@ export function parseMinisignSignature(signatureInput) {
     throw new Error("minisign signature missing trusted comment line");
   }
   const trustedComment = lines[2].slice("trusted comment:".length).trimStart();
-  const globalSigBytes = Buffer.from(lines[3].trim(), "base64");
+  const globalSigLine = lines[3].trim();
+  if (!isStrictStandardBase64(globalSigLine)) {
+    throw new Error("invalid base64 in minisign global signature line");
+  }
+  const globalSigBytes = Buffer.from(globalSigLine, "base64");
   if (globalSigBytes.length !== 64) {
     throw new Error(
       `invalid minisign global signature length: expected 64 bytes, got ${globalSigBytes.length}`,
@@ -234,15 +342,22 @@ export function parseMinisignSignature(signatureInput) {
 /**
  * Cryptographically verify an artifact's minisign signature against the configured
  * Ed25519 public key (Finding #21). Supports both prehashed (`ED`, BLAKE2b-512)
- * and legacy (`Ed`, raw message) signatures, plus trusted-comment global signature.
+ * and legacy (`Ed`, raw message) signatures, plus trusted-comment global signature
+ * and `tauri-plugin-updater` v2.14.1 `version:` binding in the trusted comment.
  */
-export function verifyMinisignSignature({ artifactBytes, signatureText, pubkeyBase64 }) {
+export function verifyMinisignSignature({
+  artifactBytes,
+  signatureText,
+  pubkeyBase64,
+  expectedVersion,
+  strictBase64 = false,
+}) {
   try {
     if (!Buffer.isBuffer(artifactBytes) && !(artifactBytes instanceof Uint8Array)) {
       return { ok: false, error: "artifactBytes must be a Buffer or Uint8Array" };
     }
     const pub = parseMinisignPublicKey(pubkeyBase64);
-    const sig = parseMinisignSignature(signatureText);
+    const sig = parseMinisignSignature(signatureText, { strictBase64 });
     if (sig.keyIdHex !== pub.keyIdHex) {
       return {
         ok: false,
@@ -261,7 +376,16 @@ export function verifyMinisignSignature({ artifactBytes, signatureText, pubkeyBa
     if (!globalValid) {
       return { ok: false, error: "minisign trusted-comment global signature verification failed" };
     }
-    return { ok: true, keyIdHex: pub.keyIdHex, alg: sig.alg };
+    const signedVersion = extractSignedVersion(sig.trustedComment);
+    if (expectedVersion !== undefined && signedVersion !== null) {
+      if (!signedVersionMatches(signedVersion, expectedVersion)) {
+        return {
+          ok: false,
+          error: `minisign trusted comment version "${signedVersion}" does not match expected version "${expectedVersion}"`,
+        };
+      }
+    }
+    return { ok: true, keyIdHex: pub.keyIdHex, alg: sig.alg, signedVersion };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
@@ -299,17 +423,27 @@ export function generateUpdaterManifest({
     return matches[0];
   };
 
+  const findOptionalSingle = (predicate, label) => {
+    const matches = uploadedAssets.filter(predicate);
+    if (matches.length === 0) return null;
+    if (matches.length > 1) {
+      throw new Error(
+        `Ambiguous release assets for ${label}: ${matches.map((m) => m.name).join(", ")}`,
+      );
+    }
+    return matches[0];
+  };
+
   const entryFor = (asset) => {
     const sigName = `${asset.name}.sig`;
     const rawSig = sigContentsByName?.[sigName];
     if (typeof rawSig !== "string" || rawSig.trim() === "") {
       throw new Error(`Missing signature sidecar "${sigName}" for asset "${asset.name}"`);
     }
-    // Tauri v2 updater expects base64-encoded `.sig` file contents in latest.json.
-    const trimmed = rawSig.trim();
-    const encodedSig = trimmed.startsWith("untrusted comment:")
-      ? Buffer.from(trimmed, "utf8").toString("base64")
-      : trimmed;
+    // Tauri v2 updater decodes `signature` with strict standard Base64 (no whitespace).
+    // Decode raw or pre-base64 `.sig` contents and re-encode cleanly without whitespace.
+    const normalizedSigText = decodeMinisignText(rawSig);
+    const encodedSig = Buffer.from(normalizedSigText, "utf8").toString("base64");
     return {
       url: asset.browser_download_url,
       signature: encodedSig,
@@ -341,17 +475,21 @@ export function generateUpdaterManifest({
     "windows-x86_64-nsis": { ...winNsisEntry },
   };
 
-  // Optional installer-specific variants if present with valid .sig sidecars.
-  const winMsi = uploadedAssets.find((a) => a.name.endsWith(".msi") || a.name.endsWith(".msi.zip"));
-  if (winMsi && sigContentsByName?.[`${winMsi.name}.sig`]) {
+  // Installer-specific variants: if an installer asset is shipped, require a unique match
+  // and a valid `.sig` sidecar (never silently omit, which breaks installed .deb/.rpm/.msi clients).
+  const winMsi = findOptionalSingle(
+    (a) => a.name.endsWith(".msi") || a.name.endsWith(".msi.zip"),
+    "Windows MSI installer",
+  );
+  if (winMsi) {
     platforms["windows-x86_64-msi"] = entryFor(winMsi);
   }
-  const linuxDeb = uploadedAssets.find((a) => a.name.endsWith(".deb"));
-  if (linuxDeb && sigContentsByName?.[`${linuxDeb.name}.sig`]) {
+  const linuxDeb = findOptionalSingle((a) => a.name.endsWith(".deb"), "Linux DEB package");
+  if (linuxDeb) {
     platforms["linux-x86_64-deb"] = entryFor(linuxDeb);
   }
-  const linuxRpm = uploadedAssets.find((a) => a.name.endsWith(".rpm"));
-  if (linuxRpm && sigContentsByName?.[`${linuxRpm.name}.sig`]) {
+  const linuxRpm = findOptionalSingle((a) => a.name.endsWith(".rpm"), "Linux RPM package");
+  if (linuxRpm) {
     platforms["linux-x86_64-rpm"] = entryFor(linuxRpm);
   }
 
@@ -466,6 +604,16 @@ export function validateUpdaterManifest({
       errors.push(`missing platform "${requiredPlatform}" in manifest.platforms`);
     }
   }
+  if (effectiveAssetNames) {
+    for (const { platform, matches } of CONDITIONAL_INSTALLER_PLATFORMS) {
+      const matchingAsset = effectiveAssetNames.find(matches);
+      if (matchingAsset && platforms[platform] === undefined) {
+        errors.push(
+          `missing platform "${platform}" in manifest.platforms for shipped installer asset "${matchingAsset}"`,
+        );
+      }
+    }
+  }
 
   // Finding #20: validate EVERY supplied platform entry (including installer-specific keys).
   for (const [platform, entry] of Object.entries(platforms)) {
@@ -495,9 +643,10 @@ export function validateUpdaterManifest({
           );
         }
         const segments = parsedUrl.pathname.split("/").filter(Boolean);
-        const lastSeg = segments[segments.length - 1];
+        const lastSeg = parsedUrl.pathname.endsWith("/") ? null : segments[segments.length - 1];
         try {
-          assetName = lastSeg ? decodeURIComponent(lastSeg) : null;
+          const decoded = lastSeg ? decodeURIComponent(lastSeg) : null;
+          assetName = decoded && isSafeAssetBasename(decoded) ? decoded : null;
         } catch {
           assetName = null;
         }
@@ -561,54 +710,92 @@ export function validateUpdaterManifest({
 
     if (typeof entry.signature !== "string" || entry.signature.trim() === "") {
       errors.push(`platform "${platform}" is missing a signature`);
-    } else if (cryptoRequired || sidecarSignatures || artifactBytesByName) {
-      if (entry.signature.trim().startsWith("untrusted comment:")) {
+    } else {
+      const isRawMinisign = entry.signature.trim().startsWith("untrusted comment:");
+      if (isRawMinisign) {
         errors.push(`platform "${platform}" signature must be base64-encoded minisign text for the native updater`);
+      } else if (!isStrictStandardBase64(entry.signature)) {
+        errors.push(
+          `platform "${platform}" signature must be strict standard base64 without whitespace or missing padding`,
+        );
       }
-      // Finding #21: verify exact sidecar match + cryptographic minisign signature.
-      if (assetName) {
-        const sigAssetName = `${assetName}.sig`;
-        if (effectiveAssetNames && !effectiveAssetNames.includes(sigAssetName)) {
-          errors.push(
-            `platform "${platform}" is missing sidecar signature asset "${sigAssetName}" on the release`,
-          );
-        }
-        if (sidecarSignatures) {
-          const sidecarText = sidecarSignatures[sigAssetName];
-          if (typeof sidecarText !== "string" || sidecarText.trim() === "") {
-            errors.push(`platform "${platform}" missing sidecar signature bytes for "${sigAssetName}"`);
-          } else {
-            try {
-              const manifestNorm = normalizeSignatureForComparison(entry.signature);
-              const sidecarNorm = normalizeSignatureForComparison(sidecarText);
-              if (manifestNorm !== sidecarNorm) {
+      if (cryptoRequired || sidecarSignatures || artifactBytesByName) {
+        // Finding #21: verify exact sidecar match + cryptographic minisign signature.
+        let verifiedCrypto = false;
+        if (assetName) {
+          const sigAssetName = `${assetName}.sig`;
+          if (effectiveAssetNames && !effectiveAssetNames.includes(sigAssetName)) {
+            errors.push(
+              `platform "${platform}" is missing sidecar signature asset "${sigAssetName}" on the release`,
+            );
+          }
+          if (sidecarSignatures) {
+            const sidecarText = sidecarSignatures[sigAssetName];
+            if (typeof sidecarText !== "string" || sidecarText.trim() === "") {
+              errors.push(`platform "${platform}" missing sidecar signature bytes for "${sigAssetName}"`);
+            } else if (!isRawMinisign && isStrictStandardBase64(entry.signature)) {
+              try {
+                const manifestNorm = normalizeSignatureForComparison(entry.signature);
+                const sidecarNorm = normalizeSignatureForComparison(sidecarText);
+                if (manifestNorm !== sidecarNorm) {
+                  errors.push(
+                    `platform "${platform}" manifest signature does not match sidecar "${sigAssetName}"`,
+                  );
+                }
+              } catch (e) {
+                errors.push(`platform "${platform}" has malformed minisign signature: ${e.message}`);
+              }
+            }
+          }
+          if (cryptoRequired) {
+            const bytes = artifactBytesByName?.[assetName];
+            if (!bytes) {
+              errors.push(
+                `platform "${platform}" missing artifact bytes for "${assetName}" required for cryptographic verification`,
+              );
+            } else if (pubkeyBase64 && !isRawMinisign && isStrictStandardBase64(entry.signature)) {
+              verifiedCrypto = true;
+              const verified = verifyMinisignSignature({
+                artifactBytes: bytes,
+                signatureText: entry.signature,
+                pubkeyBase64,
+                expectedVersion: expectedVersion ?? manifest.version,
+                strictBase64: true,
+              });
+              if (!verified.ok) {
                 errors.push(
-                  `platform "${platform}" manifest signature does not match sidecar "${sigAssetName}"`,
+                  `platform "${platform}" signature verification failed for "${assetName}": ${verified.error}`,
                 );
               }
-            } catch (e) {
-              errors.push(`platform "${platform}" has malformed minisign signature: ${e.message}`);
             }
           }
         }
-        if (cryptoRequired) {
-          const bytes = artifactBytesByName?.[assetName];
-          if (!bytes) {
-            errors.push(
-              `platform "${platform}" missing artifact bytes for "${assetName}" required for cryptographic verification`,
-            );
-          } else if (pubkeyBase64) {
-            const verified = verifyMinisignSignature({
-              artifactBytes: bytes,
-              signatureText: entry.signature,
-              pubkeyBase64,
-            });
-            if (!verified.ok) {
+        if (!verifiedCrypto && !isRawMinisign && isStrictStandardBase64(entry.signature)) {
+          try {
+            const parsedSig = parseMinisignSignature(entry.signature, { strictBase64: true });
+            const signedVersion = extractSignedVersion(parsedSig.trustedComment);
+            const targetVer = expectedVersion ?? manifest.version;
+            if (targetVer !== undefined && signedVersion !== null && !signedVersionMatches(signedVersion, targetVer)) {
               errors.push(
-                `platform "${platform}" signature verification failed for "${assetName}": ${verified.error}`,
+                `platform "${platform}" signature trusted comment version "${signedVersion}" does not match expected version "${targetVer}"`,
               );
             }
+          } catch {
+            // Non-crypto mode may use synthetic non-minisign test fixtures; crypto mode checks above.
           }
+        }
+      } else if (!isRawMinisign && isStrictStandardBase64(entry.signature)) {
+        try {
+          const parsedSig = parseMinisignSignature(entry.signature, { strictBase64: true });
+          const signedVersion = extractSignedVersion(parsedSig.trustedComment);
+          const targetVer = expectedVersion ?? manifest.version;
+          if (targetVer !== undefined && signedVersion !== null && !signedVersionMatches(signedVersion, targetVer)) {
+            errors.push(
+              `platform "${platform}" signature trusted comment version "${signedVersion}" does not match expected version "${targetVer}"`,
+            );
+          }
+        } catch {
+          // Non-crypto mode may use synthetic base64 fixtures.
         }
       }
     }

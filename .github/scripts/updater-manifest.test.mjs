@@ -9,13 +9,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   assetNameFromUrl,
   compareSemver,
   generateUpdaterManifest,
+  isStrictStandardBase64,
   normalizeVersion,
   parseMinisignPublicKey,
   parseSemver,
@@ -372,7 +373,7 @@ test("#4, #5, #15, #17, #18, #19, #21, #23: full release-workflow-core lifecycle
       git: {
         getRef: async ({ ref }) => {
           if (ref === `tags/${VERSION}` || ref === "tags/v0.19.0-rc.1") {
-            return { data: { object: { type: "tag", sha: tagObjSha } } };
+            return { data: { ref: `refs/${ref}`, object: { type: "tag", sha: tagObjSha } } };
           }
           const err = new Error("Not Found");
           err.status = 404;
@@ -587,4 +588,348 @@ test("#4, #5, #15, #17, #18, #19, #21, #23: full release-workflow-core lifecycle
   assert.equal(prePub.prerelease, true);
   assert.equal(prePub.makeLatest, false);
   assert.equal(updateReleaseCalls.at(-1).make_latest, "false");
+});
+
+// ─── Audit regression tests (#20, #21, #54, #55, #57, #58, #71) ──────────────
+
+test("#21: generateUpdaterManifest fails closed on missing .deb/.rpm/.msi .sig or ambiguous installer assets", () => {
+  for (const [assetName, expectedPlatform] of [
+    ["TailDrop_0.18.3_amd64.deb", "linux-x86_64-deb"],
+    ["TailDrop-0.18.3-1.x86_64.rpm", "linux-x86_64-rpm"],
+    ["TailDrop_0.18.3_x64_en-US.msi", "windows-x86_64-msi"],
+  ]) {
+    const { uploadedAssets, sigContentsByName, manifest } = buildSignedFixtureSet();
+    const missingSig = { ...sigContentsByName };
+    delete missingSig[`${assetName}.sig`];
+    assert.throws(
+      () =>
+        generateUpdaterManifest({
+          version: VERSION,
+          tag: VERSION,
+          uploadedAssets,
+          sigContentsByName: missingSig,
+        }),
+      /Missing signature sidecar/,
+      `expected missing sidecar error for ${assetName}`,
+    );
+
+    const dupAssets = [
+      ...uploadedAssets,
+      {
+        id: 9999,
+        name: `extra_${assetName}`,
+        browser_download_url: `https://github.com/${REPO}/releases/download/${VERSION}/extra_${assetName}`,
+      },
+    ];
+    assert.throws(
+      () =>
+        generateUpdaterManifest({
+          version: VERSION,
+          tag: VERSION,
+          uploadedAssets: dupAssets,
+          sigContentsByName,
+        }),
+      /Ambiguous release assets/,
+      `expected ambiguous asset error for ${assetName}`,
+    );
+
+    const omittedPlatform = structuredClone(manifest);
+    delete omittedPlatform.platforms[expectedPlatform];
+    const res = validateUpdaterManifest({
+      manifest: omittedPlatform,
+      expectedVersion: VERSION,
+      expectedRepo: REPO,
+      expectedTag: VERSION,
+      releaseAssets: uploadedAssets,
+    });
+    assert.equal(res.ok, false, `expected validation failure when ${expectedPlatform} is omitted`);
+    assert.ok(
+      res.errors.some((e) => e.includes(`missing platform "${expectedPlatform}"`)),
+      `expected missing platform error for ${expectedPlatform}, got: ${JSON.stringify(res.errors)}`,
+    );
+  }
+});
+
+test("#54: rejects SemVer +build metadata tags and GitHub-normalized uploaded asset filenames", async () => {
+  const github = {
+    rest: {
+      git: {
+        getRef: async () => {
+          throw new Error("should not query git ref for rejected +build tag");
+        },
+      },
+    },
+  };
+  await assert.rejects(
+    resolveReleaseTag({
+      github,
+      owner: "cortexuvula",
+      repo: "taildrop-gui",
+      eventName: "workflow_dispatch",
+      dispatchVersion: "v0.18.5+build.1",
+    }),
+    /build metadata/,
+  );
+
+  const { keypair, artifacts, sigContentsByName } = buildSignedFixtureSet({ tag: VERSION, version: "0.18.3" });
+  const fileMap = new Map();
+  const localFiles = [];
+  for (const [name, bytes] of Object.entries(artifacts)) {
+    fileMap.set(`/build/${name}`, bytes);
+    localFiles.push(`/build/${name}`);
+    fileMap.set(`/build/${name}.sig`, Buffer.from(sigContentsByName[`${name}.sig`], "utf8"));
+    localFiles.push(`/build/${name}.sig`);
+  }
+  const renamingGithub = {
+    rest: {
+      repos: {
+        getRelease: async () => ({ data: { id: 500, tag_name: VERSION, draft: true } }),
+        listReleaseAssets: async () => ({ data: [] }),
+        deleteReleaseAsset: async () => {},
+        uploadReleaseAsset: async ({ name }) => ({
+          data: { id: 1, name: `normalized-${name}` },
+        }),
+      },
+    },
+  };
+  await assert.rejects(
+    uploadAssetsAndBuildManifest({
+      github: renamingGithub,
+      owner: "cortexuvula",
+      repo: "taildrop-gui",
+      releaseId: 500,
+      tag: VERSION,
+      localFiles,
+      tauriConfJson: { plugins: { updater: { pubkey: keypair.pubkeyBase64 } } },
+      readFile: (p) => fileMap.get(p),
+    }),
+    /GitHub normalized uploaded asset name/,
+  );
+});
+
+test("#55: enforces strict standard Base64 without whitespace and trusted-comment version: binding", () => {
+  const { keypair, artifacts, sigContentsByName, uploadedAssets, manifest } = buildSignedFixtureSet();
+
+  // Pre-base64 .sig with wrapped newlines is cleanly re-encoded by generateUpdaterManifest.
+  const wrappedSigs = { ...sigContentsByName };
+  const appImageSigName = "TailDrop_0.18.3_amd64.AppImage.sig";
+  const b64 = Buffer.from(sigContentsByName[appImageSigName], "utf8").toString("base64");
+  wrappedSigs[appImageSigName] = `${b64.slice(0, 20)}\n${b64.slice(20)}\n`;
+  const generated = generateUpdaterManifest({
+    version: VERSION,
+    tag: VERSION,
+    uploadedAssets,
+    sigContentsByName: wrappedSigs,
+  });
+  assert.equal(isStrictStandardBase64(generated.platforms["linux-x86_64"].signature), true);
+  assert.ok(!/\s/.test(generated.platforms["linux-x86_64"].signature));
+
+  // Whitespace or stripped padding in manifest entry.signature MUST fail closed.
+  const wrappedManifest = structuredClone(manifest);
+  wrappedManifest.platforms["linux-x86_64"].signature = `${b64.slice(0, 20)}\n${b64.slice(20)}`;
+  const rWrap = validateUpdaterManifest({
+    manifest: wrappedManifest,
+    expectedVersion: VERSION,
+    expectedRepo: REPO,
+    expectedTag: VERSION,
+    releaseAssets: uploadedAssets,
+    sidecarSignatures: sigContentsByName,
+    artifactBytesByName: artifacts,
+    pubkeyBase64: keypair.pubkeyBase64,
+    requireCryptographicVerification: true,
+  });
+  assert.equal(rWrap.ok, false);
+  assert.ok(rWrap.errors.some((e) => e.includes("strict standard base64")));
+
+  const unpaddedManifest = structuredClone(manifest);
+  unpaddedManifest.platforms["linux-x86_64"].signature = manifest.platforms["linux-x86_64"].signature.replace(/=+$/, "");
+  if (unpaddedManifest.platforms["linux-x86_64"].signature.length % 4 !== 0) {
+    const rPad = validateUpdaterManifest({ manifest: unpaddedManifest, expectedVersion: VERSION });
+    assert.equal(rPad.ok, false);
+    assert.ok(rPad.errors.some((e) => e.includes("strict standard base64")));
+  }
+
+  // Trusted comment version: matching passes (with or without leading v); mismatching fails closed.
+  const bytes = Buffer.from("signed-binary-for-version-test");
+  const matchSig = keypair.sign(bytes, {
+    trustedComment: "timestamp:1700000000\tfile:app.AppImage\tversion:0.18.3",
+  });
+  assert.equal(
+    verifyMinisignSignature({
+      artifactBytes: bytes,
+      signatureText: matchSig.base64Sig,
+      pubkeyBase64: keypair.pubkeyBase64,
+      expectedVersion: "v0.18.3",
+      strictBase64: true,
+    }).ok,
+    true,
+  );
+  const mismatchSig = keypair.sign(bytes, {
+    trustedComment: "timestamp:1700000000\tfile:app.AppImage\tversion:0.18.2",
+  });
+  const mismatchRes = verifyMinisignSignature({
+    artifactBytes: bytes,
+    signatureText: mismatchSig.base64Sig,
+    pubkeyBase64: keypair.pubkeyBase64,
+    expectedVersion: "v0.18.3",
+    strictBase64: true,
+  });
+  assert.equal(mismatchRes.ok, false);
+  assert.match(mismatchRes.error, /trusted comment version "0\.18\.2" does not match/);
+
+  // Manifest validation also fails closed when a platform's signed trusted-comment version mismatches.
+  const mismatchArtifacts = { ...artifacts, "TailDrop_0.18.3_amd64.AppImage": bytes };
+  const mismatchSidecars = { ...sigContentsByName, [appImageSigName]: mismatchSig.rawSigText };
+  const mismatchManifest = generateUpdaterManifest({
+    version: VERSION,
+    tag: VERSION,
+    uploadedAssets,
+    sigContentsByName: mismatchSidecars,
+  });
+  const rVer = validateUpdaterManifest({
+    manifest: mismatchManifest,
+    expectedVersion: VERSION,
+    expectedRepo: REPO,
+    expectedTag: VERSION,
+    releaseAssets: uploadedAssets,
+    sidecarSignatures: mismatchSidecars,
+    artifactBytesByName: mismatchArtifacts,
+    pubkeyBase64: keypair.pubkeyBase64,
+    requireCryptographicVerification: true,
+  });
+  assert.equal(rVer.ok, false);
+  assert.ok(rVer.errors.some((e) => e.includes("trusted comment version")));
+});
+
+test("#57: resolveReleaseTag rejects git.getRef prefix-match array and mismatched ref without TypeError", async () => {
+  const prefixArrayGithub = {
+    rest: {
+      git: {
+        getRef: async () => ({
+          data: [
+            { ref: "refs/tags/v0.18.5-rc.1", object: { type: "commit", sha: "a".repeat(40) } },
+          ],
+        }),
+      },
+    },
+  };
+  await assert.rejects(
+    resolveReleaseTag({
+      github: prefixArrayGithub,
+      owner: "cortexuvula",
+      repo: "taildrop-gui",
+      eventName: "workflow_dispatch",
+      dispatchVersion: "v0.18.5",
+    }),
+    /Tag "v0\.18\.5" does not exist/,
+  );
+
+  const wrongRefGithub = {
+    rest: {
+      git: {
+        getRef: async () => ({
+          data: { ref: "refs/tags/v0.18.5-rc.1", object: { type: "commit", sha: "a".repeat(40) } },
+        }),
+      },
+    },
+  };
+  await assert.rejects(
+    resolveReleaseTag({
+      github: wrongRefGithub,
+      owner: "cortexuvula",
+      repo: "taildrop-gui",
+      eventName: "workflow_dispatch",
+      dispatchVersion: "v0.18.5",
+    }),
+    /Tag "v0\.18\.5" does not exist/,
+  );
+});
+
+test("#71: rejects path traversal / separator / dot basenames and handles directories without EISDIR crash", () => {
+  for (const badUrl of [
+    `https://github.com/${REPO}/releases/download/${VERSION}/..%2F..%2Fsecret`,
+    `https://github.com/${REPO}/releases/download/${VERSION}/foo%5Cbar`,
+    `https://github.com/${REPO}/releases/download/${VERSION}/foo%00bar`,
+    `https://github.com/${REPO}/releases/download/${VERSION}/%2e`,
+    `https://github.com/${REPO}/releases/download/${VERSION}/%2e%2e`,
+  ]) {
+    assert.equal(assetNameFromUrl(badUrl), null, `expected null basename for ${badUrl}`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "taildrop-manifest-traversal-"));
+  try {
+    const { keypair, artifacts, sigContentsByName, manifest } = buildSignedFixtureSet();
+    for (const [name, bytes] of Object.entries(artifacts)) {
+      if (name === "TailDrop_0.18.3_amd64.AppImage") {
+        // Place a directory where an artifact file is expected -> must exit 1 cleanly, never EISDIR!
+        mkdirSync(join(dir, name));
+      } else {
+        writeFileSync(join(dir, name), bytes);
+      }
+      writeFileSync(join(dir, `${name}.sig`), sigContentsByName[`${name}.sig`]);
+    }
+    const travManifest = structuredClone(manifest);
+    travManifest.platforms["darwin-aarch64"].url =
+      `https://github.com/${REPO}/releases/download/${VERSION}/..%2F..%2Foutside.app.tar.gz`;
+
+    const manifestPath = join(dir, "latest.json");
+    const confPath = join(dir, "tauri.conf.json");
+    writeFileSync(manifestPath, JSON.stringify(travManifest, null, 2));
+    writeFileSync(confPath, JSON.stringify({ plugins: { updater: { pubkey: keypair.pubkeyBase64 } } }));
+
+    let failedErr;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          resolve(".github/scripts/validate-updater-manifest.mjs"),
+          "--manifest", manifestPath,
+          "--version", VERSION,
+          "--tag", VERSION,
+          "--repo", REPO,
+          "--artifacts-dir", dir,
+          "--tauri-conf", confPath,
+        ],
+        { encoding: "utf8", stdio: "pipe" },
+      );
+    } catch (e) {
+      failedErr = e;
+    }
+    assert.ok(failedErr, "expected CLI to exit non-zero");
+    assert.equal(failedErr.status, 1);
+    assert.doesNotMatch(failedErr.stderr, /EISDIR/);
+    assert.match(failedErr.stderr, /no valid asset basename/);
+    assert.match(failedErr.stderr, /missing artifact bytes/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("#20 & #58: workflow contracts keep scripts from workflow ref and run full CI/release quality gates", () => {
+  const releaseWf = readFileSync(resolve(".github/workflows/release.yml"), "utf8");
+  const ciWf = readFileSync(resolve(".github/workflows/ci.yml"), "utf8");
+
+  // #20: create-release and upload-and-validate checkout commit_sha into `path: target`
+  // so `.github/scripts/*` from the workflow ref are never overwritten under contents: write.
+  assert.match(releaseWf, /path:\s*target/);
+  assert.match(releaseWf, /target\/package\.json/);
+  assert.match(releaseWf, /target\/src-tauri\/Cargo\.toml/);
+  assert.match(releaseWf, /target\/src-tauri\/tauri\.conf\.json/);
+
+  // publish-release must check out the workflow ref (no `ref:` pointing at commit_sha).
+  const publishSection = releaseWf.slice(releaseWf.indexOf("publish-release:"));
+  assert.doesNotMatch(publishSection, /ref:\s*\$\{\{/);
+
+  // #58: ci.yml runs script unit tests and probe; release.yml runs probe and multi-OS quality-gate.
+  assert.match(ciWf, /node --test \.github\/scripts\/updater-manifest\.test\.mjs \.github\/scripts\/release-recover\.test\.mjs/);
+  assert.match(ciWf, /node \.github\/scripts\/release-recover-probe\.mjs/);
+  assert.match(releaseWf, /node \.github\/scripts\/release-recover-probe\.mjs/);
+  const qualityGateSection = releaseWf.slice(
+    releaseWf.indexOf("quality-gate:"),
+    releaseWf.indexOf("build-release:"),
+  );
+  assert.match(qualityGateSection, /ubuntu-24\.04/);
+  assert.match(qualityGateSection, /macos-latest/);
+  assert.match(qualityGateSection, /windows-latest/);
+  assert.match(qualityGateSection, /cargo test/);
 });

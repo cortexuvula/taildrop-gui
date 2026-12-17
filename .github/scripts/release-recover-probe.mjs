@@ -522,7 +522,7 @@ const pin = JSON.parse(readFileSync(PIN_PATH, "utf8"));
   try {
     const env = extractPhaseEnv(yaml, "Phase 6 — Download and hash 14 asset bytes");
 
-    // Must have GH_TOKEN mapped
+    // Must have GH_TOKEN, PIN, ASSETS_JSON, and REPO_SLUG mapped
     if (!env.GH_TOKEN) {
       fail("Phase6 shell step missing GH_TOKEN env mapping");
     }
@@ -535,15 +535,37 @@ const pin = JSON.parse(readFileSync(PIN_PATH, "utf8"));
     if (!env.ASSETS_JSON) {
       fail("Phase6 missing ASSETS_JSON env");
     }
+    if (!env.REPO_SLUG || !env.REPO_SLUG.includes("github.repository")) {
+      fail("Phase6 missing REPO_SLUG env mapping to github.repository");
+    }
 
-    // Verify the run block uses gh api
+    // Verify the run block uses gh api safely without shell-interpolating GitHub expressions,
+    // without suppressing gh api stderr, and using GNU stat -c %s (not BSD stat -f).
     const runBlock = extractPhaseRunBlock(yaml, "Phase 6 — Download and hash 14 asset bytes");
     if (!runBlock.includes("gh api")) {
       fail("Phase6 run block does not contain gh api");
     }
+    if (runBlock.includes("${{")) {
+      fail("Phase6 run block directly interpolates GitHub expressions (${{ ... }}) into bash");
+    }
+    if (!runBlock.includes('"$ASSETS_JSON"')) {
+      fail('Phase6 run block does not read assets from "$ASSETS_JSON"');
+    }
+    if (!runBlock.includes("${REPO_SLUG}")) {
+      fail("Phase6 run block does not use ${REPO_SLUG} env var");
+    }
+    if (/gh api[\s\S]*2>\/dev\/null/.test(runBlock)) {
+      fail("Phase6 run block suppresses gh api stderr with 2>/dev/null");
+    }
+    if (runBlock.includes("stat -f")) {
+      fail("Phase6 run block uses BSD stat -f on Ubuntu (GNU stat prints filesystem info)");
+    }
+    if (!runBlock.includes("stat -c %s")) {
+      fail("Phase6 run block does not use GNU stat -c %s");
+    }
 
-    console.log("   ✓ Phase6 shell step has GH_TOKEN, PIN, ASSETS_JSON env vars");
-    console.log("   ✓ Phase6 run block uses gh api for downloads");
+    console.log("   ✓ Phase6 shell step has GH_TOKEN, PIN, ASSETS_JSON, REPO_SLUG env vars");
+    console.log("   ✓ Phase6 run block avoids ${{}} shell injection, preserves gh api stderr, and uses GNU stat -c %s");
   } catch (e) {
     fail(`Phase6 probe failed: ${e.message}`);
   }
@@ -681,6 +703,109 @@ const pin = JSON.parse(readFileSync(PIN_PATH, "utf8"));
     console.log("   ✓ Phase11 correctly uses checkPublishedRelease with no error suppression");
   } catch (e) {
     fail(`Phase11 probe failed: ${e.message}`);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  Probe 8: Phase5 canonical draft URL synthesis -> Phase7 compatibility (#53)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+{
+  console.log("\n📦 Probe 8: Phase5 draft URL synthesis avoids untagged-* contradiction in Phase7...");
+  try {
+    const scriptBody = extractPhaseScript(yaml, "Phase 5 — Verify exact 14 asset identities");
+    process.env.GITHUB_WORKSPACE = REPO_ROOT;
+    process.env.PIN = JSON.stringify(pin);
+    process.env.RELEASE_ID = String(pin.releaseId);
+
+    const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+    const failures8 = [];
+    const outputs8 = {};
+    const core8 = {
+      setFailed: m => { failures8.push(m); },
+      info: () => {},
+      setOutput: (k, v) => { outputs8[k] = v; },
+    };
+    const context8 = { repo: { owner: "cortexuvula", repo: "taildrop-gui" } };
+    const github8 = {
+      rest: {
+        repos: {
+          listReleaseAssets: async () => ({
+            data: pin.assets.map((a) => ({
+              id: a.id,
+              name: a.name,
+              size: a.size,
+              digest: a.digest,
+              url: `https://api.github.com/repos/cortexuvula/taildrop-gui/releases/assets/${a.id}`,
+              // Draft GitHub API returns temporary untagged-* URLs!
+              browser_download_url: `https://github.com/cortexuvula/taildrop-gui/releases/download/untagged-deadbeef1234/${encodeURIComponent(a.name)}`,
+            })),
+          }),
+        },
+      },
+    };
+
+    await new AsyncFunction("github", "context", "core", scriptBody)(github8, context8, core8);
+    if (failures8.length > 0) {
+      fail(`Phase5 probe unexpected failures: ${JSON.stringify(failures8)}`);
+    }
+    const assetList = JSON.parse(outputs8.asset_list || "[]");
+    if (assetList.length !== pin.assets.length) {
+      fail(`Phase5 probe expected ${pin.assets.length} assets in asset_list, got ${assetList.length}`);
+    }
+    for (const item of assetList) {
+      const expectedUrl = `https://github.com/cortexuvula/taildrop-gui/releases/download/${encodeURIComponent(pin.tagName)}/${encodeURIComponent(item.name)}`;
+      if (item.browser_download_url !== expectedUrl) {
+        fail(`Phase5 probe asset "${item.name}" has non-canonical URL "${item.browser_download_url}" (expected "${expectedUrl}")`);
+      }
+      if (item.browser_download_url.includes("untagged-")) {
+        fail(`Phase5 probe leaked draft untagged-* URL for "${item.name}"`);
+      }
+    }
+    console.log("   ✓ Phase5 synthesizes canonical tag-pinned browser_download_url values compatible with Phase7");
+  } catch (e) {
+    fail(`Phase5 probe failed: ${e.message}`);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  Probe 9: Phase2 rejects git.getRef prefix-match array cleanly (#57)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+{
+  console.log("\n📦 Probe 9: Phase2 rejects git.getRef prefix-match array cleanly...");
+  try {
+    const scriptBody = extractPhaseScript(yaml, "Phase 2 — Verify tag v0.15.1 object and peeled commit");
+    process.env.GITHUB_WORKSPACE = REPO_ROOT;
+    process.env.PIN = JSON.stringify(pin);
+    const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+    const failures9 = [];
+    const core9 = {
+      setFailed: m => { failures9.push(m); },
+      info: () => {},
+      setOutput: () => {},
+    };
+    const context9 = { repo: { owner: "cortexuvula", repo: "taildrop-gui" } };
+    const github9 = {
+      rest: {
+        git: {
+          getRef: async () => ({
+            data: [{ ref: "refs/tags/v0.15.1-rc.1", object: { sha: pin.tagObjectSha } }],
+          }),
+          getTag: async () => {
+            throw new Error("should not call getTag after prefix-match array");
+          },
+        },
+      },
+    };
+    await new AsyncFunction("github", "context", "core", scriptBody)(github9, context9, core9);
+    if (failures9.length === 0 || !failures9.some((m) => m.includes("Failed to fetch tag ref"))) {
+      fail(`Phase2 array probe should have failed cleanly via core.setFailed, got: ${JSON.stringify(failures9)}`);
+    } else {
+      console.log("   ✓ Phase2 handles git.getRef prefix-match array cleanly without unhandled TypeError");
+    }
+  } catch (e) {
+    fail(`Phase2 array probe threw unhandled error: ${e.message}`);
   }
 }
 

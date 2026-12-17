@@ -69,6 +69,7 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ steps.resolve_tag.outputs.commit_sha }}
+          path: target
           persist-credentials: false
 
       - name: Verify app versions match release tag
@@ -80,9 +81,9 @@ jobs:
             import { verifyCheckoutVersions } from "./.github/scripts/release-workflow-core.mjs";
             verifyCheckoutVersions({
               tag: process.env.RELEASE_TAG,
-              packageJson: JSON.parse(readFileSync("package.json", "utf8")),
-              cargoTomlText: readFileSync("src-tauri/Cargo.toml", "utf8"),
-              tauriConfJson: JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")),
+              packageJson: JSON.parse(readFileSync("target/package.json", "utf8")),
+              cargoTomlText: readFileSync("target/src-tauri/Cargo.toml", "utf8"),
+              tauriConfJson: JSON.parse(readFileSync("target/src-tauri/tauri.conf.json", "utf8")),
             });
             console.log(`All checkout manifests match ${process.env.RELEASE_TAG}.`);
           '
@@ -114,14 +115,18 @@ jobs:
             core.info(`Created draft release ${result.releaseId} for ${process.env.RELEASE_TAG}`);
 
   # Tests/clippy/fmt/E2E/script checks must pass on the exact tagged commit
-  # before publication.
+  # across Linux, macOS, and Windows before publication.
   quality-gate:
-    name: Quality Gate
+    name: Quality Gate (${{ matrix.os }})
     needs: create-release
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -145,6 +150,7 @@ jobs:
           workspaces: ./src-tauri -> target
 
       - name: Install Linux dependencies
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -158,19 +164,29 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Build frontend
+        run: npm run build
+
       - name: Frontend tests
+        if: matrix.os == 'ubuntu-24.04'
         run: npm test
 
       - name: Release & updater manifest script tests
-        run: node --test .github/scripts/updater-manifest.test.mjs .github/scripts/release-recover.test.mjs
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          node --test .github/scripts/updater-manifest.test.mjs .github/scripts/release-recover.test.mjs
+          node .github/scripts/release-recover-probe.mjs
 
       - name: Install Playwright browsers
+        if: matrix.os == 'ubuntu-24.04'
         run: npx playwright install --with-deps chromium
 
       - name: End-to-end tests
+        if: matrix.os == 'ubuntu-24.04'
         run: npm run test:e2e
 
       - name: Rust formatting check
+        if: matrix.os == 'ubuntu-24.04'
         run: cargo fmt --all -- --check
         working-directory: src-tauri
 
@@ -346,9 +362,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Checkout workflow scripts
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Checkout exact tagged commit for updater pubkey
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.create-release.outputs.commit_sha }}
+          path: target
           persist-credentials: false
 
       - name: Download all platform artifacts
@@ -373,7 +396,7 @@ jobs:
             const dir = join(process.env.GITHUB_WORKSPACE, 'downloaded-assets');
             const localFiles = readdirSync(dir).sort().map((name) => join(dir, name));
             const tauriConfJson = JSON.parse(
-              readFileSync(join(process.env.GITHUB_WORKSPACE, 'src-tauri/tauri.conf.json'), 'utf8'),
+              readFileSync(join(process.env.GITHUB_WORKSPACE, 'target/src-tauri/tauri.conf.json'), 'utf8'),
             );
             const { manifest, uploadedAssets } = await uploadAssetsAndBuildManifest({
               github,
@@ -400,7 +423,7 @@ jobs:
             --repo "$REPO_SLUG" \
             --assets-meta release-assets-meta.json \
             --artifacts-dir downloaded-assets \
-            --tauri-conf src-tauri/tauri.conf.json
+            --tauri-conf target/src-tauri/tauri.conf.json
 
   publish-release:
     name: Publish Release
@@ -410,9 +433,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Checkout workflow scripts
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ needs.create-release.outputs.commit_sha }}
           persist-credentials: false
 
       - name: Re-verify tag binding and publish release with SemVer make_latest

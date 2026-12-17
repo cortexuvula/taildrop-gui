@@ -41,11 +41,31 @@ export async function resolveReleaseTag({
   if (!parsed) {
     throw new Error(`Invalid SemVer tag "${rawTag}" (expected vX.Y.Z or vX.Y.Z-prerelease)`);
   }
+  if (parsed.build) {
+    throw new Error(
+      `Invalid SemVer tag "${rawTag}": build metadata ("+${parsed.build}") is not supported because GitHub Releases normalizes "+" in uploaded asset filenames`,
+    );
+  }
 
   let refObj;
   try {
     const res = await github.rest.git.getRef({ owner, repo, ref: `tags/${rawTag}` });
-    refObj = res.data.object;
+    const data = res?.data;
+    if (
+      !data ||
+      Array.isArray(data) ||
+      (data.ref !== undefined && data.ref !== `refs/tags/${rawTag}`) ||
+      !data.object ||
+      typeof data.object.sha !== "string" ||
+      typeof data.object.type !== "string"
+    ) {
+      throw new Error(
+        Array.isArray(data)
+          ? `prefix-matched ${data.length} other ref(s)`
+          : `unexpected ref response (${data?.ref ?? "missing object"})`,
+      );
+    }
+    refObj = data.object;
   } catch (e) {
     throw new Error(`Tag "${rawTag}" does not exist on ${owner}/${repo}: ${e.message}`);
   }
@@ -273,6 +293,11 @@ export async function uploadAssetsAndBuildManifest({
         "content-length": bytes.length,
       },
     });
+    if (uploaded.data.name !== name) {
+      throw new Error(
+        `GitHub normalized uploaded asset name "${name}" to "${uploaded.data.name}"; refusing mismatched asset filename`,
+      );
+    }
     uploadedAssets.push({
       id: uploaded.data.id,
       name: uploaded.data.name,
@@ -322,6 +347,11 @@ export async function uploadAssetsAndBuildManifest({
       "content-length": manifestBytes.length,
     },
   });
+  if (manifestUpload.data.name !== "latest.json") {
+    throw new Error(
+      `GitHub normalized uploaded manifest name "latest.json" to "${manifestUpload.data.name}"`,
+    );
+  }
 
   return {
     manifest,
