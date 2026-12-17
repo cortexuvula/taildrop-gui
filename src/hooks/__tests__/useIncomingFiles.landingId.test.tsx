@@ -63,6 +63,27 @@ describe("Holistic U1 (#4): landingId round-trip for CLI-drained vs daemon-liste
     expect(isIncomingFile({ name: "b.txt", size: 10, landingId: 123 })).toBe(false);
   });
 
+  it("retains incoming files with the null peerName serialized by Rust", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_incoming_files") return [];
+      return null;
+    });
+    const { result, unmount } = renderHook(() => {
+      const settingsRef = useRef(baseSettings);
+      return useIncomingFiles({
+        settings: baseSettings, settingsRef, hydrated: true, appendTransfers: () => {},
+      });
+    });
+    await act(async () => { await Promise.resolve(); });
+    const payload = [{ name: "unknown-sender.txt", size: 7, peerName: null, landingId: "land-null" }];
+    expect(isIncomingFile(payload[0])).toBe(true);
+    await act(async () => { listenCallbacks.get("incoming-files-changed")!({ payload }); });
+    expect(result.current.incomingFiles).toEqual(payload);
+    expect(result.current.bridgeRef.current.peerNameFor("unknown-sender.txt")).toBeUndefined();
+    expect(result.current.bridgeRef.current.landingIdFor?.("unknown-sender.txt")).toBe("land-null");
+    unmount();
+  });
+
   it("forwards landingId on manual accept and distinguishes fresh same-name daemon arrival", async () => {
     const acceptCalls: Array<Record<string, unknown>> = [];
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {

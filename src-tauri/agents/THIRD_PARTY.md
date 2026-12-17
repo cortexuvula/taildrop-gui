@@ -12,7 +12,7 @@
 
 | File here | Source in `bin/tailfiles` | Fidelity |
 |---|---|---|
-| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Patched under Decision 1A (2026-12-15) and Holistic Finding #6 (2026-12-16): looped `syswrite` with `EINTR` retry + staged length check (Finding #2), `END` stage-cleanup guard (Finding #21), and non-blocking post-`Z` `STDIN` `select` cancellation emitting `K` + `drop_stage` (Holistic Finding #6). Upstream unmodified sha256: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes); active patched body sha256: `9eab73269808f977da7c843fa0182aa7abd8c54c41afeb2404cd4964facb3dc7` (10991 bytes). |
+| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Patched under Decision 1A (2026-12-15) and Holistic Finding #6 (2026-12-16): looped `syswrite` with `EINTR` retry + staged length check (Finding #2), `END` stage-cleanup guard (Finding #21), and non-blocking post-`Z` buffered `STDIN` `read` cancellation emitting `K` + `drop_stage` (Holistic Finding #6). Upstream unmodified sha256: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes); active patched body sha256: `1211879610df276a0ce83de3cea4257978502fa33b5cbba5281fe4f24d8ba9e9` (11315 bytes). |
 | `posix_delete.sh` | runtime value of `POSIX_DELETE_SCRIPT`, lines ~2558–2573 (`POSIX_DELETE_CMD = "xargs -0 sh -c '%s' sh"`) | Byte-identical (633 bytes, single line, no single quotes); sha256 `b00c22f6f55502cac13983a040bfb6bd82b5851e63cf500b397ab9b5f50798ff`. A trailing newline is appended for file hygiene and trimmed at Rust embed time. |
 
 The fixed bootstrap command (`AGENT_CMD`, bin/tailfiles:1264–1265) is

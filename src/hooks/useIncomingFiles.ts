@@ -429,7 +429,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
   // render) to stay StrictMode/concurrent-safe while keeping its closure fresh.
   const bridgeRef = useRef<IncomingBridge>({
     peerNameFor: (name: string) =>
-      authoritativeFilesRef.current.find((f) => f.name === name)?.peerName,
+      authoritativeFilesRef.current.find((f) => f.name === name)?.peerName ?? undefined,
     landingIdFor: (name: string) =>
       authoritativeFilesRef.current.find((f) => f.name === name)?.landingId,
     removeIncoming: (name: string) => {

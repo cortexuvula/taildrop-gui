@@ -1867,10 +1867,10 @@ mod tests {
         let hash = Sha256::digest(plugin_form.as_bytes());
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            hex, "9eab73269808f977da7c843fa0182aa7abd8c54c41afeb2404cd4964facb3dc7",
+            hex, "1211879610df276a0ce83de3cea4257978502fa33b5cbba5281fe4f24d8ba9e9",
             "the vendored body must match the pinned patched AGENT_PL"
         );
-        assert_eq!(plugin_form.len(), 10991);
+        assert_eq!(plugin_form.len(), 11315);
         assert_eq!(
             body.lines().next().unwrap(),
             "use strict; use warnings;",
@@ -3033,6 +3033,40 @@ mod loopback_tests {
             err.message.contains("rm: started deleting /tmp/a"),
             "{err:?}"
         );
+    }
+
+    /// A cancel record coalesced with Z may already be in PerlIO's buffer.
+    /// Keep stdin open to distinguish the X signal from a later EOF.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn perl_agent_observes_buffered_cancel_before_placement() {
+        let tmp = std::env::temp_dir().join(format!(
+            "taildrop-perl-buffered-cancel-{}-{}",
+            std::process::id(),
+            crate::browser::transfer::new_stage_tag()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tag = crate::browser::transfer::new_stage_tag();
+        let stage = stage_dir_name(&tag);
+        let mut ch = LocalExecChannel::spawn(AGENT_CMD).await.unwrap();
+        let mut input =
+            agent_stdin_prefix("recv", &[tmp.to_str().unwrap(), &stage, "keep"]).unwrap();
+        input.extend(f_record("one.txt", 0o644, 1_700_000_000, 3).unwrap());
+        input.extend_from_slice(b"abcZX");
+        ch.write_all(&input).await.unwrap();
+        let mut reply = [0u8; 1];
+        let result = tokio::time::timeout(Duration::from_secs(5), ch.read(&mut reply)).await;
+        // Always settle the child before checking assertions.
+        let _ = ch.close_stdin().await;
+        let rc = ch.wait_exit(Duration::from_secs(5)).await;
+        let placed = tmp.join("one.txt").exists();
+        let stage_left = tmp.join(&stage).exists();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(result.unwrap().unwrap(), 1);
+        assert_eq!(rc, Some(0), "stderr={}", ch.stderr_tail());
+        assert_eq!(reply[0], b'K', "buffered X must cancel before placement");
+        assert!(!placed, "no destination file may be placed after X");
+        assert!(!stage_left, "cancel must clean the owned stage");
     }
 
     /// Holistic U3 (#6): cooperative cross-process cancellation during

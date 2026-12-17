@@ -22,7 +22,7 @@
 #        unexpected Perl exceptions (`die`) still clean up owned staging
 #        through held directory handles (Finding #21).
 #   3. Cooperative post-Z placement cancellation (Holistic Finding #6):
-#      - Added `check_cancel` (non-blocking zero-timeout `select` on STDIN)
+#      - Added `check_cancel` (non-blocking buffered `read` on STDIN)
 #        checked before every placement/merge mutation in `place_in`; on `X`
 #        or EOF, `place_in` stops starting new mutations, unwinds cleanly,
 #        runs `drop_stage`, flushes STDOUT, and emits `K` instead of `Z`.
@@ -39,8 +39,9 @@
 # ---------------------------------------------------------------------------
 
 use strict; use warnings;
-use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_EXCL O_NOFOLLOW O_NONBLOCK :mode);
-use Errno qw(EEXIST ENOENT EINVAL ENOSYS EINTR);
+use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_EXCL O_NOFOLLOW O_NONBLOCK F_GETFL F_SETFL :mode);
+use Errno qw(EEXIST ENOENT EINVAL ENOSYS EINTR EAGAIN EWOULDBLOCK);
+use IO::Handle ();
 use POSIX ();
 use Config;
 binmode STDIN; binmode STDOUT;
@@ -57,23 +58,21 @@ sub field { local $/ = "\0"; my $f = <STDIN>; defined $f && chop($f) eq "\0" or 
 sub rec { print @_ }
 sub check_cancel {
     return 1 if $CANCELLED;
-    my $fd = fileno(STDIN);
-    return 0 unless defined $fd;
-    my $rin = '';
-    vec($rin, $fd, 1) = 1;
-    my $n = select($rin, undef, undef, 0);
-    if ($n > 0) {
-        my $buf = '';
-        my $r = sysread(STDIN, $buf, 1);
-        if (!defined $r) {
-            return 0 if $! == EINTR;
-            $CANCELLED = 1;
-            return 1;
-        }
-        $CANCELLED = 1;
-        return 1;
-    }
-    return 0;
+    # read() shares PerlIO's buffer with field() and the bootstrap. A raw
+    # sysread/select pair misses X already prefetched alongside the final Z.
+    my $flags = fcntl(STDIN, F_GETFL, 0);
+    defined $flags or bail("Can't inspect cancellation input ($!)", 2);
+    fcntl(STDIN, F_SETFL, $flags | O_NONBLOCK)
+        or bail("Can't poll cancellation input ($!)", 2);
+    my $buf = '';
+    my $r = read(STDIN, $buf, 1);
+    my $err = $! + 0;
+    STDIN->clearerr();
+    fcntl(STDIN, F_SETFL, $flags)
+        or bail("Can't restore cancellation input ($!)", 2);
+    return 0 if !defined($r) && ($err == EINTR || $err == EAGAIN || $err == EWOULDBLOCK);
+    $CANCELLED = 1;
+    return 1;
 }
 
 # rename relative to two open folders; $excl refuses to replace anything.

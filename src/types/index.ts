@@ -15,8 +15,8 @@ export interface Peer {
 export interface IncomingFile {
   name: string;
   size: number;
-  /** Peer that sent the file, when the Tailscale API exposes it. */
-  peerName?: string;
+  /** Peer that sent the file; Rust serializes an unknown sender as null. */
+  peerName?: string | null;
   /** Explicit landing identity assigned to CLI-drained incoming items (#4). */
   landingId?: string;
 }

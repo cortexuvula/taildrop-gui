@@ -97,7 +97,7 @@ export function isIncomingFile(v: unknown): v is IncomingFile {
     isFiniteNumber(v.size) &&
     v.size >= 0 &&
     (v.peer_name === undefined || isString(v.peer_name)) &&
-    (v.peerName === undefined || isString(v.peerName)) &&
+    (v.peerName == null || isString(v.peerName)) &&
     (v.landingId === undefined || isString(v.landingId))
   );
 }
