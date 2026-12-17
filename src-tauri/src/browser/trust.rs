@@ -54,32 +54,80 @@ impl TrustStore {
         self.dir.join(format!("pins.{}.json", flavor.as_str()))
     }
 
-    fn lock_file_path(&self, flavor: ServerFlavor) -> PathBuf {
-        self.dir.join(format!("pins.{}.lock", flavor.as_str()))
+    fn store_lock_path(&self) -> PathBuf {
+        self.dir.join("pins.store.lock")
     }
 
-    /// Acquire an interprocess lock for `flavor`'s pin store (Finding #29)
-    /// using Rust std `File::lock()`. Paired with `TRUST_LOCK` so both
-    /// in-process threads and concurrent app instances serialize reload,
-    /// decision, and atomic rename.
-    fn acquire_flavor_lock(&self, flavor: ServerFlavor) -> Result<std::fs::File, BrowserError> {
+    /// Acquire a single store-wide interprocess lock across all three flavor
+    /// pin files (Holistic Finding #1) so cross-flavor binding checks,
+    /// accept-new writes, and user-authorized forgets linearize atomically.
+    fn acquire_store_lock(&self) -> Result<std::fs::File, BrowserError> {
         ensure_trust_dir(&self.dir)?;
         let f = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(self.lock_file_path(flavor))
+            .open(self.store_lock_path())
             .map_err(|e| BrowserError::new(ErrorKind::Hostkey, format!("trust lock open: {e}")))?;
         f.lock()
             .map_err(|e| BrowserError::new(ErrorKind::Hostkey, format!("trust lock: {e}")))?;
         Ok(f)
     }
 
-    /// Check the offered key against the pin for (flavor, host); record it on
-    /// first contact. Returns true when a NEW pin was recorded (accept-new),
-    /// false on a pinned match. Err(hostkey) on a changed key — the caller
-    /// must refuse the connection before authenticating.
+    const ALL_FLAVORS: [ServerFlavor; 3] = [
+        ServerFlavor::TailscaleSsh,
+        ServerFlavor::Openssh,
+        ServerFlavor::OpensshWindows,
+    ];
+
+    /// Inspect which flavor (if any) currently binds `host` across all three
+    /// pin stores (Holistic Finding #1). Fails closed with `Hostkey` if
+    /// multiple flavor stores contain pins for the same host.
+    pub fn bound_flavor(&self, host: &str) -> Result<Option<(ServerFlavor, String)>, BrowserError> {
+        let _guard = TRUST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.dir.exists() {
+            return Ok(None);
+        }
+        let file_lock = self.acquire_store_lock()?;
+        let res = self.bound_flavor_locked(host);
+        let _ = file_lock.unlock();
+        res
+    }
+
+    fn bound_flavor_locked(
+        &self,
+        host: &str,
+    ) -> Result<Option<(ServerFlavor, String)>, BrowserError> {
+        let mut found: Vec<(ServerFlavor, String)> = Vec::new();
+        for f in Self::ALL_FLAVORS {
+            let pins = load_pins(&self.pin_file(f))?;
+            if let Some(key) = pins.get(host) {
+                found.push((f, key.clone()));
+            }
+        }
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.into_iter().next()),
+            _ => {
+                let names: Vec<&str> = found.iter().map(|(f, _)| f.as_str()).collect();
+                Err(BrowserError::new(
+                    ErrorKind::Hostkey,
+                    format!(
+                        "hostkey: conflicting host-key pins for {host} across multiple flavors ({}). \
+                         Remove the obsolete pin(s) in Known Hosts before reconnecting.",
+                        names.join(", ")
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// Check the offered key against the cross-flavor pin binding for `host`;
+    /// record it on first contact. Returns true when a NEW pin was recorded
+    /// (accept-new), false on a pinned match. Refuses both changed keys AND
+    /// banner-driven flavor switches (`Hostkey`) before authentication so an
+    /// unauthenticated banner can never bypass an existing pin (Holistic #1).
     pub fn check_and_record(
         &self,
         flavor: ServerFlavor,
@@ -87,8 +135,22 @@ impl TrustStore {
         offered_openssh: &str,
     ) -> Result<bool, BrowserError> {
         let _guard = TRUST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let file_lock = self.acquire_flavor_lock(flavor)?;
+        let file_lock = self.acquire_store_lock()?;
         let res = (|| {
+            if let Some((pinned_flavor, _pinned_key)) = self.bound_flavor_locked(host)? {
+                if pinned_flavor != flavor {
+                    return Err(BrowserError::new(
+                        ErrorKind::Hostkey,
+                        format!(
+                            "hostkey: changed server flavor refused — {host} is pinned as {} \
+                             but presented {}. If this change is legitimate, remove the existing \
+                             pin in Known Hosts and reconnect.",
+                            pinned_flavor.as_str(),
+                            flavor.as_str()
+                        ),
+                    ));
+                }
+            }
             let file = self.pin_file(flavor);
             let mut pins = load_pins(&file)?;
             let is_new = pin_decision(pins.get(host).map(String::as_str), offered_openssh)?;
@@ -102,11 +164,11 @@ impl TrustStore {
         res
     }
 
-    /// Remove a single pin (user-authorized rotation recovery; M2a: wired
-    /// to the Known-hosts dialog via `browser_forget_host_key`).
+    /// Remove a single pin (user-authorized rotation/flavor migration recovery;
+    /// M2a: wired to the Known-hosts dialog via `browser_forget_host_key`).
     pub fn forget(&self, flavor: ServerFlavor, host: &str) -> Result<(), BrowserError> {
         let _guard = TRUST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let file_lock = self.acquire_flavor_lock(flavor)?;
+        let file_lock = self.acquire_store_lock()?;
         let res = (|| {
             let file = self.pin_file(flavor);
             let mut pins = load_pins(&file)?;
@@ -124,25 +186,21 @@ impl TrustStore {
     /// produces — the management surface never guesses around damage.
     pub fn all_pins(&self) -> Result<Vec<(ServerFlavor, String, String)>, BrowserError> {
         let _guard = TRUST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let mut out = Vec::new();
-        for flavor in [
-            ServerFlavor::TailscaleSsh,
-            ServerFlavor::Openssh,
-            ServerFlavor::OpensshWindows,
-        ] {
-            // If the trust dir does not exist yet, there are no pins to read
-            // (avoid creating directories on read-only listing).
-            if !self.dir.exists() {
-                continue;
-            }
-            let file_lock = self.acquire_flavor_lock(flavor)?;
-            let res = load_pins(&self.pin_file(flavor));
-            let _ = file_lock.unlock();
-            for (host, key) in res? {
-                out.push((flavor, host, key));
-            }
+        if !self.dir.exists() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let file_lock = self.acquire_store_lock()?;
+        let res = (|| {
+            let mut out = Vec::new();
+            for flavor in Self::ALL_FLAVORS {
+                for (host, key) in load_pins(&self.pin_file(flavor))? {
+                    out.push((flavor, host, key));
+                }
+            }
+            Ok(out)
+        })();
+        let _ = file_lock.unlock();
+        res
     }
 }
 
@@ -303,17 +361,25 @@ mod tests {
             assert!(store
                 .check_and_record(flavor, "host-b", "ssh-ed25519 CCC")
                 .unwrap());
-            // Pins are per flavor: the same host under another flavor is a
-            // fresh accept-new, not a collision.
+            // Holistic #1 (P0): an unauthenticated banner offering another
+            // flavor for an already-pinned host MUST be refused (no accept-new
+            // escape into another flavor's empty store).
             let other = match flavor {
                 ServerFlavor::TailscaleSsh => ServerFlavor::Openssh,
                 _ => ServerFlavor::TailscaleSsh,
             };
+            let cross_err = store
+                .check_and_record(other, "host-a", "ssh-ed25519 DDD")
+                .expect_err("switching server flavor for a pinned host must be refused");
+            assert_eq!(cross_err.kind, ErrorKind::Hostkey);
+            assert!(cross_err.message.contains("changed server flavor refused"));
+
+            // forget() authorizes both legitimate key rotation AND flavor migration.
+            store.forget(flavor, "host-a").unwrap();
             assert!(store
                 .check_and_record(other, "host-a", "ssh-ed25519 DDD")
                 .unwrap());
-            // forget() allows legitimate rotation recovery.
-            store.forget(flavor, "host-a").unwrap();
+            store.forget(other, "host-a").unwrap();
             assert!(store
                 .check_and_record(flavor, "host-a", "ssh-ed25519 BBB")
                 .unwrap());
@@ -515,7 +581,7 @@ mod tests {
     fn u3_f29_trust_store_uses_interprocess_file_lock_and_preserves_pins() {
         let dir = tempfile_like("u3-f29".into());
         let store = TrustStore::new(&dir);
-        let lock_path = store.lock_file_path(ServerFlavor::Openssh);
+        let lock_path = store.store_lock_path();
         ensure_trust_dir(&dir).unwrap();
         let external_lock = std::fs::OpenOptions::new()
             .create(true)

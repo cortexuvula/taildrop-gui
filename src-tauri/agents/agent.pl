@@ -21,6 +21,11 @@
 #      - Added an `END` block calling `drop_stage(@$UNDO) if $UNDO` so
 #        unexpected Perl exceptions (`die`) still clean up owned staging
 #        through held directory handles (Finding #21).
+#   3. Cooperative post-Z placement cancellation (Holistic Finding #6):
+#      - Added `check_cancel` (non-blocking zero-timeout `select` on STDIN)
+#        checked before every placement/merge mutation in `place_in`; on `X`
+#        or EOF, `place_in` stops starting new mutations, unwinds cleanly,
+#        runs `drop_stage`, flushes STDOUT, and emits `K` instead of `Z`.
 #   The patched body is sha256-pinned in THIRD_PARTY.md and browser/agent.rs.
 #
 # Invocation framing (plugin-exact, AGENT_CMD; see browser/agent.rs):
@@ -44,11 +49,32 @@ $SIG{PIPE} = 'DEFAULT';
 # A receive that doesn't finish removes the folder it made (relative to the
 # destination folder it holds open; rm never follows a symlink).
 my $UNDO;
+my $CANCELLED = 0;
 sub bail { print STDERR $_[0], "\n"; drop_stage(@$UNDO) if $UNDO; exit($_[1] || 1) }
 END { drop_stage(@$UNDO) if $UNDO }
 $SIG{HUP} = $SIG{TERM} = sub { bail("stopped", 130) };
 sub field { local $/ = "\0"; my $f = <STDIN>; defined $f && chop($f) eq "\0" or bail("short input", 2); $f }
 sub rec { print @_ }
+sub check_cancel {
+    return 1 if $CANCELLED;
+    my $fd = fileno(STDIN);
+    return 0 unless defined $fd;
+    my $rin = '';
+    vec($rin, $fd, 1) = 1;
+    my $n = select($rin, undef, undef, 0);
+    if ($n > 0) {
+        my $buf = '';
+        my $r = sysread(STDIN, $buf, 1);
+        if (!defined $r) {
+            return 0 if $! == EINTR;
+            $CANCELLED = 1;
+            return 1;
+        }
+        $CANCELLED = 1;
+        return 1;
+    }
+    return 0;
+}
 
 # rename relative to two open folders; $excl refuses to replace anything.
 my $NR;
@@ -242,9 +268,11 @@ sub cmd_recv {
         }
     }
     $close->() while @stack > 1;
+    local $| = 1;
+    $CANCELLED = 0;
     place_in($S, $D, "", $mode eq "replace");
     drop_stage($D, $stage, $S);
-    rec("Z");
+    rec($CANCELLED ? "K" : "Z");
 }
 
 # ---- place: move the stage's items into $dst. Without replace, an atomic
@@ -253,6 +281,7 @@ sub cmd_recv {
 sub place_in {
     my ($sh, $dh, $rel, $replace, $depth) = @_;
     for my $n (names_in($sh)) {
+        return if check_cancel();
         my $r = $rel eq "" ? $n : "$rel/$n";
         chdir($sh) or bail("lost a folder", 6);
         my @m = lstat($n) or next;
@@ -267,6 +296,7 @@ sub place_in {
             my $cd = open_dir_at($dh, $n) or do { rec("C", "$r\0"); next };
             place_in($cs, $cd, $r, 1, ($depth || 0) + 1);
             closedir($cs); closedir($cd);
+            return if $CANCELLED;
         } elsif (!S_ISDIR($m[2]) && !S_ISDIR($t[2])) {
             rename_at(fd_of($sh), $n, fd_of($dh), $n, 0) or rec("C", "$r\0");
         } else {

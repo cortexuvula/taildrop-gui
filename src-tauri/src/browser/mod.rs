@@ -515,6 +515,19 @@ impl CopyEvent {
         e.destination_changed = Some(destination_changed);
         e
     }
+
+    /// Holistic Finding #26: preserve real cleanup/rollback/retained-path error
+    /// details on cancelled jobs instead of overwriting them with `"Cancelled"`.
+    pub fn done_cancelled_with_error(job_id: u64, err: &BrowserError) -> Self {
+        let mut e = Self::base(job_id, "done");
+        e.ok = Some(false);
+        e.cancelled = Some(true);
+        e.error = Some(err.message.clone());
+        e.kind = Some(err.kind);
+        e.names = err.names.clone();
+        e.destination_changed = Some(err.destination_changed.unwrap_or(false));
+        e
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

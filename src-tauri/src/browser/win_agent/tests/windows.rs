@@ -882,3 +882,60 @@ async fn csharp_delete_all_target_home_guard_precedes_first_mutation() {
     assert_eq!(std::fs::read(keep).unwrap(), b"safe");
     f.assert_zero_sftp();
 }
+
+/// Holistic U3 (#6, Option A): real Windows `agent.cs` compilation and
+/// execution cancelling BEFORE `Z` while a newly staged directory (`pending_dir`)
+/// has pending `Finish` placement — proves `X` aborts pending `Finish`, cleans
+/// all `temps` cleanly (even with nested open dir handles on `stack`), and
+/// reports `Cancelled` with `destination_changed = true`.
+#[tokio::test]
+async fn csharp_cancel_before_z_stops_pending_finish_and_cleans_temps() {
+    let f = Fixture::new("u3-win-cancel-before-z").await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let tag = super::super::super::transfer::new_stage_tag();
+    let mut sink = WinAgentSink::open_with_cancel(&f.t, &f.dir(), &tag, false, cancel.clone())
+        .await
+        .unwrap();
+    // Stage a new directory with a nested child directory and file. Because the
+    // top-level directory is created as a temp dir (`f.Temp = true`), its
+    // final rename only happens in `Finish` at `Z` (or when popping the stack).
+    sink.dir_begin("pending_dir", 0o755, 1_700_000_000)
+        .await
+        .unwrap();
+    sink.dir_begin("pending_dir/nested", 0o755, 1_700_000_000)
+        .await
+        .unwrap();
+    put(
+        &mut sink,
+        "pending_dir/nested/inside.txt",
+        b"staged-only",
+        0o644,
+        1_700_000_000,
+    )
+    .await;
+
+    // Cancel before `Z` while `pending_dir` and `pending_dir/nested` remain open on `stack`.
+    cancel.cancel();
+    let err = sink
+        .place_selective(&["pending_dir".into()], false, None, &cancel)
+        .await
+        .expect_err("cancel before Z must return Cancelled");
+    assert!(crate::browser::transfer::is_cancelled(&err), "{err:?}");
+    assert_eq!(err.destination_changed, Some(true));
+    sink.remove().await.unwrap();
+
+    // `pending_dir` must never have been placed, and zero temp dirs may remain.
+    assert!(
+        !f.dst.join("pending_dir").exists(),
+        "pending Finish placement must not run after X cancel"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&f.dst)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "Windows destination must contain zero leftover temp items after cancel, found: {entries:?}"
+    );
+    f.assert_zero_sftp();
+}

@@ -255,10 +255,14 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
           id, receiveId: id, filename: name, peerName: bridge?.peerNameFor(name) ?? "incoming",
           direction: "received", timestamp: Date.now(), status: "receiving",
         };
+        const landingId = bridge?.landingIdFor?.(name);
         setTransfers((prev) => pruneTransferHistory([record, ...prev]));
         try {
           const savedPath = await invoke<string>("accept_file", {
-            name, saveDir: settingsRef.current.saveDirectory, receiveId: id,
+            name,
+            saveDir: settingsRef.current.saveDirectory,
+            receiveId: id,
+            ...(landingId ? { landingId } : {}),
           });
           if (mountedRef.current) setTransfers((prev) => settleTransfer(prev, { ...record, status: "success", savedPath }));
           return savedPath;

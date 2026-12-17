@@ -68,6 +68,33 @@ struct StatusNode {
     ssh_host_keys: Option<Vec<String>>,
     #[serde(rename = "ExitNodeOption")]
     exit_node_option: Option<bool>,
+    #[serde(rename = "Tags")]
+    tags: Option<Vec<String>>,
+}
+
+/// Holistic Finding #5 (Decision 2A): keep user-managed exit nodes (e.g. a
+/// home Linux NAS advertising an exit node) in browser discovery and
+/// PeerMetaCache; filter only provider-managed VPN exit nodes identified by
+/// Mullvad DNS suffix or tag.
+fn is_provider_managed_exit_node(node: &StatusNode) -> bool {
+    let dns_mullvad = node
+        .dns_name
+        .as_deref()
+        .map(|d| {
+            d.trim_end_matches('.')
+                .to_ascii_lowercase()
+                .ends_with(".mullvad.ts.net")
+        })
+        .unwrap_or(false);
+    let tag_mullvad = node
+        .tags
+        .as_deref()
+        .map(|tags| {
+            tags.iter()
+                .any(|t| t.eq_ignore_ascii_case("tag:mullvad-exit-node"))
+        })
+        .unwrap_or(false);
+    dns_mullvad || tag_mullvad
 }
 
 #[derive(Deserialize)]
@@ -78,10 +105,115 @@ struct CurrentTailnet {
 
 #[derive(Deserialize)]
 struct StatusJson {
+    #[serde(rename = "BackendState")]
+    backend_state: Option<String>,
+    #[serde(rename = "AuthURL")]
+    auth_url: Option<String>,
+    #[serde(rename = "Health")]
+    health: Option<Vec<String>>,
     #[serde(rename = "Peer")]
     peer: Option<HashMap<String, StatusNode>>,
     #[serde(rename = "CurrentTailnet")]
     current_tailnet: Option<CurrentTailnet>,
+}
+
+fn parse_peer_meta_from_status(body: &[u8]) -> Result<HashMap<String, PeerMeta>, BrowserError> {
+    let status: StatusJson = serde_json::from_slice(body)
+        .map_err(|e| BrowserError::other(format!("Could not read tailscale status: {e}")))?;
+    crate::tailscale::validate_backend_state(
+        status.backend_state.as_deref(),
+        status.auth_url.as_deref(),
+        status.health.as_deref(),
+    )
+    .map_err(|e| BrowserError::new(ErrorKind::Unreachable, e))?;
+    let magic = status
+        .current_tailnet
+        .as_ref()
+        .and_then(|t| t.magic_dns_enabled)
+        .unwrap_or(true);
+    let mut map = HashMap::new();
+    for (_key, node) in status.peer.unwrap_or_default() {
+        if is_provider_managed_exit_node(&node) {
+            continue;
+        }
+        let dns = node.dns_name.clone().unwrap_or_default();
+        let ips = node.ips.clone().unwrap_or_default();
+        let host = pick_host(&dns, &ips, magic);
+        if host.is_empty() || !valid_host(&host) {
+            continue;
+        }
+        map.insert(
+            host,
+            PeerMeta {
+                os: node.os.clone().unwrap_or_default(),
+                ssh_host_keys: node.ssh_host_keys.clone().unwrap_or_default(),
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn parse_browser_peers_from_status(
+    body: &[u8],
+    saved_user: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<BrowserPeer>, BrowserError> {
+    let status: StatusJson = serde_json::from_slice(body)
+        .map_err(|e| BrowserError::other(format!("Could not read tailscale status: {e}")))?;
+    crate::tailscale::validate_backend_state(
+        status.backend_state.as_deref(),
+        status.auth_url.as_deref(),
+        status.health.as_deref(),
+    )
+    .map_err(|e| BrowserError::new(ErrorKind::Unreachable, e))?;
+    let magic = status
+        .current_tailnet
+        .as_ref()
+        .and_then(|t| t.magic_dns_enabled)
+        .unwrap_or(true);
+    let mut out = Vec::new();
+    for (_key, node) in status.peer.unwrap_or_default() {
+        if is_provider_managed_exit_node(&node) {
+            continue;
+        }
+        let dns = node.dns_name.clone().unwrap_or_default();
+        let short = dns
+            .trim_end_matches('.')
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let ips = node.ips.clone().unwrap_or_default();
+        let host = pick_host(&dns, &ips, magic);
+        if host.is_empty() || !valid_host(&host) {
+            continue;
+        }
+        let os = node.os.clone().unwrap_or_default();
+        let _ = node.exit_node_option;
+        out.push(BrowserPeer {
+            name: node.host_name.clone().unwrap_or_else(|| {
+                if short.is_empty() {
+                    host.clone()
+                } else {
+                    short
+                }
+            }),
+            host: host.clone(),
+            dns: dns.trim_end_matches('.').to_string(),
+            ip: ips.first().cloned().unwrap_or_default(),
+            online: node.online.unwrap_or(false),
+            user: saved_user(&host).unwrap_or_default(),
+            tailscale_ssh: cap_ssh_hint(&node),
+            browsable: os_browsable(&os),
+            os,
+            is_self: false,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
 }
 
 /// Hosts with no SSH server to talk to — visible for Taildrop, marked
@@ -153,34 +285,7 @@ impl PeerMetaCache {
                     format!("tailscale is not available: {e}"),
                 )
             })?;
-        let status: StatusJson = serde_json::from_slice(&body)
-            .map_err(|e| BrowserError::other(format!("Could not read tailscale status: {e}")))?;
-        let magic = status
-            .current_tailnet
-            .as_ref()
-            .and_then(|t| t.magic_dns_enabled)
-            .unwrap_or(true);
-        let mut map = HashMap::new();
-        for (_key, node) in status.peer.unwrap_or_default() {
-            // Exit nodes (Mullvad etc.) are not SSH targets and would flood
-            // the picker — excluded (the Send view still lists them).
-            if node.exit_node_option.unwrap_or(false) {
-                continue;
-            }
-            let dns = node.dns_name.clone().unwrap_or_default();
-            let ips = node.ips.clone().unwrap_or_default();
-            let host = pick_host(&dns, &ips, magic);
-            if host.is_empty() || !valid_host(&host) {
-                continue;
-            }
-            map.insert(
-                host,
-                PeerMeta {
-                    os: node.os.clone().unwrap_or_default(),
-                    ssh_host_keys: node.ssh_host_keys.clone().unwrap_or_default(),
-                },
-            );
-        }
+        let map = parse_peer_meta_from_status(&body)?;
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         *guard = (Some(Instant::now()), map);
         Ok(())
@@ -205,56 +310,7 @@ impl PeerMetaCache {
                     format!("tailscale is not available: {e}"),
                 )
             })?;
-        let status: StatusJson = serde_json::from_slice(&body)
-            .map_err(|e| BrowserError::other(format!("Could not read tailscale status: {e}")))?;
-        let magic = status
-            .current_tailnet
-            .as_ref()
-            .and_then(|t| t.magic_dns_enabled)
-            .unwrap_or(true);
-        let mut out = Vec::new();
-        for (_key, node) in status.peer.unwrap_or_default() {
-            if node.exit_node_option.unwrap_or(false) {
-                continue;
-            }
-            let dns = node.dns_name.clone().unwrap_or_default();
-            let short = dns
-                .trim_end_matches('.')
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let ips = node.ips.clone().unwrap_or_default();
-            let host = pick_host(&dns, &ips, magic);
-            if host.is_empty() || !valid_host(&host) {
-                continue;
-            }
-            let os = node.os.clone().unwrap_or_default();
-            out.push(BrowserPeer {
-                name: node.host_name.clone().unwrap_or_else(|| {
-                    if short.is_empty() {
-                        host.clone()
-                    } else {
-                        short
-                    }
-                }),
-                host: host.clone(),
-                dns: dns.trim_end_matches('.').to_string(),
-                ip: ips.first().cloned().unwrap_or_default(),
-                online: node.online.unwrap_or(false),
-                user: saved_user(&host).unwrap_or_default(),
-                tailscale_ssh: cap_ssh_hint(&node),
-                browsable: os_browsable(&os),
-                os,
-                is_self: false,
-            });
-        }
-        out.sort_by(|a, b| {
-            b.online
-                .cmp(&a.online)
-                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        Ok(out)
+        parse_browser_peers_from_status(&body, saved_user)
     }
 }
 
@@ -741,8 +797,7 @@ async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
             let cancelled = transfer::is_cancelled(&e) || cancel.is_cancelled();
             let rev = state.jobs.finish_failed(id, &e, cancelled);
             let event = if cancelled {
-                CopyEvent::done_cancelled_with_changed(id, e.destination_changed.unwrap_or(false))
-                    .with_rev(rev)
+                CopyEvent::done_cancelled_with_error(id, &e).with_rev(rev)
             } else {
                 CopyEvent::done_err(id, &e).with_rev(rev)
             };
@@ -1743,25 +1798,62 @@ async fn stage_remote_open(
             "That's a folder — open it instead of downloading it",
         ));
     }
-    // Fresh copy into the app cache dir per open (never reuse a stale
-    // download), created 0600 — no exec bits ever (invariant §4.14).
+    // Fresh copy into a unique per-open subdir inside the app cache dir
+    // (Holistic Finding #14: keeps the full original remote basename without
+    // pushing long filenames past NAME_MAX via a nanosecond filename prefix),
+    // created 0600 — no exec bits ever (invariant §4.14).
     let cache = open_cache_dir(config_dir, target)?;
-    let unique = format!(
-        "{}-{name}",
+    let nonce = format!(
+        "{}-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        OPEN_CACHE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    let dest = cache.join(unique);
+    let slot_dir = cache.join(&nonce);
+    std::fs::create_dir(&slot_dir)
+        .map_err(|e| BrowserError::other(format!("can't prepare the open cache slot: {e}")))?;
+    let bounded_name = bounded_open_filename(&name);
+    let dest = slot_dir.join(&bounded_name);
     // Defense in depth: the composed download destination must stay
-    // inside the cache dir (a hostile remote basename like `..` fails
-    // here even though listing_basename already reduced it).
-    if !listing::path_within(&cache, &dest) {
+    // inside the per-open slot directory (a hostile remote basename like `..`
+    // fails here even though listing_basename already reduced it).
+    if !listing::path_within(&slot_dir, &dest) {
+        let _ = std::fs::remove_dir(&slot_dir);
         return Err(BrowserError::other("download escaped the cache directory"));
     }
-    download_to(transport, path, &dest, st.size).await?;
+    if let Err(e) = download_to(transport, path, &dest, st.size).await {
+        let _ = std::fs::remove_dir(&slot_dir);
+        return Err(e);
+    }
     Ok(dest)
+}
+
+static OPEN_CACHE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Preserve the original filename whenever it fits standard filesystem
+/// component limits (<= 255 bytes); if a remote basename still exceeds 255
+/// bytes, generate a bounded name preserving its extension (Holistic #14).
+fn bounded_open_filename(name: &str) -> String {
+    if name.len() <= 255 {
+        return name.to_string();
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 32)
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let max_stem = 200usize.saturating_sub(ext.len());
+    let mut stem = String::new();
+    for ch in name.chars() {
+        if stem.len() + ch.len_utf8() > max_stem {
+            break;
+        }
+        stem.push(ch);
+    }
+    format!("{stem}{ext}")
 }
 
 fn open_cache_dir(config_dir: &Path, host: &str) -> Result<PathBuf, BrowserError> {
@@ -1829,6 +1921,28 @@ fn sweep_open_cache_with_ttl(root: &Path, ttl: Duration, max_entries: usize) {
                     && cmeta.modified().map(|m| m < cutoff).unwrap_or(false)
                 {
                     let _ = std::fs::remove_file(&cpath);
+                } else if cmeta.file_type().is_dir() {
+                    // Per-open slot directory (`<root>/<host>/<nonce>/<basename>`).
+                    if let Ok(slot_rd) = std::fs::read_dir(&cpath) {
+                        for item in slot_rd.flatten() {
+                            if visited >= max_entries {
+                                break;
+                            }
+                            visited += 1;
+                            let ipath = item.path();
+                            let Ok(imeta) = std::fs::symlink_metadata(&ipath) else {
+                                continue;
+                            };
+                            if imeta.file_type().is_file()
+                                && imeta.modified().map(|m| m < cutoff).unwrap_or(false)
+                            {
+                                let _ = std::fs::remove_file(&ipath);
+                            }
+                        }
+                    }
+                    if cmeta.modified().map(|m| m < cutoff).unwrap_or(false) {
+                        let _ = std::fs::remove_dir(&cpath);
+                    }
                 }
             }
         }
@@ -1865,25 +1979,61 @@ async fn download_reader_to(
     let mut buf = vec![0u8; transfer::CHUNK];
     let mut done = 0u64;
     let r = async {
+        // Holistic #13: validate opened-handle metadata (`FSTAT`) before
+        // copying so a file swapped to a directory or resized between `stat`
+        // and `open_read` is caught immediately.
+        let expected_size = match reader.stat().await? {
+            Some(st) => {
+                if st.is_dir {
+                    return Err(BrowserError::other(
+                        "remote path changed to a folder while opening",
+                    ));
+                }
+                if st.size != size {
+                    return Err(BrowserError::other(format!(
+                        "remote file changed while opening: expected {size} bytes, handle reports {} bytes",
+                        st.size
+                    )));
+                }
+                st.size
+            }
+            None => size,
+        };
         loop {
-            let want = std::cmp::min(buf.len() as u64, size.saturating_sub(done)) as usize;
+            let want = std::cmp::min(buf.len() as u64, expected_size.saturating_sub(done)) as usize;
             if want == 0 {
                 break;
             }
             let n = reader.read(&mut buf[..want]).await?;
             if n == 0 {
                 return Err(BrowserError::other(format!(
-                    "download truncated: expected {size} bytes, got {done}"
+                    "download truncated: expected {expected_size} bytes, got {done}"
                 )));
             }
             std::io::Write::write_all(&mut out, &buf[..n])
                 .map_err(|e| BrowserError::other(format!("download write: {e}")))?;
             done += n as u64;
         }
-        if done != size {
+        if done != expected_size {
             return Err(BrowserError::other(format!(
-                "download size mismatch: expected {size} bytes, got {done}"
+                "download size mismatch: expected {expected_size} bytes, got {done}"
             )));
+        }
+        // Holistic #13: verify EOF so a remote file that grew after stat/open
+        // is rejected rather than silently opened as a truncated prefix.
+        let mut extra = [0u8; 1];
+        if reader.read(&mut extra).await? > 0 {
+            return Err(BrowserError::other(format!(
+                "remote file grew past expected {expected_size} bytes while downloading"
+            )));
+        }
+        if let Some(post) = reader.stat().await? {
+            if post.size != done {
+                return Err(BrowserError::other(format!(
+                    "remote file changed while downloading: read {done} bytes, handle now reports {} bytes",
+                    post.size
+                )));
+            }
         }
         std::io::Write::flush(&mut out)
             .map_err(|e| BrowserError::other(format!("download flush: {e}")))?;
@@ -1920,17 +2070,27 @@ fn open_with_default_app(app: &AppHandle, path: &str) -> Result<(), BrowserError
     #[cfg(not(target_os = "windows"))]
     {
         let _ = app;
-        // Same platform split as the app's existing show_in_folder command.
         #[cfg(target_os = "macos")]
         let (prog, args) = ("open", vec![path.to_string()]);
         #[cfg(target_os = "linux")]
         let (prog, args) = ("xdg-open", vec![path.to_string()]);
-        std::process::Command::new(prog)
-            .args(&args)
-            .spawn()
-            .map_err(|e| BrowserError::other(format!("can't open {path}: {e}")))?;
-        Ok(())
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(&args);
+        open_unix_supervised(cmd, prog, path)
     }
+}
+
+#[cfg(unix)]
+fn open_unix_supervised(
+    cmd: std::process::Command,
+    prog: &str,
+    path: &str,
+) -> Result<(), BrowserError> {
+    // Holistic #27: supervise the Unix launcher using crate::spawn_and_supervise
+    // so early non-zero exit codes + stderr surface to the UI and long-lived
+    // launchers are reaped in the background instead of leaving zombie children.
+    crate::spawn_and_supervise(cmd, prog, std::time::Duration::from_millis(250))
+        .map_err(|e| BrowserError::other(format!("can't open {path}: {e}")))
 }
 
 /// Per-host account pin (Change user). Persisted; probe cache dropped so a
@@ -2476,6 +2636,7 @@ mod tests {
             )])),
             ssh_host_keys: None,
             exit_node_option: None,
+            tags: None,
         };
         assert!(cap_ssh_hint(&node));
         let node2 = StatusNode {
@@ -2487,6 +2648,7 @@ mod tests {
             ips: None,
             online: None,
             exit_node_option: None,
+            tags: None,
         };
         assert!(cap_ssh_hint(&node2));
     }
@@ -3210,5 +3372,168 @@ mod tests {
         assert_eq!(reg.snapshot(id).unwrap().rev, r5);
         let ev = CopyEvent::progress(id, 80, "2 MB/s".into(), "a.txt".into()).with_rev(r4);
         assert_eq!(ev.rev, Some(r4));
+    }
+
+    /// Holistic U2 (#5 & #9-browser): user-managed exit nodes stay visible in
+    /// discovery & PeerMetaCache while Mullvad provider endpoints are excluded,
+    /// and non-Running BackendState fails closed.
+    #[test]
+    fn holistic_u2_f5_f9_discovery_keeps_user_exit_nodes_filters_mullvad_and_checks_backend_state()
+    {
+        let running_json = br#"{
+            "BackendState": "Running",
+            "CurrentTailnet": { "MagicDNSEnabled": true },
+            "Peer": {
+                "k1": {
+                    "HostName": "home-nas",
+                    "DNSName": "home-nas.tail1234.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.0.10"],
+                    "Online": true,
+                    "ExitNodeOption": true,
+                    "sshHostKeys": ["ssh-ed25519 AAAA"]
+                },
+                "k2": {
+                    "HostName": "us-nyc-wg-001",
+                    "DNSName": "us-nyc-wg-001.mullvad.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.0.99"],
+                    "Online": true,
+                    "ExitNodeOption": true,
+                    "Tags": ["tag:mullvad-exit-node"]
+                }
+            }
+        }"#;
+        let peers = parse_browser_peers_from_status(running_json, |_| None).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].host, "home-nas");
+
+        let meta = parse_peer_meta_from_status(running_json).unwrap();
+        assert!(
+            meta.contains_key("home-nas"),
+            "user exit node metadata must be kept"
+        );
+        assert!(
+            !meta.contains_key("us-nyc-wg-001"),
+            "Mullvad exit node must be filtered"
+        );
+
+        let stopped_json = br#"{ "BackendState": "Stopped", "Peer": {} }"#;
+        let err = parse_browser_peers_from_status(stopped_json, |_| None)
+            .expect_err("non-Running BackendState must fail browser discovery");
+        assert_eq!(err.kind, ErrorKind::Unreachable);
+    }
+
+    /// Holistic U2 (#13, #14, #27): Remote Open detects file growth after
+    /// initial stat (deleting the cache file), handles 240-byte filenames in
+    /// per-open cache subdirs + sweeps them, and supervises Unix launchers.
+    #[tokio::test]
+    async fn holistic_u2_f13_f14_f27_remote_open_growth_long_name_and_supervised_launcher() {
+        // #13: reader has 6 bytes when initial stat reported 3 -> must fail & remove cache file.
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-u2-open-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("grew.txt");
+        let growing_reader = Box::new(VecReader {
+            data: b"abcdef".to_vec(),
+            pos: 0,
+        });
+        let err = download_reader_to(growing_reader, &dest, 3)
+            .await
+            .expect_err("growing remote file must be rejected at EOF check");
+        assert!(err.message.contains("grew"), "{err:?}");
+        assert!(
+            !dest.exists(),
+            "cache file must be removed on growth mismatch"
+        );
+
+        // #14: 240-byte filename succeeds inside per-open slot subdir (without
+        // hitting NAME_MAX via timestamp-prefixing the filename itself).
+        let long_name = format!("{}.txt", "a".repeat(236));
+        assert_eq!(long_name.len(), 240);
+        let remote_path = format!("/tmp/{long_name}");
+        let mut node = crate::browser::transport::RemoteNode::empty();
+        node.is_regular = true;
+        node.is_unknown = false;
+        node.size = 5;
+        let t = OpenTestTransport {
+            stats: HashMap::from([(remote_path.clone(), Some(node.clone()))]),
+            lstats: HashMap::from([(remote_path.clone(), Some(node))]),
+            files: HashMap::from([(remote_path.clone(), b"hello".to_vec())]),
+            open_reads: AtomicU64::new(0),
+            exts: Default::default(),
+        };
+        let cached = stage_remote_open(&t, &dir, "peer-a", &remote_path)
+            .await
+            .expect("240-byte remote filename must succeed in per-open cache subdir");
+        assert_eq!(cached.file_name().unwrap().to_str().unwrap(), long_name);
+        assert_eq!(std::fs::read(&cached).unwrap(), b"hello");
+
+        // Sweep with 0 TTL cleans both the cached file and its per-open subdir.
+        sweep_open_cache_with_ttl(&dir.join("browser-open"), Duration::from_secs(0), 100);
+        assert!(!cached.exists(), "sweep must remove expired per-open file");
+        assert!(
+            !cached.parent().unwrap().exists(),
+            "sweep must remove empty expired per-open subdir"
+        );
+
+        // #27: Unix supervised launcher surfaces exit-1 failure instead of Ok(()).
+        #[cfg(unix)]
+        {
+            let mut fail_cmd = std::process::Command::new("/bin/sh");
+            fail_cmd.args(["-c", "echo association-missing >&2; exit 1"]);
+            let err = open_unix_supervised(fail_cmd, "open", "/tmp/demo.txt")
+                .expect_err("exit-1 Unix launcher must fail instead of returning Ok");
+            assert!(
+                err.message.contains("association-missing") || err.message.contains("exit"),
+                "{err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Holistic U3 (#26-backend): cancelled jobs preserve real cleanup/rollback
+    /// error details and retained recovery paths in both `JobRegistry` and
+    /// `CopyEvent` instead of overwriting them with `"Cancelled"`.
+    #[test]
+    fn holistic_u3_f26_cancelled_job_preserves_cleanup_and_rollback_errors() {
+        let reg = JobRegistry::new();
+        let req = CopyRequest {
+            src_target: LOCAL_TARGET.into(),
+            src_user: None,
+            src_dir: "/src".into(),
+            dst_target: "peer".into(),
+            dst_user: Some("alice".into()),
+            dst_dir: "/dst".into(),
+            names: vec!["a.txt".into()],
+            replace: true,
+            replace_names: None,
+        };
+        let (id, _) = reg.create(req);
+        let _ = reg.begin_or_cancelled(id).unwrap();
+
+        let err = BrowserError::new(
+            ErrorKind::Unreachable,
+            "Cancelled (staging cleanup incomplete: permission denied; retained '/dst/.tailfiles-incoming-deadbeef')",
+        )
+        .with_destination_changed(true);
+        let rev = reg.finish_failed(id, &err, true);
+        let snap = reg.snapshot(id).unwrap();
+        assert_eq!(snap.state, JobState::Cancelled);
+        assert_eq!(snap.error.as_deref(), Some(err.message.as_str()));
+        assert!(snap.destination_changed);
+
+        let ev = CopyEvent::done_cancelled_with_error(id, &err).with_rev(rev);
+        assert_eq!(ev.cancelled, Some(true));
+        assert_eq!(ev.ok, Some(false));
+        assert_eq!(ev.error.as_deref(), Some(err.message.as_str()));
+        assert_eq!(ev.kind, Some(ErrorKind::Unreachable));
+        assert_eq!(ev.destination_changed, Some(true));
     }
 }

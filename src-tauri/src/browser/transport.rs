@@ -87,9 +87,23 @@ pub trait SftpTransport: Send + Sync {
     /// (`realpath(".")`) and to resolve a delete target's parents.
     async fn realpath(&self, path: &str) -> Result<String, BrowserError>;
 
-    /// List a directory. Returns raw nodes including `.`/`..` if the server
-    /// sends them; `listing.rs` filters and counts skips.
+    /// List a directory completely (for copy/delete walkers). Returns raw nodes
+    /// including `.`/`..` if the server sends them; `listing.rs` filters and
+    /// counts skips.
     async fn read_dir(&self, path: &str) -> Result<Vec<RemoteNode>, BrowserError>;
+
+    /// List a directory for UI presentation, stopping once `max_valid_entries`
+    /// safe non-duplicate entries plus one extra entry (to establish truncation)
+    /// have been collected (Holistic Finding #16). Transports without paged
+    /// directory streaming fall back to `read_dir`.
+    async fn read_dir_limited(
+        &self,
+        path: &str,
+        max_valid_entries: usize,
+    ) -> Result<Vec<RemoteNode>, BrowserError> {
+        let _ = max_valid_entries;
+        self.read_dir(path).await
+    }
 
     /// Stat following symlinks. `Ok(None)` when the path does not exist.
     async fn stat(&self, path: &str) -> Result<Option<RemoteNode>, BrowserError>;

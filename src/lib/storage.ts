@@ -22,10 +22,18 @@ interface StorageEnvelope<T> {
  * - Unknown version → returns `null` (caller should use defaults).
  * - Parse failure or missing key → returns `null`.
  */
-export function loadStored<T>(key: string): T | null {
-  const raw = localStorage.getItem(key);
-  if (!raw) return null;
+function safeRemoveItem(key: string): void {
   try {
+    localStorage.removeItem(key);
+  } catch {
+    // Best-effort cleanup when storage is restricted or unavailable.
+  }
+}
+
+export function loadStored<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
     const parsed = JSON.parse(raw);
     // Versioned envelope matching current schema.
     if (
@@ -41,14 +49,14 @@ export function loadStored<T>(key: string): T | null {
       console.warn(
         `[storage] ${key}: unknown schema version ${parsed.version}, discarding`,
       );
-      localStorage.removeItem(key);
+      safeRemoveItem(key);
       return null;
     }
     // Old bare format (pre-versioning) — use as-is.
     return parsed as T;
   } catch {
-    console.warn(`[storage] ${key}: failed to parse, discarding`);
-    localStorage.removeItem(key);
+    console.warn(`[storage] ${key}: failed to read or parse, discarding`);
+    safeRemoveItem(key);
     return null;
   }
 }

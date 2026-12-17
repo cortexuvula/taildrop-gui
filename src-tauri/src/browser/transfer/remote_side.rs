@@ -437,6 +437,32 @@ async fn sink_file(
 /// SFTP staging sink: exclusive random-tag folder inside the destination,
 /// staged writes, then tiered placement. Mirrors the plugin's AgentSink
 /// semantics at the SFTP tier (ceilings documented at module head).
+/// Kind of an entry created by `RemoteSink` inside its own staging tree
+/// (Holistic Finding #18 / Decision 3A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+#[derive(Debug, Clone)]
+struct StagedChild {
+    name: String,
+    kind: StagedKind,
+}
+
+/// Validate a single staged filename component for our own manifest and
+/// cleanup: rejects empty, `.`, `..`, `/`, NUL, and control characters while
+/// explicitly allowing valid UTF-8 literal `U+FFFD` filenames (Decision 3A).
+fn valid_staged_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.chars().any(|c| c.is_control())
+}
+
 pub struct RemoteSink<'a> {
     t: &'a dyn SftpTransport,
     dst_dir: String,
@@ -447,6 +473,11 @@ pub struct RemoteSink<'a> {
     /// Stack of staged dir rel paths ("" = stage root), mirroring the sink
     /// discipline of LocalSink (out-of-order streams are a hard error).
     stack: Vec<(String, u32, i64)>,
+    /// Holistic Finding #18 (Decision 3A): explicit manifest of validated
+    /// children created inside staging (parent rel -> ordered children), so
+    /// placement and cleanup handle literal `U+FFFD` names cleanly without
+    /// relying on lossy-filtered `read_dir`.
+    manifest: BTreeMap<String, Vec<StagedChild>>,
     /// Finding #22: desired directory `(mode, mtime)` keyed by staged rel path.
     /// Staged dirs remain `0700` while inside staging so merge placement and
     /// cleanup never hit `EACCES` on `0555` source trees; metadata is applied
@@ -478,39 +509,105 @@ impl<'a> RemoteSink<'a> {
             }
             e
         })?;
-        // Verify what the attrs allow: a directory, and empty. (SFTP attrs
-        // carry no uid on most servers — owner verification is the local-only
-        // invariant, §6.4 ceiling.)
-        let st = t.lstat(&stage).await?;
-        let ok_dir = st.as_ref().map(|s| s.is_dir).unwrap_or(false);
-        if !ok_dir {
-            let _ = t.remove_dir(&stage).await;
-            return Err(BrowserError::new(
-                ErrorKind::Other,
-                "The copy's new folder changed before anything was written",
-            ));
-        }
-        let entries = t.read_dir(&stage).await?;
-        let non_empty = entries.iter().any(|e| e.name != "." && e.name != "..");
-        if non_empty {
-            return Err(BrowserError::new(
-                ErrorKind::Other,
-                "The copy's new folder was swapped for another one, so nothing was copied",
-            ));
-        }
-        Ok(Self {
+        // Holistic Finding #17: establish cleanup ownership immediately after
+        // `mkdir` so any subsequent `lstat`/`read_dir` failure runs awaited
+        // non-recursive cleanup (or discloses the exact retained staging path
+        // with `destination_changed = true`).
+        let sink = Self {
             t,
             dst_dir: dst_dir.to_string(),
             stage_name,
             stage,
             stack: vec![(String::new(), 0, 0)],
+            manifest: BTreeMap::new(),
             deferred_dirs: BTreeMap::new(),
             writer: None,
             writer_rel: String::new(),
             mutated: false,
             retain_stage_for_recovery: false,
             removed: false,
-        })
+        };
+        // Verify what the attrs allow: a real directory (not a symlink), and
+        // empty. (SFTP attrs carry no uid on most servers — owner verification
+        // is the local-only invariant, §6.4 ceiling.)
+        let st = match sink.t.lstat(&sink.stage).await {
+            Ok(st) => st,
+            Err(e) => return Err(sink.cleanup_unverified_stage(e).await),
+        };
+        let ok_dir = st
+            .as_ref()
+            .map(|s| s.is_dir && !s.is_symlink)
+            .unwrap_or(false);
+        if !ok_dir {
+            if st.is_some() {
+                // Name was swapped for a non-directory or symlink: refuse to
+                // remove a foreign object and disclose the retained path.
+                return Err(BrowserError::new(
+                    ErrorKind::Other,
+                    format!(
+                        "The copy's new folder changed before anything was written (retained '{}')",
+                        sink.stage
+                    ),
+                )
+                .with_destination_changed(true));
+            }
+            return Err(BrowserError::new(
+                ErrorKind::Other,
+                "The copy's new folder changed before anything was written",
+            ));
+        }
+        let entries = match sink.t.read_dir(&sink.stage).await {
+            Ok(entries) => entries,
+            Err(e) => return Err(sink.cleanup_unverified_stage(e).await),
+        };
+        let non_empty = entries.iter().any(|e| e.name != "." && e.name != "..");
+        if non_empty {
+            // Non-empty directory: never remove foreign contents; disclose path.
+            return Err(BrowserError::new(
+                ErrorKind::Other,
+                format!(
+                    "The copy's new folder was swapped for another one, so nothing was copied (retained '{}')",
+                    sink.stage
+                ),
+            )
+            .with_destination_changed(true));
+        }
+        Ok(sink)
+    }
+
+    /// Awaited non-recursive cleanup for `RemoteSink::open` init failures
+    /// after `mkdir` succeeded (Holistic Finding #17). SFTP `rmdir` is strictly
+    /// non-recursive and fails if the target is non-empty or non-directory.
+    async fn cleanup_unverified_stage(&self, primary: BrowserError) -> BrowserError {
+        match self.t.remove_dir(&self.stage).await {
+            Ok(()) => primary,
+            Err(e) if e.kind == ErrorKind::Notfound => primary,
+            Err(rm_err) => BrowserError::new(
+                primary.kind,
+                format!(
+                    "{} (staging cleanup failed; retained '{}': {})",
+                    primary.message, self.stage, rm_err
+                ),
+            )
+            .with_destination_changed(true),
+        }
+    }
+
+    fn record_staged(&mut self, rel: &str, kind: StagedKind) {
+        let (parent, name) = match rel.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", rel),
+        };
+        if !valid_staged_component(name) {
+            return;
+        }
+        let children = self.manifest.entry(parent.to_string()).or_default();
+        if !children.iter().any(|c| c.name == name) {
+            children.push(StagedChild {
+                name: name.to_string(),
+                kind,
+            });
+        }
     }
 
     fn staged(&self, rel: &str) -> String {
@@ -577,12 +674,17 @@ impl<'a> RemoteSink<'a> {
         staged_is_dir: bool,
         staged_is_symlink: bool,
         replace_allowed: bool,
+        cancel: &'s CancellationToken,
         errors: &'s mut Vec<(String, String)>,
         conflicts: &'s mut Vec<String>,
         depth: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BrowserError>> + Send + 's>>
     {
         Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                    .with_destination_changed(self.mutated));
+            }
             let src_path = self.staged(&staged_rel);
             if staged_is_dir {
                 if depth >= MAX_DEPTH {
@@ -592,19 +694,21 @@ impl<'a> RemoteSink<'a> {
                 match self.t.mkdir(&dst_path, 0o700).await {
                     Ok(()) => {
                         self.mutated = true;
-                        let children = self.t.read_dir(&src_path).await?;
+                        let children = self.manifest.get(&staged_rel).cloned().unwrap_or_default();
                         for c in children {
-                            if !safe_remote_name(&c.name) {
-                                continue;
+                            if cancel.is_cancelled() {
+                                return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                                    .with_destination_changed(self.mutated));
                             }
                             let child_rel = format!("{staged_rel}/{}", c.name);
                             let child_dst = join_remote(&dst_path, &c.name);
                             self.place_no_exists(
                                 child_rel,
                                 child_dst,
-                                c.is_dir && !c.is_symlink,
-                                c.is_symlink,
+                                c.kind == StagedKind::Dir,
+                                c.kind == StagedKind::Symlink,
                                 replace_allowed,
+                                cancel,
                                 &mut *errors,
                                 &mut *conflicts,
                                 depth + 1,
@@ -797,12 +901,23 @@ impl<'a> RemoteSink<'a> {
             Ok(()) => {
                 self.mutated = true;
                 if let Err(e) = self.t.remove_file(&backup_path).await {
-                    log::warn!(
-                        "browser copy: replaced '{}' but failed to remove backup '{}': {}",
-                        dst_path,
-                        backup_path,
-                        e
-                    );
+                    if e.kind != ErrorKind::Notfound {
+                        log::warn!(
+                            "browser copy: replaced '{}' but failed to remove backup '{}': {}",
+                            dst_path,
+                            backup_path,
+                            e
+                        );
+                        // Holistic Finding #19: surface failed sibling backup
+                        // removal with its exact retained path instead of
+                        // returning silent Ok.
+                        errors.push((
+                            staged_rel.to_string(),
+                            format!(
+                                "replaced target, but failed to remove backup '{backup_path}': {e}"
+                            ),
+                        ));
+                    }
                 }
             }
             Err(commit_err) => {
@@ -837,9 +952,14 @@ impl<'a> RemoteSink<'a> {
         staged_rel: &str,
         dst_path: &str,
         dst: &crate::browser::transport::RemoteNode,
+        cancel: &CancellationToken,
         errors: &mut Vec<(String, String)>,
         conflicts: &mut Vec<String>,
     ) -> Result<(), BrowserError> {
+        if cancel.is_cancelled() {
+            return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                .with_destination_changed(self.mutated));
+        }
         let staged = self
             .t
             .lstat(&self.staged(staged_rel))
@@ -858,6 +978,7 @@ impl<'a> RemoteSink<'a> {
                 self.merge_dirs(
                     staged_rel.to_string(),
                     dst_path.to_string(),
+                    cancel,
                     conflicts,
                     errors,
                     0,
@@ -879,33 +1000,41 @@ impl<'a> RemoteSink<'a> {
         &'s mut self,
         staged_rel: String,
         dst_path: String,
+        cancel: &'s CancellationToken,
         conflicts: &'s mut Vec<String>,
         errors: &'s mut Vec<(String, String)>,
         depth: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BrowserError>> + Send + 's>>
     {
         Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                    .with_destination_changed(self.mutated));
+            }
             if depth >= MAX_DEPTH {
                 conflicts.push(staged_rel);
                 return Ok(());
             }
             let src_path = self.staged(&staged_rel);
-            let children = self.t.read_dir(&src_path).await?;
+            let children = self.manifest.get(&staged_rel).cloned().unwrap_or_default();
             for c in children {
-                if !safe_remote_name(&c.name) {
-                    continue;
+                if cancel.is_cancelled() {
+                    return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                        .with_destination_changed(self.mutated));
                 }
                 let child_rel = format!("{staged_rel}/{}", c.name);
                 let child_dst = join_remote(&dst_path, &c.name);
-                let c_is_dir = c.is_dir && !c.is_symlink;
+                let c_is_dir = c.kind == StagedKind::Dir;
+                let c_is_symlink = c.kind == StagedKind::Symlink;
                 match self.t.lstat(&child_dst).await? {
                     None => {
                         self.place_no_exists(
                             child_rel,
                             child_dst,
                             c_is_dir,
-                            c.is_symlink,
+                            c_is_symlink,
                             true,
+                            cancel,
                             &mut *errors,
                             &mut *conflicts,
                             depth + 1,
@@ -918,6 +1047,7 @@ impl<'a> RemoteSink<'a> {
                             self.merge_dirs(
                                 child_rel,
                                 child_dst,
+                                cancel,
                                 &mut *conflicts,
                                 &mut *errors,
                                 depth + 1,
@@ -927,7 +1057,7 @@ impl<'a> RemoteSink<'a> {
                             self.replace_non_dir_safe(
                                 &child_rel,
                                 &child_dst,
-                                c.is_symlink,
+                                c_is_symlink,
                                 &mut *errors,
                             )
                             .await?;
@@ -944,10 +1074,73 @@ impl<'a> RemoteSink<'a> {
         })
     }
 
+    /// Remove every entry recorded in the sink's own staging manifest
+    /// bottom-up (Holistic Finding #18 / Decision 3A), ensuring literal
+    /// `U+FFFD` filenames are cleaned up reliably.
+    fn remove_manifest_tree<'s>(
+        &'s self,
+        parent_rel: String,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BrowserError>> + Send + 's>>
+    {
+        Box::pin(async move {
+            if depth > MAX_DEPTH {
+                return Err(BrowserError::other("staging cleanup exceeded max depth"));
+            }
+            let Some(children) = self.manifest.get(&parent_rel) else {
+                return Ok(());
+            };
+            let mut first_err: Option<BrowserError> = None;
+            let parent_path = if parent_rel.is_empty() {
+                self.stage.clone()
+            } else {
+                self.staged(&parent_rel)
+            };
+            for c in children {
+                let child_rel = if parent_rel.is_empty() {
+                    c.name.clone()
+                } else {
+                    format!("{parent_rel}/{}", c.name)
+                };
+                let child_path = self.staged(&child_rel);
+                if c.kind == StagedKind::Dir {
+                    if let Err(err) = self.remove_manifest_tree(child_rel, depth + 1).await {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    if let Err(err) = self.t.remove_dir(&child_path).await {
+                        if err.kind != ErrorKind::Notfound {
+                            let _ = self.t.set_attrs(&parent_path, Some(0o700), None).await;
+                            let _ = self.t.set_attrs(&child_path, Some(0o700), None).await;
+                            if let Err(err2) = self.t.remove_dir(&child_path).await {
+                                if err2.kind != ErrorKind::Notfound && first_err.is_none() {
+                                    first_err = Some(err2);
+                                }
+                            }
+                        }
+                    }
+                } else if let Err(err) = self.t.remove_file(&child_path).await {
+                    if err.kind != ErrorKind::Notfound {
+                        if let Err(err2) = self.t.remove_dir(&child_path).await {
+                            if err2.kind != ErrorKind::Notfound && first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        })
+    }
+
     /// Recursively remove our own staging tree (cleanup on every exit path).
-    /// Finding #24: propagates traversal/unlink/rmdir errors instead of
-    /// silently swallowing them; restores owner-writable `0700` on read-only
-    /// staged dirs if needed before removing children.
+    /// Finding #24 + Holistic #18: propagates traversal/unlink/rmdir errors,
+    /// restores owner-writable `0700` on read-only staged dirs if needed, and
+    /// accepts literal `U+FFFD` staged components.
     fn remove_tree<'s>(
         &'s self,
         path: String,
@@ -965,7 +1158,7 @@ impl<'a> RemoteSink<'a> {
             };
             let mut first_err: Option<BrowserError> = None;
             for e in entries {
-                if !safe_remote_name(&e.name) {
+                if !valid_staged_component(&e.name) {
                     continue;
                 }
                 let child = join_remote(&path, &e.name);
@@ -1018,6 +1211,7 @@ impl CopySink for RemoteSink<'_> {
         self.align(rel).await?;
         let path = self.staged(rel);
         self.t.mkdir(&path, 0o700).await?;
+        self.record_staged(rel, StagedKind::Dir);
         self.stack.push((rel.to_string(), mode, mtime));
         Ok(())
     }
@@ -1035,6 +1229,7 @@ impl CopySink for RemoteSink<'_> {
         // Exclusive create (CREATE|EXCLUDE): a case-variant or exact clash
         // inside staging fails here rather than clobbering.
         self.writer = Some(self.t.create_exclusive(&path, 0o600).await?);
+        self.record_staged(rel, StagedKind::File);
         self.writer_rel = rel.to_string();
         Ok(())
     }
@@ -1074,7 +1269,10 @@ impl CopySink for RemoteSink<'_> {
         self.align(rel).await?;
         let path = self.staged(rel);
         match self.t.symlink(target, &path).await {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.record_staged(rel, StagedKind::Symlink);
+                Ok(true)
+            }
             Err(e) => {
                 // A destination that can't hold links skips+counts them
                 // (visible in the done event), never fails the whole copy
@@ -1097,19 +1295,12 @@ impl CopySink for RemoteSink<'_> {
         }
     }
 
-    async fn place(
-        &mut self,
-        top_names: &[String],
-        replace: bool,
-    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
-        self.place_selective(top_names, replace, None).await
-    }
-
     async fn place_selective(
         &mut self,
         top_names: &[String],
         replace: bool,
         replace_allow: Option<&[String]>,
+        cancel: &CancellationToken,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
         // Close any open staged dir levels first (records deferred dir attrs).
         while self.stack.len() > 1 {
@@ -1118,6 +1309,10 @@ impl CopySink for RemoteSink<'_> {
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
         for name in top_names {
+            if cancel.is_cancelled() {
+                return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                    .with_destination_changed(self.mutated));
+            }
             let item_replace =
                 replace && replace_allow.is_none_or(|allow| allow.iter().any(|a| a == name));
             let dst_path = join_remote(&self.dst_dir, name);
@@ -1134,6 +1329,7 @@ impl CopySink for RemoteSink<'_> {
                         is_dir,
                         staged.is_symlink,
                         item_replace,
+                        cancel,
                         &mut errors,
                         &mut conflicts,
                         0,
@@ -1144,8 +1340,15 @@ impl CopySink for RemoteSink<'_> {
                     if !item_replace {
                         conflicts.push(name.clone());
                     } else {
-                        self.place_replace(name, &dst_path, &existing, &mut errors, &mut conflicts)
-                            .await?;
+                        self.place_replace(
+                            name,
+                            &dst_path,
+                            &existing,
+                            cancel,
+                            &mut errors,
+                            &mut conflicts,
+                        )
+                        .await?;
                     }
                 }
             }
@@ -1157,11 +1360,17 @@ impl CopySink for RemoteSink<'_> {
         if self.removed {
             return Ok(());
         }
-        // Finding #24: propagate writer close, tree removal, and stage rmdir
-        // failures, marking `self.removed = true` only once confirmed removed.
+        // Finding #24 + Holistic #18: propagate writer close, manifest + tree
+        // removal, and stage rmdir failures, marking `self.removed = true`
+        // only once confirmed removed.
         let mut first_err: Option<BrowserError> = None;
         if let Some(w) = self.writer.take() {
             if let Err(e) = w.close().await {
+                first_err = Some(e);
+            }
+        }
+        if let Err(e) = self.remove_manifest_tree(String::new(), 0).await {
+            if first_err.is_none() {
                 first_err = Some(e);
             }
         }
@@ -1749,10 +1958,12 @@ mod tests {
             async fn symlink(&mut self, _: &str, _: &str) -> Result<bool, BrowserError> {
                 Ok(false)
             }
-            async fn place(
+            async fn place_selective(
                 &mut self,
                 _: &[String],
                 _: bool,
+                _: Option<&[String]>,
+                _: &CancellationToken,
             ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
                 Ok((vec![], vec![]))
             }
@@ -2019,6 +2230,339 @@ mod tests {
         assert!(
             err25.message.contains("changed while it was being copied"),
             "{err25:?}"
+        );
+
+        Box::new(t).close().await.unwrap();
+    }
+
+    /// Holistic U3 (#6, #17, #18, #19): RemoteSink mid-placement cancellation,
+    /// init failure cleanup/disclosure right after staging mkdir, explicit
+    /// manifest handling literal `U+FFFD` filenames, and surfacing failed
+    /// sibling `.tailfiles-bak-*` removals.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn holistic_u3_f6_f17_f18_f19_remote_sink_hardening() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct HookedTransport<'a> {
+            inner: &'a dyn SftpTransport,
+            cancel_on_hardlink: Option<(CancellationToken, AtomicUsize)>,
+            fail_stage_lstat: AtomicBool,
+            fail_stage_rmdir: AtomicBool,
+            disable_posix_rename: bool,
+            fail_bak_remove: AtomicBool,
+        }
+        #[async_trait]
+        impl SftpTransport for HookedTransport<'_> {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.realpath(p).await
+            }
+            async fn read_dir(
+                &self,
+                p: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.inner.read_dir(p).await
+            }
+            async fn stat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                self.inner.stat(p).await
+            }
+            async fn lstat(
+                &self,
+                p: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                if self.fail_stage_lstat.load(Ordering::SeqCst)
+                    && p.contains(".tailfiles-incoming-")
+                {
+                    return Err(BrowserError::new(
+                        ErrorKind::Unreachable,
+                        "simulated lstat failure after mkdir",
+                    ));
+                }
+                self.inner.lstat(p).await
+            }
+            async fn mkdir(&self, p: &str, perm: u32) -> Result<(), BrowserError> {
+                self.inner.mkdir(p, perm).await
+            }
+            async fn remove_file(&self, p: &str) -> Result<(), BrowserError> {
+                if self.fail_bak_remove.load(Ordering::SeqCst) && p.contains(".tailfiles-bak-") {
+                    return Err(BrowserError::new(
+                        ErrorKind::Denied,
+                        "simulated backup unlink denied",
+                    ));
+                }
+                self.inner.remove_file(p).await
+            }
+            async fn remove_dir(&self, p: &str) -> Result<(), BrowserError> {
+                if self.fail_stage_rmdir.load(Ordering::SeqCst)
+                    && p.contains(".tailfiles-incoming-")
+                {
+                    return Err(BrowserError::new(
+                        ErrorKind::Denied,
+                        "simulated rmdir denied",
+                    ));
+                }
+                self.inner.remove_dir(p).await
+            }
+            async fn rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.inner.rename(from, to).await
+            }
+            async fn posix_rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                if self.disable_posix_rename {
+                    return Err(BrowserError::unsupported("posix_rename disabled"));
+                }
+                self.inner.posix_rename(from, to).await
+            }
+            async fn hardlink(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                let res = self.inner.hardlink(from, to).await;
+                if let Some((tok, count)) = &self.cancel_on_hardlink {
+                    if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tok.cancel();
+                    }
+                }
+                res
+            }
+            async fn symlink(&self, target: &str, p: &str) -> Result<(), BrowserError> {
+                self.inner.symlink(target, p).await
+            }
+            async fn read_link(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.read_link(p).await
+            }
+            async fn open_read(
+                &self,
+                p: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                self.inner.open_read(p).await
+            }
+            async fn create_exclusive(
+                &self,
+                p: &str,
+                perm: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                self.inner.create_exclusive(p, perm).await
+            }
+            async fn set_attrs(
+                &self,
+                p: &str,
+                perm: Option<u32>,
+                mtime: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                self.inner.set_attrs(p, perm, mtime).await
+            }
+            fn has_hardlink(&self) -> bool {
+                self.inner.has_hardlink()
+            }
+            fn has_posix_rename(&self) -> bool {
+                !self.disable_posix_rename && self.inner.has_posix_rename()
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                self.inner.extensions()
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("u3-remote-hardening"))).await;
+        let t = srv.connect(&temp_root("trust-u3-remote")).await;
+
+        // Part A (#6): mid-placement cancellation stops subsequent mutations.
+        std::fs::create_dir_all(srv.root.join("dst6")).unwrap();
+        let cancel = CancellationToken::new();
+        let hooked6 = HookedTransport {
+            inner: &t,
+            cancel_on_hardlink: Some((cancel.clone(), AtomicUsize::new(0))),
+            fail_stage_lstat: AtomicBool::new(false),
+            fail_stage_rmdir: AtomicBool::new(false),
+            disable_posix_rename: false,
+            fail_bak_remove: AtomicBool::new(false),
+        };
+        let tag6 = crate::browser::transfer::new_stage_tag();
+        let mut sink6 = RemoteSink::open(&hooked6, "/dst6", &tag6).await.unwrap();
+        for name in ["a.txt", "b.txt"] {
+            sink6
+                .file_begin(
+                    name,
+                    &FileMeta {
+                        size: 3,
+                        mode: 0o644,
+                        mtime: 1_700_000_000,
+                    },
+                )
+                .await
+                .unwrap();
+            sink6.file_chunk(b"xyz").await.unwrap();
+            sink6.file_end(0o644, 1_700_000_000).await.unwrap();
+        }
+        let err6 = sink6
+            .place_selective(&["a.txt".into(), "b.txt".into()], false, None, &cancel)
+            .await
+            .expect_err("mid-placement cancel must stop before b.txt");
+        assert!(crate::browser::transfer::is_cancelled(&err6), "{err6:?}");
+        assert_eq!(err6.destination_changed, Some(true));
+        assert!(srv.root.join("dst6/a.txt").exists());
+        assert!(!srv.root.join("dst6/b.txt").exists());
+        sink6.remove().await.unwrap();
+        assert!(!srv.root.join("dst6").join(stage_dir_name(&tag6)).exists());
+
+        // Part B (#17): init failure after staging mkdir cleans up or discloses retained path.
+        std::fs::create_dir_all(srv.root.join("dst17")).unwrap();
+        let hooked17_clean = HookedTransport {
+            inner: &t,
+            cancel_on_hardlink: None,
+            fail_stage_lstat: AtomicBool::new(true),
+            fail_stage_rmdir: AtomicBool::new(false),
+            disable_posix_rename: false,
+            fail_bak_remove: AtomicBool::new(false),
+        };
+        let tag17a = crate::browser::transfer::new_stage_tag();
+        let _ = RemoteSink::open(&hooked17_clean, "/dst17", &tag17a)
+            .await
+            .err()
+            .expect("lstat failure must fail open");
+        assert!(
+            !srv.root
+                .join("dst17")
+                .join(stage_dir_name(&tag17a))
+                .exists(),
+            "open init failure must clean up empty newly created stage dir"
+        );
+
+        let hooked17_stuck = HookedTransport {
+            inner: &t,
+            cancel_on_hardlink: None,
+            fail_stage_lstat: AtomicBool::new(true),
+            fail_stage_rmdir: AtomicBool::new(true),
+            disable_posix_rename: false,
+            fail_bak_remove: AtomicBool::new(false),
+        };
+        let tag17b = crate::browser::transfer::new_stage_tag();
+        let err17b = RemoteSink::open(&hooked17_stuck, "/dst17", &tag17b)
+            .await
+            .err()
+            .expect("lstat+rmdir failure must disclose retained stage");
+        assert_eq!(err17b.destination_changed, Some(true));
+        assert!(
+            err17b.message.contains(&stage_dir_name(&tag17b)),
+            "must name exact retained staging dir: {err17b:?}"
+        );
+
+        // Part C (#18 / Decision 3A): literal U+FFFD filenames stage, place, and clean up via manifest.
+        std::fs::create_dir_all(srv.root.join("dst18")).unwrap();
+        let fffd_dir = "dir\u{FFFD}x";
+        let fffd_file = "dir\u{FFFD}x/lit\u{FFFD}name.txt";
+        let tag18a = crate::browser::transfer::new_stage_tag();
+        let mut sink18a = RemoteSink::open(&t, "/dst18", &tag18a).await.unwrap();
+        sink18a
+            .dir_begin(fffd_dir, 0o755, 1_700_000_000)
+            .await
+            .unwrap();
+        sink18a
+            .file_begin(
+                fffd_file,
+                &FileMeta {
+                    size: 4,
+                    mode: 0o644,
+                    mtime: 1_700_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        sink18a.file_chunk(b"fffd").await.unwrap();
+        sink18a.file_end(0o644, 1_700_000_000).await.unwrap();
+        sink18a.dir_end().await.unwrap();
+        let (c18, e18) = sink18a.place(&[fffd_dir.into()], false).await.unwrap();
+        assert!(c18.is_empty() && e18.is_empty(), "{c18:?} {e18:?}");
+        sink18a.remove().await.unwrap();
+        assert_eq!(
+            std::fs::read(srv.root.join("dst18").join(fffd_file)).unwrap(),
+            b"fffd"
+        );
+        assert!(!srv
+            .root
+            .join("dst18")
+            .join(stage_dir_name(&tag18a))
+            .exists());
+
+        // Cleanup without placement also removes literal U+FFFD staged trees cleanly.
+        let tag18b = crate::browser::transfer::new_stage_tag();
+        let mut sink18b = RemoteSink::open(&t, "/dst18", &tag18b).await.unwrap();
+        sink18b
+            .dir_begin(fffd_dir, 0o755, 1_700_000_000)
+            .await
+            .unwrap();
+        sink18b
+            .file_begin(
+                fffd_file,
+                &FileMeta {
+                    size: 2,
+                    mode: 0o644,
+                    mtime: 1_700_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        sink18b.file_chunk(b"no").await.unwrap();
+        sink18b.file_end(0o644, 1_700_000_000).await.unwrap();
+        sink18b.dir_end().await.unwrap();
+        sink18b.remove().await.unwrap();
+        assert!(!srv
+            .root
+            .join("dst18")
+            .join(stage_dir_name(&tag18b))
+            .exists());
+
+        // Part D (#19): failed sibling `.tailfiles-bak-*` removal surfaces exact retained path.
+        std::fs::create_dir_all(srv.root.join("src19")).unwrap();
+        std::fs::create_dir_all(srv.root.join("dst19")).unwrap();
+        std::fs::write(srv.root.join("src19/doc.txt"), b"new-content").unwrap();
+        std::fs::write(srv.root.join("dst19/doc.txt"), b"old-content").unwrap();
+        let hooked19 = HookedTransport {
+            inner: &t,
+            cancel_on_hardlink: None,
+            fail_stage_lstat: AtomicBool::new(false),
+            fail_stage_rmdir: AtomicBool::new(false),
+            disable_posix_rename: true,
+            fail_bak_remove: AtomicBool::new(true),
+        };
+        let req19 = crate::browser::CopyRequest {
+            src_target: "s".into(),
+            src_user: None,
+            src_dir: "/src19".into(),
+            dst_target: "d".into(),
+            dst_user: None,
+            dst_dir: "/dst19".into(),
+            names: vec!["doc.txt".into()],
+            replace: true,
+            replace_names: None,
+        };
+        let err19 = crate::browser::transfer::run_copy(
+            &req19,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &hooked19,
+                windows: false,
+            },
+            CancellationToken::new(),
+            noop_emit(),
+        )
+        .await
+        .expect_err("failed .tailfiles-bak-* removal must NOT return Ok");
+        assert_eq!(err19.destination_changed, Some(true));
+        assert!(
+            err19.message.contains(".tailfiles-bak-"),
+            "error must name exact retained backup path: {err19:?}"
+        );
+        assert_eq!(
+            std::fs::read(srv.root.join("dst19/doc.txt")).unwrap(),
+            b"new-content"
         );
 
         Box::new(t).close().await.unwrap();

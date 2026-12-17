@@ -140,6 +140,11 @@ export function TransferQueue({ jobs, nameFor, onCancel, onReplace, onDismiss,
             {job.state === "cancelled" && (
               <span className="queue-cancelled">
                 Cancelled
+                {job.error && job.error !== "Cancelled" && (
+                  <span className="queue-error" role="alert" title={job.error}>
+                    {job.error}
+                  </span>
+                )}
                 <button type="button" className="queue-btn" onClick={() => onDismiss(job.id)}>
                   Dismiss
                 </button>

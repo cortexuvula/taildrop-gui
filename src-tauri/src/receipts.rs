@@ -62,6 +62,11 @@ pub struct TransferReceipt {
     /// with durable receipts instead of concatenating duplicates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receive_id: Option<String>,
+    /// Optional explicit landing identity assigned to CLI-drained incoming
+    /// items so `accept_file` only acknowledges that exact landing and never
+    /// mistakes a fresh daemon-listed arrival for an older collateral drain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_id: Option<String>,
 }
 
 /// Response shape for `get_recent_receipts` (contract: ReceiptPage).
@@ -165,6 +170,7 @@ impl ReceiptStore {
         recovery: Option<Recovery>,
         timestamp: u64,
         receive_id: Option<String>,
+        landing_id: Option<String>,
     ) -> TransferReceipt {
         let seq = inner.next_seq;
         inner.next_seq += 1;
@@ -187,6 +193,7 @@ impl ReceiptStore {
             timestamp,
             recovery,
             receive_id,
+            landing_id,
         };
         inner.receipts.push_back(receipt.clone());
         Self::prune_locked(inner);
@@ -201,7 +208,7 @@ impl ReceiptStore {
         size: u64,
         peer_name: Option<String>,
     ) -> TransferReceipt {
-        Self::record_saved_with_receive_id(filename, saved_path, size, peer_name, None)
+        Self::record_saved_with_landing(filename, saved_path, size, peer_name, None, None)
     }
 
     /// Record a successful receive with an optional client receive correlation ID.
@@ -211,6 +218,19 @@ impl ReceiptStore {
         size: u64,
         peer_name: Option<String>,
         receive_id: Option<String>,
+    ) -> TransferReceipt {
+        Self::record_saved_with_landing(filename, saved_path, size, peer_name, receive_id, None)
+    }
+
+    /// Record a successful receive with optional client `receive_id` and
+    /// explicit CLI-drain `landing_id` (Holistic Finding #4).
+    pub fn record_saved_with_landing(
+        filename: &str,
+        saved_path: &str,
+        size: u64,
+        peer_name: Option<String>,
+        receive_id: Option<String>,
+        landing_id: Option<String>,
     ) -> TransferReceipt {
         Self::record_and_emit_with_timestamp(
             filename,
@@ -222,6 +242,7 @@ impl ReceiptStore {
             None,
             now_ms(),
             receive_id,
+            landing_id,
         )
     }
 
@@ -239,6 +260,7 @@ impl ReceiptStore {
         recovery: Option<Recovery>,
         timestamp: u64,
         receive_id: Option<String>,
+        landing_id: Option<String>,
     ) -> TransferReceipt {
         let saved_name = std::path::Path::new(saved_path)
             .file_name()
@@ -258,45 +280,10 @@ impl ReceiptStore {
             recovery,
             timestamp,
             receive_id,
+            landing_id,
         );
         let _ = STORE.events.send(receipt.clone());
         receipt
-    }
-
-    /// Test/internal variant with an explicit completion timestamp (retention
-    /// tests need receipts that are already old).
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn record_with_timestamp(
-        filename: &str,
-        saved_path: &str,
-        size: u64,
-        peer_name: Option<String>,
-        status: &'static str,
-        error: Option<String>,
-        recovery: Option<Recovery>,
-        timestamp: u64,
-        receive_id: Option<String>,
-    ) -> TransferReceipt {
-        let saved_name = std::path::Path::new(saved_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(filename)
-            .to_string();
-        let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
-        Self::record_locked(
-            &mut inner,
-            filename.to_string(),
-            saved_name,
-            saved_path.to_string(),
-            size,
-            peer_name,
-            status,
-            error,
-            recovery,
-            timestamp,
-            receive_id,
-        )
     }
 
     /// Record a terminally-failed receive with its recovery discriminator.
@@ -322,16 +309,26 @@ impl ReceiptStore {
             Some(recovery),
             now_ms(),
             receive_id,
+            None,
         )
     }
 
     /// Attach `receive_id` to the most recent recorded `"saved"` receipt for
-    /// `(filename, saved_path)` (used by the CLI ack fast-path when background
-    /// drain recorded the receipt before the user clicked Accept) and emit an
+    /// `(filename, saved_path)` (optionally scoped to `landing_id`) and emit an
     /// updated receipt event with a fresh `seq` under the same lock critical
     /// section (Finding #16) so the frontend reconciles it in strict seq order.
     #[allow(dead_code)] // used on macOS/Windows CLI ack fast path
     pub fn attach_receive_id_to_saved(filename: &str, saved_path: &str, receive_id: &str) {
+        Self::attach_receive_id_to_saved_landing(filename, saved_path, receive_id, None);
+    }
+
+    #[allow(dead_code)] // used on macOS/Windows CLI ack fast path
+    pub fn attach_receive_id_to_saved_landing(
+        filename: &str,
+        saved_path: &str,
+        receive_id: &str,
+        landing_id: Option<&str>,
+    ) {
         let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut found_idx = None;
         for (idx, r) in inner.receipts.iter().enumerate().rev() {
@@ -339,6 +336,7 @@ impl ReceiptStore {
                 && r.filename == filename
                 && r.saved_path == saved_path
                 && r.receive_id.is_none()
+                && (landing_id.is_none() || r.landing_id.as_deref() == landing_id)
             {
                 found_idx = Some(idx);
                 break;
@@ -413,6 +411,7 @@ impl ReceiptStore {
             None,
             now_ms(),
             None,
+            None,
         )
     }
 
@@ -439,18 +438,21 @@ impl ReceiptStore {
             .any(|r| r.status == "saved" && r.filename == filename && r.saved_path == saved_path)
     }
 
-    /// Resolve an acknowledgement through its recorded landing path. A CLI
-    /// drain may have renamed the incoming file to avoid an existing name.
-    /// Finding #5: only match the same `receive_id` (priority 0) or an
-    /// unacknowledged background landing with `receive_id == None` (priority 1).
-    /// Receipts already correlated to another `receive_id` are strictly
-    /// excluded so a new receive attempt with the same filename never
-    /// acknowledges an older landing without draining the new inbox item.
+    /// Resolve an acknowledgement through its recorded landing path.
+    /// Holistic Finding #4: permit acknowledgement ONLY when:
+    /// - priority 0: `receive_id` matches a previously saved receipt (idempotent retry), OR
+    /// - priority 1: `landing_id` matches a CLI-drained saved receipt (that is either
+    ///   uncorrelated or bound to the same `receive_id`).
+    ///
+    /// Uncorrelated collateral receipts (`receive_id == None`, `landing_id == None`)
+    /// are NEVER matched for fresh daemon-listed arrivals (`landing_id == None`), so a
+    /// new inbox item with the same filename always drains the current daemon inbox.
     #[allow(dead_code)] // CLI acknowledgement on macOS/Windows
     pub fn saved_landing_to_ack(
         filename: &str,
         save_dir: &std::path::Path,
         receive_id: Option<&str>,
+        landing_id: Option<&str>,
     ) -> Option<String> {
         let mut candidates: Vec<_> = {
             let inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -467,10 +469,12 @@ impl ReceiptStore {
                     let priority = if receive_id.is_some() && r.receive_id.as_deref() == receive_id
                     {
                         0
-                    } else if r.receive_id.is_none() {
+                    } else if landing_id.is_some()
+                        && r.landing_id.as_deref() == landing_id
+                        && (r.receive_id.is_none() || r.receive_id.as_deref() == receive_id)
+                    {
                         1
                     } else {
-                        // Receipt belongs to a different receive attempt — never reuse.
                         return None;
                     };
                     Some((priority, r.saved_path.clone()))
@@ -484,17 +488,27 @@ impl ReceiptStore {
             .map(|(_, path)| path)
     }
 
-    /// Classify a failed accept into its recovery kind. The TD-01/TD-04 fix
-    /// messages embed the preserved staging path in quotes; when present the
-    /// bytes may live ONLY there (retrying against the inbox could even
-    /// "succeed" via the existing-file fallback while the new bytes stay
-    /// marooned). Otherwise the inbox entry was not deleted (delete happens
-    /// only after success), so an inbox retry is valid.
+    /// Classify a failed accept into its recovery kind from a structured
+    /// optional staging path (Holistic Finding #10) without fragile string
+    /// parsing. Prefer this over `classify_recovery` whenever a helper knows
+    /// its staging path directly.
+    pub fn recovery_from_staging(staging_path: Option<&str>) -> Recovery {
+        match staging_path {
+            Some(p) if !p.is_empty() => Recovery::Staging {
+                staging_path: p.to_string(),
+            },
+            _ => Recovery::Inbox,
+        }
+    }
+
+    /// Fallback string classifier for legacy/generic error strings. Uses
+    /// `rfind('\'')` after the marker so paths containing apostrophes
+    /// (e.g. `C:\Users\O'Brien\...`) are not truncated at the first quote.
     pub fn classify_recovery(error: &str) -> Recovery {
         const MARKER: &str = "preserved for recovery in '";
         if let Some(start) = error.find(MARKER) {
             let path_start = start + MARKER.len();
-            if let Some(end) = error[path_start..].find('\'') {
+            if let Some(end) = error[path_start..].rfind('\'') {
                 let path = &error[path_start..path_start + end];
                 if !path.is_empty() {
                     return Recovery::Staging {
@@ -524,8 +538,35 @@ impl ReceiptStore {
 
     #[cfg(test)]
     pub fn record_saved_at(filename: &str, saved_path: &str, timestamp: u64) -> TransferReceipt {
-        Self::record_with_timestamp(
-            filename, saved_path, 1, None, "saved", None, None, timestamp, None,
+        Self::record_saved_at_with_landing(filename, saved_path, timestamp, None)
+    }
+
+    #[cfg(test)]
+    pub fn record_saved_at_with_landing(
+        filename: &str,
+        saved_path: &str,
+        timestamp: u64,
+        landing_id: Option<String>,
+    ) -> TransferReceipt {
+        let saved_name = std::path::Path::new(saved_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(filename)
+            .to_string();
+        let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::record_locked(
+            &mut inner,
+            filename.to_string(),
+            saved_name,
+            saved_path.to_string(),
+            1,
+            None,
+            "saved",
+            None,
+            None,
+            timestamp,
+            None,
+            landing_id,
         )
     }
 }
@@ -1104,19 +1145,71 @@ mod tests {
 
         // Different receive_id MUST NOT match the old attempt's receipt.
         assert_eq!(
-            ReceiptStore::saved_landing_to_ack("report.txt", &dir, Some("new-attempt")),
+            ReceiptStore::saved_landing_to_ack("report.txt", &dir, Some("new-attempt"), None),
             None,
             "new receive attempt must not acknowledge another attempt's saved receipt"
         );
         // Same receive_id still matches (idempotent retry).
         assert_eq!(
-            ReceiptStore::saved_landing_to_ack("report.txt", &dir, Some("old-attempt")),
+            ReceiptStore::saved_landing_to_ack("report.txt", &dir, Some("old-attempt"), None),
             Some(saved.to_string_lossy().into_owned())
         );
-        // Uncorrelated caller (None) also must not steal another attempt's receipt.
+        // Uncorrelated caller (None, None) also must not steal another attempt's receipt.
         assert_eq!(
-            ReceiptStore::saved_landing_to_ack("report.txt", &dir, None),
+            ReceiptStore::saved_landing_to_ack("report.txt", &dir, None, None),
             None
+        );
+
+        // Holistic #4: an uncorrelated collateral receipt (receive_id=None, landing_id=None)
+        // must NEVER satisfy a fresh daemon-listed arrival with the same filename, while an
+        // explicit CLI-drained landing_id DOES match only when that landing_id is supplied.
+        let collateral = dir.join("b.txt");
+        std::fs::write(&collateral, b"old collateral b").unwrap();
+        ReceiptStore::record_saved("b.txt", &collateral.to_string_lossy(), 16, None);
+        assert_eq!(
+            ReceiptStore::saved_landing_to_ack("b.txt", &dir, Some("fresh-daemon-b"), None),
+            None,
+            "fresh daemon-listed arrival must not acknowledge uncorrelated collateral receipt"
+        );
+
+        let drained = dir.join("c.txt");
+        std::fs::write(&drained, b"cli drained c").unwrap();
+        ReceiptStore::record_saved_with_landing(
+            "c.txt",
+            &drained.to_string_lossy(),
+            13,
+            None,
+            None,
+            Some("land-001".into()),
+        );
+        assert_eq!(
+            ReceiptStore::saved_landing_to_ack("c.txt", &dir, Some("fresh-c"), None),
+            None,
+            "daemon arrival without landing_id must not match CLI-drained landing"
+        );
+        assert_eq!(
+            ReceiptStore::saved_landing_to_ack("c.txt", &dir, Some("ack-c"), Some("land-001")),
+            Some(drained.to_string_lossy().into_owned()),
+            "matching landing_id must acknowledge its CLI-drained landing"
+        );
+
+        // Holistic #10: paths with apostrophes (e.g. O'Brien) survive both structured and fallback recovery.
+        let obrien = r"C:\Users\O'Brien\AppData\Local\Temp\taildrop-accept-1234";
+        assert_eq!(
+            ReceiptStore::recovery_from_staging(Some(obrien)),
+            Recovery::Staging {
+                staging_path: obrien.to_string()
+            }
+        );
+        let msg = format!(
+            "Failed to move received file(s): boom. The file(s) are preserved for recovery in '{}'",
+            obrien
+        );
+        assert_eq!(
+            ReceiptStore::classify_recovery(&msg),
+            Recovery::Staging {
+                staging_path: obrien.to_string()
+            }
         );
 
         let _ = std::fs::remove_dir_all(&dir);

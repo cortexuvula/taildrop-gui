@@ -213,7 +213,7 @@ async fn list_remote_with_cap(
         t.realpath(path).await.unwrap_or_else(|_| path.to_string())
     };
 
-    let nodes = t.read_dir(&resolved).await?;
+    let nodes = t.read_dir_limited(&resolved, max_entries).await?;
     let cap = nodes.len().min(max_entries);
     let mut entries = Vec::with_capacity(cap);
     let mut skipped = 0u32;

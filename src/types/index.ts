@@ -17,6 +17,8 @@ export interface IncomingFile {
   size: number;
   /** Peer that sent the file, when the Tailscale API exposes it. */
   peerName?: string;
+  /** Explicit landing identity assigned to CLI-drained incoming items (#4). */
+  landingId?: string;
 }
 
 export type TransferStatus =

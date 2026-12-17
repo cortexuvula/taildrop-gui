@@ -339,7 +339,7 @@ const UPSTREAM_AGENT_SHA256: &str =
     "cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133";
 /// Pin of the ACTIVE successor bytes (owner-approved busy-file replacement
 /// divergence; see agents/THIRD_PARTY.md for the reviewed delta).
-const AGENT_CS_SHA256: &str = "adefa12c41424c983b78cf1ba5956ba23d1dd0e1a03be11784167cdf9e563f10";
+const AGENT_CS_SHA256: &str = "50273b2220ba7e4e04c143f4f6c290a11568e35cac1c79f3751a711d7061f098";
 
 #[test]
 fn vendored_csharp_upstream_reference_is_immutable() {
@@ -1265,6 +1265,111 @@ async fn u2_f8_win_agent_sink_marks_destination_changed_on_stream_cancel() {
         "Windows copy cancelled after first file streamed must mark destination_changed=true: {err:?}"
     );
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Holistic U2 (#15): a transient Windows helper probe failure must NOT be
+/// cached as `None` for CACHE_TTL (600s); the next `get_or_probe` retries.
+#[tokio::test]
+async fn holistic_u2_f15_failed_probe_evicted_immediately_and_retries() {
+    let t = TestTransport {
+        proof: b"wrong-answer".to_vec(),
+        ..Default::default()
+    };
+    let cache = WinAgentCache::default();
+    let first = cache.get_or_probe("win-host", "alice", &t).await;
+    let opens_after_first = t.opens.load(Ordering::SeqCst);
+    let second = cache.get_or_probe("win-host", "alice", &t).await;
+    let opens_after_second = t.opens.load(Ordering::SeqCst);
+    assert!(first.is_none());
+    assert!(second.is_none());
+    assert!(
+        opens_after_second > opens_after_first,
+        "completed failed probe must be evicted so refresh retries immediately ({opens_after_first} -> {opens_after_second})"
+    );
+}
+
+/// Holistic U3 (#6, Option A): `WinAgentSink` checks cancellation before every
+/// `D`/`F`/`Z` record, transmits `X` (never `Z`) + closes stdin on cancel, and
+/// awaits helper settlement with accurate `destination_changed`.
+#[tokio::test]
+async fn holistic_u3_f6_win_agent_cancel_before_z_sends_x_and_settles() {
+    // Source-bound check of Option A in vendored `agent.cs`.
+    assert!(AGENT_CS.contains("if (t == 'X') throw new Stop(\"cancelled\", 3);"));
+    assert!(AGENT_CS.contains("for (int i = stack.Count - 1; i >= 1; i--)"));
+
+    let written = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stdin_closed = Arc::new(AtomicBool::new(false));
+    struct RecChannel {
+        written: Arc<Mutex<Vec<u8>>>,
+        stdin_closed: Arc<AtomicBool>,
+    }
+    #[async_trait]
+    impl ExecChannel for RecChannel {
+        async fn write_all(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+            self.written.lock().unwrap().extend_from_slice(data);
+            Ok(())
+        }
+        async fn read(&mut self, _: &mut [u8]) -> Result<usize, BrowserError> {
+            Ok(0)
+        }
+        async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+            self.stdin_closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+            Some(3) // agent.cs Stop("cancelled", 3)
+        }
+        fn stderr_tail(&self) -> String {
+            "cancelled\n".to_string()
+        }
+    }
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ch = Box::new(RecChannel {
+        written: Arc::clone(&written),
+        stdin_closed: Arc::clone(&stdin_closed),
+    });
+    let mut sink = WinAgentSink::start_with_cancel(
+        ch,
+        WinAgent::new(r"C:\TailFiles\agent.exe".into()),
+        "C:/data",
+        "0123456789abcdef",
+        false,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    sink.dir_begin("pending_dir", 0o755, 1_700_000_000)
+        .await
+        .unwrap();
+    sink.file_begin(
+        "pending_dir/inside.txt",
+        &FileMeta {
+            size: 5,
+            mode: 0o644,
+            mtime: 1_700_000_000,
+        },
+    )
+    .await
+    .unwrap();
+    sink.file_chunk(b"hello").await.unwrap();
+    sink.file_end(0o644, 1_700_000_000).await.unwrap();
+
+    // Cancel before `Z` while `pending_dir` is still pending `Finish` placement.
+    cancel.cancel();
+    let err = sink
+        .place_selective(&["pending_dir".into()], false, None, &cancel)
+        .await
+        .expect_err("cancel before Z must return Cancelled");
+    assert!(crate::browser::transfer::is_cancelled(&err), "{err:?}");
+    assert_eq!(err.destination_changed, Some(true));
+    assert!(stdin_closed.load(Ordering::SeqCst));
+    let wire = written.lock().unwrap();
+    assert_eq!(
+        wire.last().copied(),
+        Some(b'X'),
+        "WinAgentSink must send X (never Z) on cancel before Z"
+    );
 }
 
 #[cfg(windows)]

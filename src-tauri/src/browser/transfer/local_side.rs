@@ -873,17 +873,22 @@ impl LocalSink {
     /// place_local port: move everything staged into the destination folder.
     #[allow(clippy::too_many_arguments)] // port of the plugin's place_local signature
     fn place_in(
-        &self,
+        &mut self,
         sfd: RawFd,
         dfd: RawFd,
         rel: &str,
         replace: bool,
         replace_allow: Option<&[String]>,
+        cancel: &CancellationToken,
         conflicts: &mut Vec<String>,
         errors: &mut Vec<(String, String)>,
         depth: usize,
     ) -> Result<(), BrowserError> {
         for entry in names_at(sfd).map_err(|e| map_io(e, "staged folder"))? {
+            if cancel.is_cancelled() {
+                return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                    .with_destination_changed(self.mutated));
+            }
             let name = match &entry.text {
                 Some(t) => t.clone(),
                 None => continue, // cannot happen (we created these names)
@@ -906,7 +911,10 @@ impl LocalSink {
                 .renamer
                 .rename_noreplace(sfd, &entry.raw, dfd, &entry.raw)
             {
-                Ok(()) => RenameOutcome::Placed,
+                Ok(()) => {
+                    self.mutated = true;
+                    RenameOutcome::Placed
+                }
                 Err(errno) => rename_errno_outcome(errno),
             };
             let theirs = statat(dfd, &entry.raw, false).ok().map(|st| {
@@ -929,6 +937,10 @@ impl LocalSink {
                 }
                 PlaceAction::FailOther => errors.push((r, "rename failed".to_string())),
                 PlaceAction::MergeDirs => {
+                    if cancel.is_cancelled() {
+                        return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                            .with_destination_changed(self.mutated));
+                    }
                     let cs =
                         open_dir_at(sfd, &entry.raw).map_err(|e| map_io(e, "staged folder"))?;
                     let cd = open_dir_at(dfd, &entry.raw)
@@ -941,6 +953,7 @@ impl LocalSink {
                                 &r,
                                 true,
                                 None,
+                                cancel,
                                 conflicts,
                                 errors,
                                 depth + 1,
@@ -950,14 +963,18 @@ impl LocalSink {
                     }
                 }
                 PlaceAction::ReplaceAtomic => {
+                    if cancel.is_cancelled() {
+                        return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                            .with_destination_changed(self.mutated));
+                    }
                     // One atomic rename replaces the file or the link itself
                     // (never follows it).
-                    if self
+                    match self
                         .renamer
                         .rename_replace(sfd, &entry.raw, dfd, &entry.raw)
-                        .is_err()
                     {
-                        conflicts.push(r);
+                        Ok(()) => self.mutated = true,
+                        Err(_) => conflicts.push(r),
                     }
                 }
             }
@@ -1204,21 +1221,17 @@ impl CopySink for LocalSink {
         self.mutated
     }
 
-    async fn place(
-        &mut self,
-        top_names: &[String],
-        replace: bool,
-    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
-        self.place_selective(top_names, replace, None).await
-    }
-
     async fn place_selective(
         &mut self,
         _top_names: &[String],
         replace: bool,
         replace_allow: Option<&[String]>,
+        cancel: &CancellationToken,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
-        self.mutated = true;
+        if cancel.is_cancelled() {
+            return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                .with_destination_changed(self.mutated));
+        }
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
         self.place_in(
@@ -1227,6 +1240,7 @@ impl CopySink for LocalSink {
             "",
             replace,
             replace_allow,
+            cancel,
             &mut conflicts,
             &mut errors,
             0,
@@ -1869,5 +1883,90 @@ mod tests {
             .await
             .expect("retry after restoring perms must remove stage");
         assert!(!stage_path.exists(), "retry must remove the stage dir");
+    }
+
+    /// Holistic U3 (#6): mid-placement cancellation stops subsequent mutations
+    /// in `LocalSink`, settles cleanly, reports accurate `destination_changed`,
+    /// and cleans unplaced staged entries on `remove()`.
+    #[tokio::test]
+    async fn holistic_u3_f6_local_sink_mid_placement_cancel_stops_subsequent_mutations() {
+        struct CancelAfterFirstRenamer {
+            inner: RealRename,
+            cancel: CancellationToken,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl RenameNoReplace for CancelAfterFirstRenamer {
+            fn rename_noreplace(
+                &self,
+                sfd: RawFd,
+                s: &std::ffi::CStr,
+                dfd: RawFd,
+                d: &std::ffi::CStr,
+            ) -> Result<(), i32> {
+                let res = self.inner.rename_noreplace(sfd, s, dfd, d);
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    self.cancel.cancel();
+                }
+                res
+            }
+            fn rename_replace(
+                &self,
+                sfd: RawFd,
+                s: &std::ffi::CStr,
+                dfd: RawFd,
+                d: &std::ffi::CStr,
+            ) -> Result<(), i32> {
+                self.inner.rename_replace(sfd, s, dfd, d)
+            }
+        }
+
+        let dst = TmpDir::new("u3-f6-local-dst");
+        let cancel = CancellationToken::new();
+        let tag = crate::browser::transfer::new_stage_tag();
+        let mut sink = LocalSink::open_with(
+            dst.0.to_str().unwrap(),
+            &tag,
+            Box::new(CancelAfterFirstRenamer {
+                inner: RealRename,
+                cancel: cancel.clone(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        )
+        .unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            sink.file_begin(
+                name,
+                &FileMeta {
+                    size: 4,
+                    mode: 0o644,
+                    mtime: 1_700_000_000,
+                },
+            )
+            .await
+            .unwrap();
+            sink.file_chunk(b"data").await.unwrap();
+            sink.file_end(0o644, 1_700_000_000).await.unwrap();
+        }
+        let err = sink
+            .place_selective(
+                &["a.txt".into(), "b.txt".into(), "c.txt".into()],
+                false,
+                None,
+                &cancel,
+            )
+            .await
+            .expect_err("mid-placement cancel must abort remaining items");
+        assert!(crate::browser::transfer::is_cancelled(&err), "{err:?}");
+        assert_eq!(err.destination_changed, Some(true));
+        assert!(dst.0.join("a.txt").exists(), "first item placed");
+        assert!(
+            !dst.0.join("b.txt").exists() && !dst.0.join("c.txt").exists(),
+            "subsequent items must NOT be placed after cancel"
+        );
+        sink.remove().await.unwrap();
+        assert!(
+            !dst.0.join(stage_dir_name(&tag)).exists(),
+            "unplaced staged entries must be cleaned on remove"
+        );
     }
 }

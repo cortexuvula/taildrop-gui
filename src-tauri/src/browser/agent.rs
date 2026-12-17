@@ -227,6 +227,9 @@ pub enum AgentReply {
     Conflict(String),
     /// `E rel\0` — placement failed for this item (non-atomic FS, etc).
     Error(String),
+    /// `K` — the agent observed cooperative cancellation during placement,
+    /// stopped starting new mutations, and dropped its stage (Holistic #6).
+    Cancelled,
     /// Final `Z` — the agent finished placing and dropped its stage.
     Done,
 }
@@ -255,6 +258,7 @@ impl ReplyReader {
         };
         match tag {
             b'Z' => Ok(Some(AgentReply::Done)),
+            b'K' => Ok(Some(AgentReply::Cancelled)),
             b'C' | b'E' => {
                 let rel = self.read_field(ch).await?;
                 Ok(Some(if tag == b'C' {
@@ -605,29 +609,40 @@ impl CopySink for AgentSink {
         self.placement_started || self.placed
     }
 
-    async fn place(
+    async fn place_selective(
         &mut self,
         _top_names: &[String],
         _replace: bool,
+        _replace_allow: Option<&[String]>,
+        cancel: &CancellationToken,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
-        // Finding #10: bound the entire placement phase (Z write, stdin close,
-        // reply stream reads, and exit wait) with an overall deadline, per-read
-        // idle timeout, and cancellation selection.
+        // Holistic Finding #6: refuse to begin placement if already cancelled.
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                .with_destination_changed(self.may_have_changed_destination()));
+        }
+        // Finding #10 + Holistic #6: bound the entire placement phase (Z write,
+        // live stdin kept open for cooperative `X` cancel signalling, reply
+        // stream reads, and exit wait) with an overall deadline, per-read idle
+        // timeout, and cancellation selection.
         self.placement_started = true;
         let place_deadline = tokio::time::Instant::now() + self.place_wait;
         let io_wait = self.io_wait;
-        let cancel = self.cancel.clone();
+        let sink_cancel = self.cancel.clone();
 
         self.write_bounded(b"Z").await?;
-        let _ = self.close_stdin().await;
+        // Keep stdin open during placement so `agent.pl`'s `check_cancel` can
+        // receive `X` (or EOF) cooperatively before every mutation.
 
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
         let mut reader = ReplyReader::new();
         let mut done = false;
+        let mut agent_cancelled = false;
         loop {
             let now = tokio::time::Instant::now();
             if now >= place_deadline {
+                let _ = self.close_stdin().await;
                 return Err(BrowserError::new(
                     ErrorKind::Unreachable,
                     "timed out waiting for the remote copy helper to finish placing files",
@@ -637,14 +652,13 @@ impl CopySink for AgentSink {
             let step_wait = std::cmp::min(io_wait, place_deadline - now);
             let next_reply = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
-                    return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
-                        .with_destination_changed(true));
-                }
+                _ = cancel.cancelled() => None,
+                _ = sink_cancel.cancelled() => None,
                 res = tokio::time::timeout(step_wait, reader.next(self.ch.as_mut())) => {
                     match res {
-                        Ok(inner) => inner.map_err(|e| e.with_destination_changed(true))?,
+                        Ok(inner) => Some(inner.map_err(|e| e.with_destination_changed(true))?),
                         Err(_) => {
+                            let _ = self.close_stdin().await;
                             return Err(BrowserError::new(
                                 ErrorKind::Unreachable,
                                 "timed out reading placement status from the remote copy helper",
@@ -654,12 +668,70 @@ impl CopySink for AgentSink {
                     }
                 }
             };
-            match next_reply {
+            let Some(reply) = next_reply else {
+                // Cooperative cross-process cancellation (Holistic Finding #6):
+                // send `X` + EOF, await agent's `K`/settlement and clean exit.
+                if !self.stdin_closed {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), self.ch.write_all(b"X")).await;
+                }
+                let _ = self.close_stdin().await;
+                let settle_deadline = tokio::time::Instant::now() + CLEANUP_WAIT;
+                let mut settled_reply = false;
+                while tokio::time::Instant::now() < settle_deadline {
+                    let rem =
+                        settle_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(rem, reader.next(self.ch.as_mut())).await {
+                        Ok(Ok(Some(AgentReply::Cancelled))) | Ok(Ok(Some(AgentReply::Done))) => {
+                            settled_reply = true;
+                            break;
+                        }
+                        Ok(Ok(Some(AgentReply::Conflict(_))))
+                        | Ok(Ok(Some(AgentReply::Error(_)))) => continue,
+                        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                let rem = settle_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let rc = self.ch.wait_exit(rem.max(Duration::from_millis(500))).await;
+                if rc.is_some() {
+                    self.placed = true;
+                }
+                return match rc {
+                    Some(0) if settled_reply => {
+                        Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                            .with_destination_changed(true))
+                    }
+                    Some(0) => Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                        .with_destination_changed(true)),
+                    Some(code) => {
+                        let fail = self.agent_failure(Some(code));
+                        Err(BrowserError::new(
+                            fail.kind,
+                            format!("Cancelled ({})", fail.message),
+                        )
+                        .with_destination_changed(true))
+                    }
+                    None => Err(BrowserError::new(
+                        ErrorKind::Unreachable,
+                        format!(
+                            "Cancelled (remote copy helper did not exit within {}s of cancellation; stage '{}' may remain)",
+                            CLEANUP_WAIT.as_secs(),
+                            self.stage_name
+                        ),
+                    )
+                    .with_destination_changed(true)),
+                };
+            };
+            match reply {
                 Some(AgentReply::Conflict(rel)) => conflicts.push(rel),
                 Some(AgentReply::Error(rel)) => errors.push((
                     rel,
                     "the other machine couldn't move it into place".to_string(),
                 )),
+                Some(AgentReply::Cancelled) => {
+                    agent_cancelled = true;
+                    break;
+                }
                 Some(AgentReply::Done) => {
                     done = true;
                     break;
@@ -667,11 +739,30 @@ impl CopySink for AgentSink {
                 None => break,
             }
         }
+        let _ = self.close_stdin().await;
         let remaining = place_deadline.saturating_duration_since(tokio::time::Instant::now());
         let rc = self
             .ch
             .wait_exit(remaining.max(Duration::from_secs(1)))
             .await;
+        if agent_cancelled {
+            if rc.is_some() {
+                self.placed = true;
+            }
+            return match rc {
+                Some(0) => {
+                    Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                        .with_destination_changed(true))
+                }
+                other => {
+                    let fail = self.agent_failure(other);
+                    Err(
+                        BrowserError::new(fail.kind, format!("Cancelled ({})", fail.message))
+                            .with_destination_changed(true),
+                    )
+                }
+            };
+        }
         if !done {
             return Err(self.agent_failure(rc).with_destination_changed(true));
         }
@@ -937,12 +1028,6 @@ pub fn delete_helper_missing(stderr: &str) -> bool {
 /// The message keeps the last non-empty stderr line (capped 300 chars) or
 /// an honest "Delete failed (exit n)" when stderr is empty.
 pub fn classify_delete_failure(rc: Option<u32>, stderr: &str) -> BrowserError {
-    let Some(n) = rc else {
-        return BrowserError::new(
-            ErrorKind::Unreachable,
-            "the delete check on the other machine timed out — nothing was deleted",
-        );
-    };
     let tail: String = stderr
         .lines()
         .rfind(|l| !l.trim().is_empty())
@@ -951,6 +1036,19 @@ pub fn classify_delete_failure(rc: Option<u32>, stderr: &str) -> BrowserError {
         .chars()
         .take(300)
         .collect();
+    let Some(n) = rc else {
+        // Holistic #12: the destructive helper had already started before its
+        // status was lost or timed out, so we MUST NOT claim nothing was deleted.
+        let message = if tail.is_empty() {
+            "the remote delete helper timed out or lost its exit status — some items may already have been deleted"
+                .to_string()
+        } else {
+            format!(
+                "the remote delete helper timed out or lost its exit status (some items may already have been deleted): {tail}"
+            )
+        };
+        return BrowserError::new(ErrorKind::Unreachable, message);
+    };
     // The physical re-check REFUSED (home-equivalent target at delete time)
     // or the home is unresolvable — fail closed, Denied, never something to
     // fall back around.
@@ -988,6 +1086,19 @@ pub fn classify_delete_failure(rc: Option<u32>, stderr: &str) -> BrowserError {
 /// documented SFTP-walk fallback); anything else is classified from the
 /// stderr text.
 pub async fn agent_delete(t: &dyn SftpTransport, paths: &[String]) -> Result<(), BrowserError> {
+    agent_delete_with_timeout(t, paths, DELETE_WAIT).await
+}
+
+/// Delete `paths` with ONE overall deadline covering `open_exec`, `write_all`,
+/// `close_stdin`, and `wait_exit`, followed by bounded cleanup on timeout
+/// (Holistic Finding #11). Once the helper has started, timeouts always return
+/// `ErrorKind::Unreachable` (never `Unsupported`) so callers never fall back to
+/// SFTP after partial deletion may have occurred.
+pub(crate) async fn agent_delete_with_timeout(
+    t: &dyn SftpTransport,
+    paths: &[String],
+    overall_wait: Duration,
+) -> Result<(), BrowserError> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -1002,21 +1113,56 @@ pub async fn agent_delete(t: &dyn SftpTransport, paths: &[String]) -> Result<(),
         payload.extend_from_slice(p.as_bytes());
         payload.push(0);
     }
-    let mut ch = t.open_exec(&posix_delete_cmd()).await?;
-    // A helper that exits BEFORE consuming stdin (e.g. a command-not-found
-    // delete helper exits 127 immediately) can EPIPE the payload write —
-    // ubuntu CI proved the race where macOS wins it. That is not a transport
-    // failure: the child's exit code + stderr carry the real classification
-    // (S-3). Any OTHER write error is a genuine failure and propagates.
-    match ch.write_all(&payload).await {
-        Ok(()) => ch.close_stdin().await?,
-        Err(e) if is_broken_pipe(&e) => {
-            // Best-effort EOF; the reader may already be gone.
-            let _ = ch.close_stdin().await;
+    let deadline = tokio::time::Instant::now() + overall_wait;
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+
+    let mut ch = match tokio::time::timeout(remaining(), t.open_exec(&posix_delete_cmd())).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(BrowserError::new(
+                ErrorKind::Unreachable,
+                "timed out starting the remote delete helper",
+            ));
         }
-        Err(e) => return Err(e),
+    };
+
+    // Helper has now started — any write/EOF/exit timeout must perform bounded
+    // cleanup and report unknown/potentially partial deletion (never SFTP retry).
+    let write_res = tokio::time::timeout(remaining(), ch.write_all(&payload)).await;
+    let timed_out_io = match write_res {
+        Ok(Ok(())) => match tokio::time::timeout(remaining(), ch.close_stdin()).await {
+            Ok(Ok(())) => false,
+            Ok(Err(e)) if is_broken_pipe(&e) => false,
+            Ok(Err(e)) => {
+                let _ = tokio::time::timeout(CLEANUP_WAIT, ch.close_stdin()).await;
+                let _ = ch.wait_exit(CLEANUP_WAIT).await;
+                return Err(e);
+            }
+            Err(_) => true,
+        },
+        Ok(Err(e)) if is_broken_pipe(&e) => {
+            let _ = tokio::time::timeout(remaining().min(CLEANUP_WAIT), ch.close_stdin()).await;
+            false
+        }
+        Ok(Err(e)) => {
+            let _ = tokio::time::timeout(CLEANUP_WAIT, ch.close_stdin()).await;
+            let _ = ch.wait_exit(CLEANUP_WAIT).await;
+            return Err(e);
+        }
+        Err(_) => true,
+    };
+
+    if timed_out_io {
+        let _ = tokio::time::timeout(CLEANUP_WAIT, ch.close_stdin()).await;
+        let rc = ch.wait_exit(CLEANUP_WAIT).await;
+        let stderr = ch.stderr_tail();
+        return Err(classify_delete_failure(
+            if rc == Some(0) { None } else { rc },
+            &stderr,
+        ));
     }
-    let rc = ch.wait_exit(DELETE_WAIT).await;
+
+    let rc = ch.wait_exit(remaining()).await;
     let stderr = ch.stderr_tail();
     match rc {
         Some(0) => Ok(()),
@@ -1573,10 +1719,17 @@ mod tests {
         // Unresolvable home → Denied (fail closed).
         let e = classify_delete_failure(Some(1), "cannot resolve the home folder\n");
         assert_eq!(e.kind, ErrorKind::Denied, "{e:?}");
-        // No exit code → Unreachable timeout (nothing deleted).
-        let e = classify_delete_failure(None, "");
+        // Holistic #12: No exit code → Unreachable with honest unknown/partial
+        // deletion wording (never falsely claiming "nothing was deleted") and
+        // preserving useful stderr tail.
+        let e = classify_delete_failure(None, "rm: removing child\n");
         assert_eq!(e.kind, ErrorKind::Unreachable, "{e:?}");
-        assert!(e.message.contains("nothing was deleted"), "{e:?}");
+        assert!(e.message.contains("may already have been deleted"), "{e:?}");
+        assert!(e.message.contains("rm: removing child"), "{e:?}");
+        assert!(
+            !e.message.contains("nothing was deleted"),
+            "absent exit status after start must never claim nothing was deleted: {e:?}"
+        );
         // Empty stderr keeps the exit code visible; a tail rides along.
         let e = classify_delete_failure(Some(127), "");
         assert_eq!(e.message, "Delete failed (exit 127)");
@@ -1697,10 +1850,10 @@ mod tests {
         let hash = Sha256::digest(plugin_form.as_bytes());
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            hex, "f48ae09ee0ba1347d95cc83244eff9b325b911ae4a7bc7f4fd13fd5b1e16ce52",
-            "the vendored body must stay byte-identical to the plugin's AGENT_PL"
+            hex, "9eab73269808f977da7c843fa0182aa7abd8c54c41afeb2404cd4964facb3dc7",
+            "the vendored body must match the pinned patched AGENT_PL"
         );
-        assert_eq!(plugin_form.len(), 10382);
+        assert_eq!(plugin_form.len(), 10991);
         assert_eq!(
             body.lines().next().unwrap(),
             "use strict; use warnings;",
@@ -2721,5 +2874,305 @@ mod loopback_tests {
         );
         let _ = std::fs::remove_dir_all(&bin_dir);
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Holistic U2 (#11 & #12): `agent_delete_with_timeout` bounds `write_all`
+    /// and `close_stdin` under ONE overall deadline and returns Unreachable
+    /// with an honest potentially-partial deletion message (never `Unsupported`
+    /// so callers never retry through SFTP).
+    #[tokio::test]
+    async fn holistic_u2_f11_f12_delete_bounds_payload_write_and_reports_unknown_partial() {
+        struct BlockedWriteChannel;
+        #[async_trait]
+        impl ExecChannel for BlockedWriteChannel {
+            async fn write_all(&mut self, _data: &[u8]) -> Result<(), BrowserError> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            }
+            async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read(&mut self, _buf: &mut [u8]) -> Result<usize, BrowserError> {
+                Ok(0)
+            }
+            async fn wait_exit(&mut self, _wait: Duration) -> Option<u32> {
+                None
+            }
+            fn stderr_tail(&self) -> String {
+                "rm: started deleting /tmp/a\n".into()
+            }
+        }
+        struct BlockedWriteTransport {
+            exts: std::collections::BTreeMap<String, String>,
+        }
+        #[async_trait]
+        impl SftpTransport for BlockedWriteTransport {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                Ok(p.into())
+            }
+            async fn read_dir(
+                &self,
+                _: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                Ok(vec![])
+            }
+            async fn stat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                Ok(None)
+            }
+            async fn lstat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                Ok(None)
+            }
+            async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+                Ok(String::new())
+            }
+            async fn open_read(
+                &self,
+                _: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                Err(BrowserError::unsupported("unused"))
+            }
+            async fn create_exclusive(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                Err(BrowserError::unsupported("unused"))
+            }
+            async fn set_attrs(
+                &self,
+                _: &str,
+                _: Option<u32>,
+                _: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            fn has_hardlink(&self) -> bool {
+                false
+            }
+            fn has_posix_rename(&self) -> bool {
+                false
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                &self.exts
+            }
+            async fn open_exec(&self, _cmd: &str) -> Result<Box<dyn ExecChannel>, BrowserError> {
+                Ok(Box::new(BlockedWriteChannel))
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let t = BlockedWriteTransport {
+            exts: Default::default(),
+        };
+        let start = tokio::time::Instant::now();
+        let err = agent_delete_with_timeout(&t, &["/tmp/a".to_string()], Duration::from_millis(80))
+            .await
+            .expect_err("blocked write_all must time out under overall delete deadline");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "delete hung past deadline"
+        );
+        assert_eq!(
+            err.kind,
+            ErrorKind::Unreachable,
+            "must never return Unsupported/SFTP retry: {err:?}"
+        );
+        assert!(
+            err.message.contains("may already have been deleted"),
+            "{err:?}"
+        );
+        assert!(
+            err.message.contains("rm: started deleting /tmp/a"),
+            "{err:?}"
+        );
+    }
+
+    /// Holistic U3 (#6): cooperative cross-process cancellation during
+    /// `agent.pl` placement stops subsequent mutations, emits `K`, drops
+    /// remaining staged entries, and reports `Cancelled` with
+    /// `destination_changed = true`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn holistic_u3_f6_perl_agent_mid_placement_cancel_emits_k_and_cleans_stage() {
+        // 1. Deterministic AgentSink protocol check: cancel during placement
+        // writes `X`, closes stdin, awaits `K` + exit 0, and returns Cancelled.
+        struct CancelReplyChannel {
+            written: Arc<Mutex<Vec<u8>>>,
+            stdin_closed: Arc<std::sync::atomic::AtomicBool>,
+            cancel: CancellationToken,
+            reply: Vec<u8>,
+            pos: usize,
+        }
+        #[async_trait]
+        impl ExecChannel for CancelReplyChannel {
+            async fn write_all(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+                self.written.lock().unwrap().extend_from_slice(data);
+                Ok(())
+            }
+            async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+                if self.pos >= self.reply.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.reply.len() - self.pos);
+                buf[..n].copy_from_slice(&self.reply[self.pos..self.pos + n]);
+                self.pos += n;
+                // Cancel as soon as the first conflict record (`Citem0\0`) finishes.
+                if self.pos == b"Citem0\0".len() {
+                    self.cancel.cancel();
+                }
+                Ok(n)
+            }
+            async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+                self.stdin_closed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+                Some(0)
+            }
+            fn stderr_tail(&self) -> String {
+                String::new()
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let stdin_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let ch = Box::new(CancelReplyChannel {
+            written: Arc::clone(&written),
+            stdin_closed: Arc::clone(&stdin_closed),
+            cancel: cancel.clone(),
+            reply: b"Citem0\0K".to_vec(),
+            pos: 0,
+        });
+        let mut sink = AgentSink {
+            ch,
+            stage_name: stage_dir_name("0123456789abcdef"),
+            stdin_closed: false,
+            placement_started: false,
+            placed: false,
+            io_wait: Duration::from_secs(5),
+            place_wait: Duration::from_secs(5),
+            cancel: cancel.clone(),
+        };
+        let err = sink
+            .place_selective(&["item0".into(), "item1".into()], false, None, &cancel)
+            .await
+            .expect_err("mid-placement cancel must return Cancelled");
+        assert!(crate::browser::transfer::is_cancelled(&err), "{err:?}");
+        assert_eq!(err.destination_changed, Some(true));
+        assert!(stdin_closed.load(std::sync::atomic::Ordering::SeqCst));
+        {
+            let bytes = written.lock().unwrap();
+            assert!(
+                bytes.ends_with(b"ZX"),
+                "AgentSink must send Z then X on post-Z cancel (tail={:?})",
+                &bytes[bytes.len().saturating_sub(4)..]
+            );
+        }
+
+        // 2. Real loopback `perl` execution of vendored `agent.pl`: stage a
+        // batch of files, start placement (`Z`), deliver `X` + EOF, and verify
+        // real `agent.pl` exits 0, cleans its staging folder, and emits `K` or `Z`.
+        let tmp = std::env::temp_dir().join(format!(
+            "taildrop-u3-perl-cancel-{}-{}",
+            std::process::id(),
+            crate::browser::transfer::new_stage_tag()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Pre-create conflicts on the first 40 entries so agent.pl writes flushed
+        // `C` records immediately, giving our cancel hook a reliable trigger
+        // before all later entries (`z_000..z_199`) finish placing.
+        for i in 0..40 {
+            std::fs::write(tmp.join(format!("a_{i:03}.txt")), b"existing").unwrap();
+        }
+        let mut real_ch = LocalExecChannel::spawn(AGENT_CMD).await.unwrap();
+        let tag = crate::browser::transfer::new_stage_tag();
+        let stage_name = stage_dir_name(&tag);
+        let prefix =
+            agent_stdin_prefix("recv", &[tmp.to_str().unwrap(), &stage_name, "keep"]).unwrap();
+        real_ch.write_all(&prefix).await.unwrap();
+        for i in 0..40 {
+            let name = format!("a_{i:03}.txt");
+            real_ch
+                .write_all(&f_record(&name, 0o644, 1_700_000_000, 1).unwrap())
+                .await
+                .unwrap();
+            real_ch.write_all(b"x").await.unwrap();
+        }
+        for i in 0..200 {
+            let name = format!("z_{i:03}.txt");
+            real_ch
+                .write_all(&f_record(&name, 0o644, 1_700_000_000, 1).unwrap())
+                .await
+                .unwrap();
+            real_ch.write_all(b"y").await.unwrap();
+        }
+        // Send Z, immediately wait for first flushed C record, then send X + EOF.
+        real_ch.write_all(b"Z").await.unwrap();
+        let mut one = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), real_ch.read(&mut one))
+            .await
+            .expect("agent.pl must flush conflict output promptly")
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(one[0], b'C');
+        let _ = real_ch.write_all(b"X").await;
+        real_ch.close_stdin().await.unwrap();
+        let mut rest = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let k = tokio::time::timeout(Duration::from_secs(5), real_ch.read(&mut buf))
+                .await
+                .expect("agent.pl reply drain")
+                .unwrap();
+            if k == 0 {
+                break;
+            }
+            rest.extend_from_slice(&buf[..k]);
+        }
+        let rc = real_ch.wait_exit(Duration::from_secs(5)).await;
+        assert_eq!(rc, Some(0), "stderr={}", real_ch.stderr_tail());
+        assert!(
+            matches!(rest.last().copied(), Some(b'K') | Some(b'Z')),
+            "expected final K or Z marker, got tail {:?}",
+            &rest[rest.len().saturating_sub(8)..]
+        );
+        assert!(
+            !tmp.join(&stage_name).exists(),
+            "agent.pl must drop its stage dir on cancel"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

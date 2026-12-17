@@ -92,6 +92,9 @@ export function NameDialog({
             if (e.key === "Enter") {
               e.preventDefault();
               submit();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              onClose();
             }
           }}
           aria-invalid={problem ? true : undefined}

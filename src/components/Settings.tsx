@@ -54,6 +54,24 @@ function deviceMatches(peer: Peer, query: string): boolean {
   );
 }
 
+const ABSOLUTE_SAVE_DIR_RE = /^(?:\/|~(?:\/|$)|[A-Za-z]:[\\/]|\\\\)/;
+
+function validateSaveDirDraft(draft: string, hasCustomSaveDir: boolean): string | null {
+  const trimmed = draft.trim();
+  if (trimmed === "") {
+    return hasCustomSaveDir
+      ? "Enter a folder path, or click Reset to Downloads to restore the default folder."
+      : null;
+  }
+  if (trimmed.includes("\0")) {
+    return "Save directory path cannot contain null characters.";
+  }
+  if (!ABSOLUTE_SAVE_DIR_RE.test(trimmed)) {
+    return "Enter an absolute folder path (for example /Users/you/Downloads).";
+  }
+  return null;
+}
+
 export function Settings({
   settings,
   allPeers,
@@ -63,6 +81,8 @@ export function Settings({
   saveDirError,
 }: SettingsProps) {
   const [deviceSearch, setDeviceSearch] = useState("");
+  const [saveDirDraft, setSaveDirDraft] = useState(settings.saveDirectory);
+  const [saveDirDraftError, setSaveDirDraftError] = useState<string | null>(null);
   const [autoStart, setAutoStart] = useState<AutoStartState>({ status: "loading", enabled: false });
   const [autoStartBusy, setAutoStartBusy] = useState(false);
   const autoStartBusyRef = useRef(false);
@@ -73,6 +93,11 @@ export function Settings({
   const [appVersion, setAppVersion] = useState("");
   const toast = useToast();
   const { overlayRef, overlayProps } = useModalWithLabel(onClose, true, "modal-heading");
+
+  useEffect(() => {
+    setSaveDirDraft(settings.saveDirectory);
+    setSaveDirDraftError(null);
+  }, [settings.saveDirectory]);
 
   useEffect(() => {
     getVersion()
@@ -144,6 +169,28 @@ export function Settings({
     }
   };
 
+  const commitSaveDirDraft = () => {
+    const trimmed = saveDirDraft.trim();
+    const err = validateSaveDirDraft(saveDirDraft, settings.saveDirectory !== "");
+    if (err) {
+      setSaveDirDraftError(err);
+      return;
+    }
+    setSaveDirDraftError(null);
+    if (trimmed !== settings.saveDirectory) {
+      setSaveDirDraft(trimmed);
+      onUpdate({ saveDirectory: trimmed });
+    }
+  };
+
+  const handleResetSaveDir = () => {
+    setSaveDirDraft("");
+    setSaveDirDraftError(null);
+    if (settings.saveDirectory !== "") {
+      onUpdate({ saveDirectory: "" });
+    }
+  };
+
   const handleBrowse = async () => {
     if (browseBusyRef.current) return;
     browseBusyRef.current = true;
@@ -151,7 +198,11 @@ export function Settings({
     setBrowseError(null);
     try {
       const selected = await open({ directory: true });
-      if (typeof selected === "string") onUpdate({ saveDirectory: selected });
+      if (typeof selected === "string") {
+        setSaveDirDraft(selected);
+        setSaveDirDraftError(null);
+        onUpdate({ saveDirectory: selected });
+      }
     } catch (e) {
       setBrowseError(toErrorMsg(e));
     } finally {
@@ -159,6 +210,8 @@ export function Settings({
       setBrowseBusy(false);
     }
   };
+
+  const effectiveSaveDirError = saveDirDraftError ?? saveDirError ?? null;
 
   const updateStatus = updater.status === "idle" ? checkResult?.status ?? "idle" : updater.status;
   const updateError = checkResult?.status === "error" &&
@@ -221,14 +274,25 @@ export function Settings({
                   id="save-directory"
                   type="text"
                   className="settings-input"
-                  value={settings.saveDirectory}
-                  onChange={(e) => onUpdate({ saveDirectory: e.target.value })}
+                  value={saveDirDraft}
+                  onChange={(e) => {
+                    setSaveDirDraft(e.target.value);
+                    if (saveDirDraftError) setSaveDirDraftError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitSaveDirDraft();
+                    }
+                  }}
+                  onBlur={commitSaveDirDraft}
                   placeholder="Downloads folder"
                   spellCheck={false}
-                  aria-invalid={saveDirError ? true : undefined}
-                  aria-describedby={saveDirError ? "save-directory-error" : undefined}
+                  aria-invalid={effectiveSaveDirError ? true : undefined}
+                  aria-describedby={effectiveSaveDirError ? "save-directory-error" : undefined}
                 />
                 <button
+                  type="button"
                   className="btn-secondary btn-browse"
                   onClick={handleBrowse}
                   disabled={browseBusy}
@@ -236,16 +300,25 @@ export function Settings({
                 >
                   Browse
                 </button>
+                {settings.saveDirectory !== "" && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-reset-save-dir"
+                    onClick={handleResetSaveDir}
+                  >
+                    Reset to Downloads
+                  </button>
+                )}
               </div>
               {browseError && (
                 <p className="settings-field-error" id="browse-directory-error" role="alert">
                   Couldn't open folder picker: {browseError}. Try Browse again.
                 </p>
               )}
-              {saveDirError && (
+              {effectiveSaveDirError && (
                 <p className="settings-field-error" id="save-directory-error" role="alert">
                   <span className="settings-error-icon" aria-hidden="true">⚠</span>
-                  {saveDirError}
+                  {effectiveSaveDirError}
                 </p>
               )}
             </div>

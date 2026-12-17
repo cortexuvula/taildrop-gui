@@ -27,10 +27,60 @@ pub(crate) enum SocketGetError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TailscaleStatus {
+    #[serde(rename = "BackendState")]
+    pub backend_state: Option<String>,
+    #[serde(rename = "AuthURL")]
+    pub auth_url: Option<String>,
+    #[serde(rename = "Health")]
+    pub health: Option<Vec<String>>,
     #[serde(rename = "Self")]
     pub self_node: Option<PeerStatus>,
     #[serde(rename = "Peer")]
     pub peer: Option<HashMap<String, PeerStatus>>,
+}
+
+/// Validate Tailscale daemon `BackendState` before publishing discovery
+/// results (Holistic Finding #9). Returns `Ok(())` only when the daemon is
+/// actively `"Running"`, otherwise returns an actionable error preserving
+/// state, login URL, and health details.
+pub(crate) fn validate_backend_state(
+    backend_state: Option<&str>,
+    auth_url: Option<&str>,
+    health: Option<&[String]>,
+) -> Result<(), String> {
+    let state = backend_state.map(str::trim).filter(|s| !s.is_empty());
+    match state {
+        Some("Running") => Ok(()),
+        other => {
+            let state_label = other.unwrap_or("Unknown");
+            let mut msg = match state_label {
+                "NeedsLogin" => {
+                    "Tailscale is signed out (NeedsLogin) — sign in to Tailscale to transfer files"
+                        .to_string()
+                }
+                "NeedsMachineAuth" => {
+                    "Tailscale is awaiting admin approval (NeedsMachineAuth)".to_string()
+                }
+                "Stopped" => "Tailscale is stopped — start Tailscale to connect".to_string(),
+                "Starting" => "Tailscale is still starting — try again in a moment".to_string(),
+                "NoState" => {
+                    "Tailscale is not initialized (NoState) — start or sign in to Tailscale"
+                        .to_string()
+                }
+                _ => format!("Tailscale is not running (state: {state_label})"),
+            };
+            if let Some(url) = auth_url.map(str::trim).filter(|s| !s.is_empty()) {
+                msg.push_str(&format!(" — auth URL: {url}"));
+            }
+            if let Some(h) = health
+                .and_then(|list| list.iter().find(|s| !s.trim().is_empty()))
+                .map(|s| s.trim())
+            {
+                msg.push_str(&format!(" ({h})"));
+            }
+            Err(msg)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +126,42 @@ pub struct IncomingFile {
     /// Accepts both camelCase (`peerName`) and PascalCase (`PeerName`).
     #[serde(default, alias = "PeerName")]
     pub peer_name: Option<String>,
+    /// Explicit landing identity assigned when the CLI fallback already
+    /// drained and landed this file (Holistic Finding #4). Absent for live
+    /// daemon-listed inbox items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_id: Option<String>,
+}
+
+/// Structured receive error carrying an optional preserved staging directory
+/// path so failure receipts never rely on parsing apostrophe-delimited human
+/// strings (Holistic Finding #10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Used on CLI-fallback platforms & tests
+pub(crate) struct AcceptError {
+    pub message: String,
+    pub staging_path: Option<String>,
+}
+
+#[allow(dead_code)]
+impl AcceptError {
+    pub(crate) fn inbox(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            staging_path: None,
+        }
+    }
+
+    pub(crate) fn with_staging(message: impl Into<String>, staging: &std::path::Path) -> Self {
+        Self {
+            message: message.into(),
+            staging_path: Some(staging.to_string_lossy().into_owned()),
+        }
+    }
+
+    pub(crate) fn recovery(&self) -> crate::receipts::Recovery {
+        crate::receipts::ReceiptStore::recovery_from_staging(self.staging_path.as_deref())
+    }
 }
 
 // ============================================================
@@ -376,6 +462,7 @@ fn acknowledge_already_received(
     name: &str,
     save_dir: &str,
     receive_id: Option<&str>,
+    landing_id: Option<&str>,
 ) -> Option<String> {
     let safe_name = std::path::Path::new(name)
         .file_name()
@@ -384,9 +471,12 @@ fn acknowledge_already_received(
         safe_name,
         std::path::Path::new(save_dir),
         receive_id,
+        landing_id,
     )?;
     if let Some(rid) = receive_id {
-        crate::receipts::ReceiptStore::attach_receive_id_to_saved(safe_name, &path_str, rid);
+        crate::receipts::ReceiptStore::attach_receive_id_to_saved_landing(
+            safe_name, &path_str, rid, landing_id,
+        );
     }
     Some(path_str)
 }
@@ -424,23 +514,43 @@ fn accept_file_inner_cancellable(
     name: &str,
     save_dir: &str,
     run_get: impl FnOnce(&std::path::Path) -> Result<(), String>,
-    _retain_staging_for_salvage: bool,
+    retain_staging_for_salvage: bool,
     receive_id: Option<&str>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, String> {
+    accept_file_inner_cancellable_structured(
+        name,
+        save_dir,
+        run_get,
+        retain_staging_for_salvage,
+        receive_id,
+        cancel,
+    )
+    .map_err(|e| e.message)
+}
+
+#[allow(dead_code)] // Only used on macOS/Windows & tests
+fn accept_file_inner_cancellable_structured(
+    name: &str,
+    save_dir: &str,
+    run_get: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    _retain_staging_for_salvage: bool,
+    receive_id: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String, AcceptError> {
     // Sanitize filename to prevent path traversal
     let safe_name = std::path::Path::new(name)
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| "Invalid filename".to_string())?;
+        .ok_or_else(|| AcceptError::inbox("Invalid filename"))?;
 
     let save_dir_path = std::path::Path::new(save_dir);
     std::fs::create_dir_all(save_dir_path).map_err(|e| {
-        format!(
+        AcceptError::inbox(format!(
             "Cannot create save directory '{}': {}",
             save_dir_path.display(),
             e
-        )
+        ))
     })?;
 
     let lock = accept_lock(safe_name);
@@ -452,36 +562,23 @@ fn accept_file_inner_cancellable(
     // until each file is atomically moved in.
     let staging = staging_root().join(format!("taildrop-accept-{:016x}", timestamp_tag()));
     std::fs::create_dir_all(&staging).map_err(|e| {
-        format!(
+        AcceptError::inbox(format!(
             "Cannot create staging directory '{}': {}",
             staging.display(),
             e
-        )
+        ))
     })?;
     // A3: while this accept owns the staging dir, recovery scans must never
     // publish it as a recovery group. Dropped on every return path.
     let _active = ActiveStagingGuard::new(&staging);
 
-    let result = (|| -> Result<String, String> {
+    let result = (|| -> Result<String, AcceptError> {
         if let Err(e) = run_get(&staging) {
-            // TD-01/A1: the CLI may have drained (and removed from the daemon
-            // inbox) some files before exiting non-zero. Anything left in
-            // staging is the only remaining copy — preserve it and tell the
-            // user where it is instead of deleting it. An UNREADABLE staging
-            // dir is "contents unknown", never "empty".
             match staging_is_known_empty(&staging) {
-                Ok(true) => return Err(e),
+                Ok(true) => return Err(AcceptError::inbox(e)),
                 _ => {
                     let leftover = count_files_in_dir(&staging);
-                    // TD-05: the CLI's stdout would tell us which files
-                    // completed before the failure, but the injected-getter
-                    // contract gives us Output only through run_get; files
-                    // present in staging after a failed run are treated as
-                    // UNVERIFIED (a file sitting there is not proof it
-                    // downloaded completely — repo-audititor). They stay
-                    // recoverable via the staging recovery path; no "saved"
-                    // receipt is recorded for them.
-                    return Err(if leftover > 0 {
+                    let msg = if leftover > 0 {
                         format!(
                             "tailscale file get failed: {}. {} file(s) it had already \
                              downloaded are preserved for recovery in '{}'",
@@ -496,23 +593,24 @@ fn accept_file_inner_cancellable(
                             e,
                             staging.display()
                         )
-                    });
+                    };
+                    return Err(AcceptError::with_staging(msg, &staging));
                 }
             }
         }
 
-        // Move every file the CLI drained out of staging into the save dir.
-        // They were already removed from the daemon's inbox, so dropping them
-        // here would lose data. Moves never overwrite existing files.
         let mut moved_names: Vec<String> = Vec::new();
         let mut requested_path: Option<std::path::PathBuf> = None;
         let mut move_failures: Vec<String> = Vec::new();
         let entries: Vec<std::path::PathBuf> = std::fs::read_dir(&staging)
             .map_err(|e| {
-                format!(
-                    "Cannot read staging directory '{}': {}",
-                    staging.display(),
-                    e
+                AcceptError::with_staging(
+                    format!(
+                        "Cannot read staging directory '{}': {}",
+                        staging.display(),
+                        e
+                    ),
+                    &staging,
                 )
             })?
             .filter_map(|e| e.ok())
@@ -529,12 +627,6 @@ fn accept_file_inner_cancellable(
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             match move_file_into_dir_cancellable(&path, save_dir_path, &file_name, cancel) {
                 Ok(dest) => {
-                    // TD-05/TD05-A: every landed file records its OWN receipt
-                    // — collateral files too, and with NO suppression: a new
-                    // landing is a new transfer even when an old receipt for
-                    // the same name/path exists (receive → delete → receive
-                    // again must produce two receipts). Identity is the
-                    // landing event, not the filesystem path.
                     let item_receive_id = if file_name == safe_name {
                         receive_id.map(str::to_string)
                     } else {
@@ -554,42 +646,28 @@ fn accept_file_inner_cancellable(
                     }
                 }
                 Err(e) => {
-                    // TD-01: a failed move must not lose the file — it stays
-                    // in staging and the user is told where to find it. The
-                    // requested file's failure is surfaced as the overall
-                    // error below; collateral failures are appended so the
-                    // recovery message covers everything left behind.
                     move_failures.push(format!("{} ({})", file_name, e));
                 }
             }
         }
         if !move_failures.is_empty() {
-            // The staged copies were already consumed from the daemon inbox;
-            // staging now holds their only remaining copy. Report every
-            // failure and the recovery location instead of deleting them.
-            return Err(format!(
-                "Failed to move received file(s) into '{}': {}. The file(s) \
-                 are preserved for recovery in '{}'",
-                save_dir_path.display(),
-                move_failures.join("; "),
-                staging.display()
+            return Err(AcceptError::with_staging(
+                format!(
+                    "Failed to move received file(s) into '{}': {}. The file(s) \
+                     are preserved for recovery in '{}'",
+                    save_dir_path.display(),
+                    move_failures.join("; "),
+                    staging.display()
+                ),
+                &staging,
             ));
         }
         if let Some(dest) = requested_path {
             return Ok(dest.to_string_lossy().to_string());
         }
 
-        // The inbox didn't deliver the file this time. Either a concurrent
-        // accept already moved it, or the auto-receive poll saved it before
-        // the user clicked Accept. If it already sits in the save dir under
-        // the exact name, return that path.
         let existing = save_dir_path.join(safe_name);
         if existing.is_file() {
-            // TD-05/TD05-A: the fallback fires only when the inbox delivered
-            // NOTHING this call — this is an old landing, not a new transfer,
-            // so it must not re-record. Suppression here is time-unconditional
-            // (a delayed ack still matches) and cannot swallow a new receipt
-            // because new landings record in the move loop above, never here.
             if !crate::receipts::ReceiptStore::saved_landing_recorded(
                 safe_name,
                 &existing.to_string_lossy(),
@@ -610,12 +688,12 @@ fn accept_file_inner_cancellable(
         } else {
             format!(" (found instead: {})", moved_names.join(", "))
         };
-        Err(format!(
+        Err(AcceptError::inbox(format!(
             "tailscale file get succeeded but '{}' did not appear in {}{}",
             safe_name,
             save_dir_path.display(),
             suffix
-        ))
+        )))
     })();
 
     // TD-01/A1: only remove staging once it provably holds nothing that needs
@@ -778,6 +856,21 @@ fn cli_receive_files(
     platform_label: &str,
     run_get: impl FnOnce(&[&str]) -> Result<std::process::Output, String>,
 ) -> Result<Vec<u8>, String> {
+    cli_receive_files_cancellable(save_dir, platform_label, run_get, None)
+}
+
+#[allow(dead_code)] // Only used on macOS/Windows
+fn cli_receive_files_cancellable(
+    save_dir: &str,
+    platform_label: &str,
+    run_get: impl FnOnce(&[&str]) -> Result<std::process::Output, String>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    use std::sync::atomic::Ordering;
+
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("get_incoming_files timed out".to_string());
+    }
     // Ensure the save directory exists before running the CLI.
     if !std::path::Path::new(save_dir).exists() {
         if let Err(e) = std::fs::create_dir_all(save_dir) {
@@ -787,16 +880,12 @@ fn cli_receive_files(
                 save_dir,
                 e
             );
-            // Propagate: an unusable save dir must surface as an error in the
-            // UI, not as a silent "no incoming files".
             return Err(format!(
                 "Cannot create save directory '{}': {}",
                 save_dir, e
             ));
         }
     }
-    // Private staging dir: the CLI drains here first, then each file moves
-    // into save_dir with exclusive-create semantics.
     let staging = staging_root().join(format!("taildrop-accept-{:016x}", timestamp_tag()));
     if let Err(e) = std::fs::create_dir_all(&staging) {
         return Err(format!(
@@ -805,19 +894,12 @@ fn cli_receive_files(
             e
         ));
     }
-    // A3: while this drain owns the staging dir, recovery scans must never
-    // publish it as a recovery group. Dropped on every return path.
     let _active = ActiveStagingGuard::new(&staging);
     let drain_result =
         cli_drain_into_staging(save_dir, &staging, platform_label, |args| run_get(args));
     match drain_result {
         Ok(()) => {}
         Err(e) => {
-            // TD-01/TD-05/A1: preserve any files the CLI managed to deliver
-            // before failing — they are unverified but recoverable; the
-            // staging recovery path owns them. No saved receipts for them.
-            // ONLY a provably-empty staging dir is removed, via the
-            // non-recursive primitive; an unreadable one is contents-unknown.
             match staging_is_known_empty(&staging) {
                 Ok(true) => {
                     let _ = std::fs::remove_dir(&staging);
@@ -834,10 +916,6 @@ fn cli_receive_files(
         }
     }
 
-    // Move every staged file into the save dir; each landing is a verified
-    // completed download → durable receipt with the actual collision-resolved
-    // destination. The returned list (frontend "pending" display) contains
-    // only these newly landed files.
     let save_dir_path = std::path::Path::new(save_dir);
     let mut landed: Vec<IncomingFile> = Vec::new();
     let mut move_failures: Vec<String> = Vec::new();
@@ -848,10 +926,6 @@ fn cli_receive_files(
             .map(|e| e.path())
             .collect(),
         Err(e) => {
-            // A1: an enumeration failure means contents are UNKNOWN — never
-            // delete. Preserve the directory (it may hold the only copy of
-            // drained bytes), surface the original error, and name the
-            // recovery location so the receive loop can publish it.
             log::warn!(
                 "{} CLI auto-receive: cannot list staged files in '{}'; preserving \
                  for recovery: {}",
@@ -874,16 +948,27 @@ fn cli_receive_files(
             None => continue,
         };
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        match move_file_into_dir(&path, save_dir_path, &name) {
+        match move_file_into_dir_cancellable(&path, save_dir_path, &name, cancel) {
             Ok(dest) => {
-                // TD05-A: no suppression — each completed landing in this
-                // drain is a distinct transfer and gets its own receipt.
+                // Holistic #4: assign an explicit landing identity to each
+                // CLI-drained landing so accept_file only acknowledges this
+                // exact landing and never confuses a later daemon arrival with
+                // an older collateral drain.
+                let landing_id = format!("land-{:016x}", timestamp_tag());
                 let dest_str = dest.to_string_lossy().to_string();
-                crate::receipts::ReceiptStore::record_saved(&name, &dest_str, size, None);
+                crate::receipts::ReceiptStore::record_saved_with_landing(
+                    &name,
+                    &dest_str,
+                    size,
+                    None,
+                    None,
+                    Some(landing_id.clone()),
+                );
                 landed.push(IncomingFile {
                     name,
                     size,
                     peer_name: None,
+                    landing_id: Some(landing_id),
                 });
             }
             Err(e) => move_failures.push(format!("{} ({})", name, e)),
@@ -1105,6 +1190,40 @@ fn unique_save_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 // Used in production only on macOS/Windows (CLI-based platforms); on Linux the
 // socket API is used instead, so it is dead in the Linux lib build but still
 // exercised by the shared tests below.
+/// Run a blocking worker with a cooperative cancellation flag and deadline
+/// (Holistic Finding #7): on deadline expiry, set `cancel` and AWAIT the
+/// blocking worker until it actually exits so callers (and `UpdateDrainGate`
+/// permits) never return while filesystem moves or CLI children are still
+/// running.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn run_cancellable_blocking_with_deadline<T, F>(
+    deadline: std::time::Duration,
+    worker: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<T, String> + Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let mut handle = tokio::task::spawn_blocking(move || worker(cancel_worker));
+    tokio::select! {
+        res = &mut handle => {
+            res.map_err(|e| format!("Task panicked: {}", e))?
+        }
+        _ = tokio::time::sleep(deadline) => {
+            cancel.store(true, Ordering::Release);
+            match handle.await {
+                Ok(worker_res) => worker_res,
+                Err(e) => Err(format!("Task panicked after timeout: {}", e)),
+            }
+        }
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_command_with_cap(
     command: std::process::Command,
@@ -2179,6 +2298,7 @@ mod platform {
         name: &str,
         save_dir: &str,
         receive_id: Option<&str>,
+        _landing_id: Option<&str>,
     ) -> Result<String, String> {
         use tokio::io::AsyncWriteExt;
         use tokio::net::UnixStream;
@@ -2272,15 +2392,68 @@ mod platform {
     /// the shell-injection surface the previous `/bin/sh -c` wrapper carried.
     /// (The child inherits the same environment either way — the shell
     /// intermediary added no launchd/XPC-relevant state.)
+    /// Single macOS command constructor (Holistic Finding #2): always sets
+    /// `TAILSCALE_BE_CLI=1` so the bundled Tailscale.app binary runs in CLI
+    /// mode even when TailDrop is launched from Finder or Login Items without
+    /// terminal shell indicator variables.
+    pub(super) fn macos_tailscale_cmd_with_binary(binary: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(binary);
+        cmd.env("TAILSCALE_BE_CLI", "1");
+        cmd.args(args);
+        cmd
+    }
+
+    fn macos_tailscale_cmd(args: &[&str]) -> Command {
+        macos_tailscale_cmd_with_binary(find_tailscale().unwrap_or("tailscale"), args)
+    }
+
+    fn tailscale_cmd_capped_cancellable(
+        args: &[&str],
+        cap: std::time::Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<std::process::Output, String> {
+        let binary = find_tailscale().unwrap_or("tailscale");
+        log::debug!("macOS exec (capped {:?}): {} {:?}", cap, binary, args);
+        let cmd = macos_tailscale_cmd_with_binary(binary, args);
+        super::run_command_with_cap_cancellable(cmd, cap, cancel)
+    }
+
     fn tailscale_cmd_capped(
         args: &[&str],
         cap: std::time::Duration,
     ) -> Result<std::process::Output, String> {
-        let binary = find_tailscale().unwrap_or("tailscale");
-        log::debug!("macOS exec (capped {:?}): {} {:?}", cap, binary, args);
-        let mut cmd = Command::new(binary);
-        cmd.args(args);
-        super::run_command_with_cap(cmd, cap)
+        tailscale_cmd_capped_cancellable(args, cap, None)
+    }
+
+    /// Holistic Finding #3: open the source file inside TailDrop and stream it
+    /// via child stdin using `file cp --name=<basename> - <peer>:` so App Store
+    /// sandboxed Tailscale.app can send files outside its own sandbox.
+    pub(super) fn macos_send_file_with_binary(
+        binary: &str,
+        peer_name: &str,
+        file_path: &str,
+        cap: std::time::Duration,
+    ) -> Result<String, String> {
+        let path = std::path::Path::new(file_path);
+        let basename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("Invalid source file path '{}'", file_path))?;
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("Failed to open '{}' for sending: {}", file_path, e))?;
+        let name_flag = format!("--name={}", basename);
+        let target = format!("{}:", peer_name);
+        let mut cmd =
+            macos_tailscale_cmd_with_binary(binary, &["file", "cp", &name_flag, "-", &target]);
+        cmd.stdin(std::process::Stdio::from(file));
+        let output = super::run_command_with_cap(cmd, cap)
+            .map_err(|e| format!("Failed to run tailscale file cp: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("tailscale file cp failed: {}", stderr));
+        }
+        Ok(format!("Sent file to {}", peer_name))
     }
 
     const SOCKET_PATH: &str = "/var/run/tailscale/tailscaled.sock";
@@ -2347,11 +2520,19 @@ mod platform {
     /// surviving the outer `get_incoming_files` timeout as an orphaned
     /// process that keeps its staging dir alive indefinitely. Matches the
     /// Windows fallback's 110s cap.
-    fn try_cli_receive_files(save_dir: &str) -> Result<Vec<u8>, String> {
-        super::cli_receive_files(save_dir, "macOS", |args| {
-            tailscale_cmd_capped(args, std::time::Duration::from_secs(110))
-                .map_err(|e| format!("Failed to run tailscale file get: {}", e))
-        })
+    fn try_cli_receive_files_cancellable(
+        save_dir: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<u8>, String> {
+        super::cli_receive_files_cancellable(
+            save_dir,
+            "macOS",
+            |args| {
+                tailscale_cmd_capped_cancellable(args, std::time::Duration::from_secs(110), cancel)
+                    .map_err(|e| format!("Failed to run tailscale file get: {}", e))
+            },
+            cancel,
+        )
     }
 
     // SocketGetError is defined at crate root (super::SocketGetError).
@@ -2530,6 +2711,8 @@ mod platform {
     }
 
     /// Send file to peer using tailscale CLI. Non-blocking via spawn_blocking.
+    /// Streams bytes over stdin with `--name=<basename> - <peer>:` so App Store
+    /// sandboxed Tailscale can send user-selected files (Holistic Finding #3).
     pub async fn send_file(
         _peer_id: &str,
         peer_name: &str,
@@ -2537,37 +2720,26 @@ mod platform {
     ) -> Result<String, String> {
         let peer_name = peer_name.to_string();
         let file_path = file_path.to_string();
-        // Adaptive timeout: 120s base + 60s per MB, capped at 600s (saturating
-        // math so the multiply can't overflow before the cap applies).
         let file_size = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
         let timeout_secs = 120u64 + (file_size / (1024 * 1024)).saturating_mul(60).min(480);
-        tokio::time::timeout(
+        let cap = std::time::Duration::from_secs(timeout_secs.saturating_sub(5).max(10));
+        super::run_cancellable_blocking_with_deadline(
             std::time::Duration::from_secs(timeout_secs),
-            tokio::task::spawn_blocking(move || {
-                // TD-07: cap sits just under the outer adaptive timeout so
-                // the child is terminated here, not orphaned by the drop.
-                let output = tailscale_cmd_capped(
-                    &["file", "cp", &file_path, &format!("{}:", peer_name)],
-                    std::time::Duration::from_secs(timeout_secs.saturating_sub(5).max(10)),
-                )
-                .map_err(|e| format!("Failed to run tailscale file cp: {}", e))?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(format!("tailscale file cp failed: {}", stderr));
-                }
-                Ok(format!("Sent file to {}", peer_name))
-            }),
+            move |_cancel| {
+                let binary = find_tailscale().unwrap_or("tailscale");
+                macos_send_file_with_binary(binary, &peer_name, &file_path, cap)
+            },
         )
         .await
-        .map_err(|_| "send_file timed out".to_string())?
-        .map_err(|e| format!("Task panicked: {}", e))?
     }
 
     pub async fn get_incoming_files(save_dir: &str) -> Result<Vec<u8>, String> {
         let save_dir = save_dir.to_string();
-        tokio::time::timeout(
+        // Holistic #7: cancel and await blocking worker settlement on timeout
+        // so update-drain permits stay held until the worker exits.
+        super::run_cancellable_blocking_with_deadline(
             std::time::Duration::from_secs(120),
-            tokio::task::spawn_blocking(move || match try_socket_get("/localapi/v0/files/") {
+            move |cancel| match try_socket_get("/localapi/v0/files/") {
                 Ok(data) => {
                     log::debug!("macOS: socket file listing OK ({} bytes)", data.len());
                     Ok(data)
@@ -2575,34 +2747,43 @@ mod platform {
                 Err(super::SocketGetError::Connect(e)) => {
                     log::debug!("macOS: socket file listing failed (connect): {}", e);
                     log::debug!("macOS: falling back to CLI auto-receive to '{}'", save_dir);
-                    try_cli_receive_files(&save_dir)
+                    try_cli_receive_files_cancellable(&save_dir, Some(&cancel))
                 }
                 Err(super::SocketGetError::Other(e)) => {
-                    // TD-04: an HTTP/transport failure on the listing call is
-                    // a receive failure, not an empty inbox. Propagate it so
-                    // the receive loop's consecutive-failure counter (and the
-                    // UI error banner) can trigger; swallowing it here made a
-                    // broken daemon indistinguishable from an idle one.
                     log::debug!("macOS: socket file listing failed: {}", e);
                     Err(e)
                 }
-            }),
+            },
         )
         .await
-        .map_err(|_| "get_incoming_files timed out".to_string())?
-        .map_err(|e| format!("Task panicked: {}", e))?
     }
 
     /// Cancellable macOS accept worker with awaited settlement (Finding #12).
-    /// Receives socket transfers into a private temp file, verifies durability
-    /// and cancellation before atomic publish + `DELETE`, and on deadline expiry
-    /// signals cancellation, shuts down any active socket, and awaits the worker
-    /// until it exits so no post-timeout file publication or `DELETE` can occur.
+    #[cfg(test)]
     pub(super) async fn accept_file_with_socket_and_deadline(
         socket_path: &str,
         name: &str,
         save_dir: &str,
         receive_id: Option<&str>,
+        deadline: std::time::Duration,
+    ) -> Result<String, String> {
+        accept_file_with_socket_and_deadline_and_landing(
+            socket_path,
+            name,
+            save_dir,
+            receive_id,
+            None,
+            deadline,
+        )
+        .await
+    }
+
+    pub(super) async fn accept_file_with_socket_and_deadline_and_landing(
+        socket_path: &str,
+        name: &str,
+        save_dir: &str,
+        receive_id: Option<&str>,
+        landing_id: Option<&str>,
         deadline: std::time::Duration,
     ) -> Result<String, String> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2613,6 +2794,7 @@ mod platform {
         let name = name.to_string();
         let save_dir = save_dir.to_string();
         let receive_id = receive_id.map(str::to_string);
+        let landing_id = landing_id.map(str::to_string);
         let cancel = Arc::new(AtomicBool::new(false));
         let active_stream: Arc<Mutex<Option<std::os::unix::net::UnixStream>>> =
             Arc::new(Mutex::new(None));
@@ -2755,17 +2937,21 @@ mod platform {
                         "macOS: socket unavailable ({}), falling back to CLI",
                         socket_err
                     );
-                    if let Some(recorded) =
-                        super::acknowledge_already_received(&name, &save_dir, receive_id.as_deref())
-                    {
+                    if let Some(recorded) = super::acknowledge_already_received(
+                        &name,
+                        &save_dir,
+                        receive_id.as_deref(),
+                        landing_id.as_deref(),
+                    ) {
                         return Ok(recorded);
                     }
-                    super::accept_file_inner_cancellable(
+                    super::accept_file_inner_cancellable_structured(
                         &name,
                         &save_dir,
                         |staging| {
-                            let mut cmd = Command::new(find_tailscale().unwrap_or("tailscale"));
-                            cmd.args(["file", "get", "--wait=false", &staging.to_string_lossy()]);
+                            let staging_str = staging.to_string_lossy();
+                            let cmd =
+                                macos_tailscale_cmd(&["file", "get", "--wait=false", &staging_str]);
                             let output = super::run_command_with_cap_cancellable(
                                 cmd,
                                 deadline
@@ -2784,13 +2970,14 @@ mod platform {
                         receive_id.as_deref(),
                         Some(&cancel_worker),
                     )
-                    .inspect_err(|e| {
+                    .map_err(|e| {
                         crate::receipts::ReceiptStore::record_failed_with_receive_id(
                             safe_name,
-                            e,
-                            crate::receipts::ReceiptStore::classify_recovery(e),
+                            &e.message,
+                            e.recovery(),
                             receive_id.clone(),
                         );
+                        e.message
                     })
                 }
                 Err(super::SocketGetError::Other(http_err)) => {
@@ -2840,12 +3027,14 @@ mod platform {
         name: &str,
         save_dir: &str,
         receive_id: Option<&str>,
+        landing_id: Option<&str>,
     ) -> Result<String, String> {
-        accept_file_with_socket_and_deadline(
+        accept_file_with_socket_and_deadline_and_landing(
             SOCKET_PATH,
             name,
             save_dir,
             receive_id,
+            landing_id,
             std::time::Duration::from_secs(120),
         )
         .await
@@ -2878,25 +3067,37 @@ mod platform {
         cmd
     }
 
-    /// TD-07: run the CLI with terminate-and-reap on cap expiry. CREATE_NO_WINDOW
-    /// is preserved; stdout/stderr are piped by the runner.
+    fn tailscale_cmd_capped_cancellable(
+        args: &[&str],
+        cap: std::time::Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<std::process::Output, String> {
+        let mut cmd = tailscale_cmd();
+        cmd.args(args);
+        super::run_command_with_cap_cancellable(cmd, cap, cancel)
+    }
+
     fn tailscale_cmd_capped(
         args: &[&str],
         cap: std::time::Duration,
     ) -> Result<std::process::Output, String> {
-        let mut cmd = tailscale_cmd();
-        cmd.args(args);
-        super::run_command_with_cap(cmd, cap)
+        tailscale_cmd_capped_cancellable(args, cap, None)
     }
 
     /// CLI auto-receive fallback for when the named pipe is unavailable.
-    /// Delegates to the shared `cli_receive_files` helper with the
-    /// Windows-specific `tailscale_cmd` invocation.
-    fn try_cli_receive_files(save_dir: &str) -> Result<Vec<u8>, String> {
-        super::cli_receive_files(save_dir, "Windows", |args| {
-            // TD-07: capped under the 120s outer wrapper.
-            tailscale_cmd_capped(args, std::time::Duration::from_secs(110))
-        })
+    /// Delegates to the shared `cli_receive_files_cancellable` helper.
+    fn try_cli_receive_files_cancellable(
+        save_dir: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<u8>, String> {
+        super::cli_receive_files_cancellable(
+            save_dir,
+            "Windows",
+            |args| {
+                tailscale_cmd_capped_cancellable(args, std::time::Duration::from_secs(110), cancel)
+            },
+            cancel,
+        )
     }
 
     pub async fn fetch_status_json() -> Result<Vec<u8>, String> {
@@ -3073,15 +3274,13 @@ mod platform {
                             "Windows: falling back to CLI auto-receive to '{}'",
                             save_dir_owned
                         );
-                        tokio::time::timeout(
+                        super::run_cancellable_blocking_with_deadline(
                             std::time::Duration::from_secs(120),
-                            tokio::task::spawn_blocking(move || {
-                                try_cli_receive_files(&save_dir_owned)
-                            }),
+                            move |cancel| {
+                                try_cli_receive_files_cancellable(&save_dir_owned, Some(&cancel))
+                            },
                         )
                         .await
-                        .map_err(|_| "get_incoming_files timed out".to_string())?
-                        .map_err(|e| format!("Task panicked: {}", e))?
                     }
                     Err(super::SocketGetError::Other(e)) => {
                         log::debug!("Windows: pipe file listing failed: {}", e);
@@ -3100,59 +3299,61 @@ mod platform {
         name: &str,
         save_dir: &str,
         receive_id: Option<&str>,
+        landing_id: Option<&str>,
     ) -> Result<String, String> {
         let name = name.to_string();
         let save_dir = save_dir.to_string();
         let receive_id = receive_id.map(str::to_string);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            tokio::task::spawn_blocking(move || {
-                let safe_name = std::path::Path::new(&name)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| "Invalid filename".to_string())?;
-                // TD05-A: acknowledgement fast path — a recorded landing is
-                // returned without invoking the CLI (no inbox re-drain).
-                if let Some(recorded) =
-                    super::acknowledge_already_received(&name, &save_dir, receive_id.as_deref())
-                {
-                    return Ok(recorded);
-                }
-                // Single authoritative recording point: the helper records
-                // successes (requested + collateral); failures recorded here.
-                super::accept_file_inner_with_id(
-                    &name,
-                    &save_dir,
-                    |staging| {
-                        // --wait=false: don't block if the inbox is empty.
-                        // TD-07: capped under the 120s outer wrapper.
-                        let output = tailscale_cmd_capped(
-                            &["file", "get", "--wait=false", &staging.to_string_lossy()],
-                            std::time::Duration::from_secs(110),
-                        )
-                        .map_err(|e| format!("Failed to run tailscale file get: {}", e))?;
-                        if !output.status.success() {
-                            let stderr = String::from_utf8_lossy(&output.stderr);
-                            return Err(format!("tailscale file get failed: {}", stderr));
-                        }
-                        Ok(())
-                    },
-                    false,
-                    receive_id.as_deref(),
-                )
-                .inspect_err(|e| {
-                    crate::receipts::ReceiptStore::record_failed_with_receive_id(
-                        safe_name,
-                        e,
-                        crate::receipts::ReceiptStore::classify_recovery(e),
-                        receive_id,
-                    );
-                })
-            }),
-        )
+        let landing_id = landing_id.map(str::to_string);
+        let deadline = std::time::Duration::from_secs(120);
+        // Holistic #7: cancel and await blocking worker settlement on timeout
+        // so update-drain permits stay held until the worker exits.
+        super::run_cancellable_blocking_with_deadline(deadline, move |cancel| {
+            let safe_name = std::path::Path::new(&name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "Invalid filename".to_string())?;
+            if let Some(recorded) = super::acknowledge_already_received(
+                &name,
+                &save_dir,
+                receive_id.as_deref(),
+                landing_id.as_deref(),
+            ) {
+                return Ok(recorded);
+            }
+            super::accept_file_inner_cancellable_structured(
+                &name,
+                &save_dir,
+                |staging| {
+                    let output = tailscale_cmd_capped_cancellable(
+                        &["file", "get", "--wait=false", &staging.to_string_lossy()],
+                        deadline
+                            .saturating_sub(std::time::Duration::from_secs(10))
+                            .max(std::time::Duration::from_secs(1)),
+                        Some(&cancel),
+                    )
+                    .map_err(|e| format!("Failed to run tailscale file get: {}", e))?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        return Err(format!("tailscale file get failed: {}", stderr));
+                    }
+                    Ok(())
+                },
+                false,
+                receive_id.as_deref(),
+                Some(&cancel),
+            )
+            .map_err(|e| {
+                crate::receipts::ReceiptStore::record_failed_with_receive_id(
+                    safe_name,
+                    &e.message,
+                    e.recovery(),
+                    receive_id.clone(),
+                );
+                e.message
+            })
+        })
         .await
-        .map_err(|_| "accept_file timed out".to_string())?
-        .map_err(|e| format!("Task panicked: {}", e))?
     }
 }
 
@@ -3200,16 +3401,21 @@ fn prettify_name(name: &str) -> String {
         .join(" ")
 }
 
-pub async fn fetch_status() -> Result<Vec<Peer>, String> {
-    let body = platform::fetch_status_json().await?;
-    log::debug!("fetch_status: got {} bytes of JSON", body.len());
-    let status: TailscaleStatus = serde_json::from_slice(&body).map_err(|e| {
+pub(crate) fn parse_status_peers(body: &[u8]) -> Result<Vec<Peer>, String> {
+    let status: TailscaleStatus = serde_json::from_slice(body).map_err(|e| {
         log::error!("fetch_status: PARSE ERROR: {}", e);
-        // Log first 200 chars of body for diagnosis
         let preview = String::from_utf8_lossy(&body[..body.len().min(200)]);
         log::debug!("JSON preview: {}", preview);
         format!("Failed to parse status: {}", e)
     })?;
+
+    // Holistic Finding #9: validate BackendState before publishing discovery
+    // results so stopped/logged-out/unapproved daemons never report success.
+    validate_backend_state(
+        status.backend_state.as_deref(),
+        status.auth_url.as_deref(),
+        status.health.as_deref(),
+    )?;
 
     let mut peers = Vec::new();
 
@@ -3227,7 +3433,7 @@ pub async fn fetch_status() -> Result<Vec<Peer>, String> {
             machine_name: machine,
             os: self_node.os.unwrap_or_default(),
             ips: self_node.tailscale_ips.unwrap_or_default(),
-            online: true,
+            online: self_node.online.unwrap_or(true),
             is_self: true,
             is_exit_node: self_node.exit_node_option.unwrap_or(false),
         });
@@ -3262,6 +3468,12 @@ pub async fn fetch_status() -> Result<Vec<Peer>, String> {
     });
 
     Ok(peers)
+}
+
+pub async fn fetch_status() -> Result<Vec<Peer>, String> {
+    let body = platform::fetch_status_json().await?;
+    log::debug!("fetch_status: got {} bytes of JSON", body.len());
+    parse_status_peers(&body)
 }
 
 /// Additive (browser M1): expose the raw `tailscale status --json` payload so
@@ -3304,7 +3516,16 @@ pub async fn accept_incoming_file_with_id(
     save_dir: &str,
     receive_id: Option<&str>,
 ) -> Result<String, String> {
-    platform::accept_file(name, save_dir, receive_id).await
+    accept_incoming_file_with_ids(name, save_dir, receive_id, None).await
+}
+
+pub async fn accept_incoming_file_with_ids(
+    name: &str,
+    save_dir: &str,
+    receive_id: Option<&str>,
+    landing_id: Option<&str>,
+) -> Result<String, String> {
+    platform::accept_file(name, save_dir, receive_id, landing_id).await
 }
 
 // ============================================================
@@ -4433,16 +4654,26 @@ mod tests {
             11,
             None,
         );
-        let new_receipt = crate::receipts::ReceiptStore::record_saved(
+        let new_receipt = crate::receipts::ReceiptStore::record_saved_with_landing(
             "report.pdf",
             &latest.to_string_lossy(),
             11,
             None,
+            None,
+            Some("land-latest".into()),
         );
-        let acknowledged =
-            acknowledge_already_received("report.pdf", dir.to_str().unwrap(), Some("new-attempt"));
-        let acknowledged_again =
-            acknowledge_already_received("report.pdf", dir.to_str().unwrap(), Some("new-attempt"));
+        let acknowledged = acknowledge_already_received(
+            "report.pdf",
+            dir.to_str().unwrap(),
+            Some("new-attempt"),
+            Some("land-latest"),
+        );
+        let acknowledged_again = acknowledge_already_received(
+            "report.pdf",
+            dir.to_str().unwrap(),
+            Some("new-attempt"),
+            Some("land-latest"),
+        );
         let receipts = crate::receipts::ReceiptStore::snapshot_for_tests();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(acknowledged, Some(latest.to_string_lossy().into_owned()));
@@ -4477,23 +4708,35 @@ mod tests {
         crate::receipts::ReceiptStore::reset_for_tests();
         let dir = temp_test_dir("td05a_ack_no_drain");
         std::fs::write(dir.join("photo.jpg"), "recorded").unwrap();
-        crate::receipts::ReceiptStore::record_saved(
+        crate::receipts::ReceiptStore::record_saved_with_landing(
             "photo.jpg",
             &dir.join("photo.jpg").to_string_lossy(),
             8,
             None,
+            None,
+            Some("land-photo".into()),
         );
 
-        // The fast path alone finds it:
-        let acked = acknowledge_already_received("photo.jpg", dir.to_str().unwrap(), None)
-            .expect("recorded landing must be acknowledged");
+        // The fast path alone finds it when the matching landing_id is given:
+        let acked = acknowledge_already_received(
+            "photo.jpg",
+            dir.to_str().unwrap(),
+            None,
+            Some("land-photo"),
+        )
+        .expect("recorded landing must be acknowledged");
         assert_eq!(acked, dir.join("photo.jpg").to_string_lossy());
 
         // And via the production sequence (what the macOS/Windows callers
         // run): fast path first, accept_file_inner only on a miss. run_get
         // must NOT be invoked.
         let drained = std::sync::atomic::AtomicBool::new(false);
-        let result = match acknowledge_already_received("photo.jpg", dir.to_str().unwrap(), None) {
+        let result = match acknowledge_already_received(
+            "photo.jpg",
+            dir.to_str().unwrap(),
+            None,
+            Some("land-photo"),
+        ) {
             Some(recorded) => recorded,
             None => accept_file_inner(
                 "photo.jpg",
@@ -4576,15 +4819,21 @@ mod tests {
         let dir = temp_test_dir("td05a_delayed_ack");
         let path = dir.join("notes.txt");
         std::fs::write(&path, "old landing").unwrap();
-        // Record the landing with a timestamp far in the past.
-        crate::receipts::ReceiptStore::record_saved_at(
+        // Record the landing with a timestamp far in the past and an explicit landing_id.
+        crate::receipts::ReceiptStore::record_saved_at_with_landing(
             "notes.txt",
             &path.to_string_lossy(),
             now_ms_testhelper().saturating_sub(3_600_000),
+            Some("land-delayed".into()),
         );
 
         let drained = std::sync::atomic::AtomicBool::new(false);
-        let result = match acknowledge_already_received("notes.txt", dir.to_str().unwrap(), None) {
+        let result = match acknowledge_already_received(
+            "notes.txt",
+            dir.to_str().unwrap(),
+            None,
+            Some("land-delayed"),
+        ) {
             Some(recorded) => recorded,
             None => accept_file_inner(
                 "notes.txt",
@@ -5287,5 +5536,177 @@ mod tests {
         assert_eq!(reserved_async, dir.join("report (3).txt"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Holistic U1 (#2 & #3): real macOS child stub verifies TAILSCALE_BE_CLI=1
+    /// is set in the child environment AND macOS send streams file bytes over
+    /// stdin with `file cp --name=<basename> - <peer>:`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn holistic_u1_f2_f3_macos_cli_sets_be_cli_and_streams_send_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_test_dir("holistic_u1_f2_f3");
+        let src = dir.join("quarterly report.bin");
+        let payload = b"taildrop-macos-stdin-payload-0123456789";
+        std::fs::write(&src, payload).unwrap();
+
+        let env_out = dir.join("env.txt");
+        let args_out = dir.join("args.txt");
+        let stdin_out = dir.join("stdin.bin");
+        let stub = dir.join("fake-tailscale.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$TAILSCALE_BE_CLI\" > \"{}\"\nprintf '%s\\n' \"$@\" > \"{}\"\ncat > \"{}\"\n",
+            env_out.display(),
+            args_out.display(),
+            stdin_out.display(),
+        );
+        std::fs::write(&stub, script).unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let res = platform::macos_send_file_with_binary(
+            stub.to_str().unwrap(),
+            "studio-mac",
+            src.to_str().unwrap(),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(res.is_ok(), "send failed: {res:?}");
+        assert_eq!(
+            std::fs::read_to_string(&env_out).unwrap(),
+            "1",
+            "TAILSCALE_BE_CLI must be set to 1 in child env"
+        );
+        let args: Vec<String> = std::fs::read_to_string(&args_out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "file",
+                "cp",
+                "--name=quarterly report.bin",
+                "-",
+                "studio-mac:"
+            ]
+        );
+        assert_eq!(std::fs::read(&stdin_out).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Holistic U1 (#9): validate BackendState before publishing peers, preserve
+    /// actionable login/approval/health details, and derive Self.online honestly.
+    #[test]
+    fn holistic_u1_f9_backend_state_validation_and_self_online() {
+        let logged_out = br#"{
+            "BackendState": "NeedsLogin",
+            "AuthURL": "https://login.tailscale.com/a/abc123",
+            "Health": ["Tailscale is logged out"],
+            "Self": { "ID": "1", "DNSName": "mac.ts.net.", "Online": false }
+        }"#;
+        let err = parse_status_peers(logged_out).expect_err("NeedsLogin must fail discovery");
+        assert!(err.contains("NeedsLogin"), "{err}");
+        assert!(
+            err.contains("https://login.tailscale.com/a/abc123"),
+            "{err}"
+        );
+        assert!(err.contains("Tailscale is logged out"), "{err}");
+
+        let stopped = br#"{ "BackendState": "Stopped", "Self": { "ID": "1", "Online": false } }"#;
+        let err_stopped = parse_status_peers(stopped).expect_err("Stopped must fail discovery");
+        assert!(err_stopped.contains("stopped"), "{err_stopped}");
+
+        let running_offline_self = br#"{
+            "BackendState": "Running",
+            "Self": { "ID": "1", "HostName": "mac", "DNSName": "mac.ts.net.", "Online": false }
+        }"#;
+        let peers = parse_status_peers(running_offline_self).expect("Running state must succeed");
+        assert_eq!(peers.len(), 1);
+        assert!(
+            !peers[0].online,
+            "Self.online must reflect daemon Online=false rather than unconditional true"
+        );
+    }
+
+    /// Holistic U1 (#7): run_cancellable_blocking_with_deadline sets cancel on
+    /// deadline expiry and awaits worker exit before returning (and dropping
+    /// any caller-held update-drain permit).
+    #[tokio::test]
+    async fn holistic_u1_f7_blocking_worker_deadline_cancels_and_awaits_exit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let exited_clone = Arc::clone(&worker_exited);
+        let res: Result<(), String> = run_cancellable_blocking_with_deadline(
+            std::time::Duration::from_millis(40),
+            move |cancel| {
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                // Simulate finishing cleanup before exiting.
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                exited_clone.store(true, Ordering::SeqCst);
+                Err("accept_file timed out".to_string())
+            },
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert!(
+            worker_exited.load(Ordering::SeqCst),
+            "caller must not return before cancelled blocking worker actually exits"
+        );
+    }
+
+    /// Holistic U1 (#10): structured AcceptError carries the full staging path
+    /// even when an ancestor directory contains an apostrophe (e.g. O'Brien).
+    #[test]
+    fn holistic_u1_f10_structured_recovery_preserves_obrien_apostrophe() {
+        let _g = crate::receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::receipts::ReceiptStore::reset_for_tests();
+        let base = temp_test_dir("holistic_u1_f10_O'Brien");
+        let _iso = super::staging_guard::StagingRootGuard::new("holistic_u1_f10_O'Brien");
+        let save_as_file = base.join("not-a-dir");
+        // First create a valid save dir, stage a file, then replace save_dir with a file?
+        // Easier: stage a file and make save_dir read-only or return an error from run_get after writing a file.
+        let save_dir = base.join("save");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let _ = save_as_file;
+
+        let err = accept_file_inner_cancellable_structured(
+            "report.txt",
+            save_dir.to_str().unwrap(),
+            |staging| {
+                std::fs::write(staging.join("report.txt"), b"partial").unwrap();
+                Err("simulated CLI failure".to_string())
+            },
+            false,
+            Some("recv-obrien"),
+            None,
+        )
+        .expect_err("failed run_get with staged file must error");
+
+        match err.recovery() {
+            crate::receipts::Recovery::Staging { staging_path } => {
+                assert!(
+                    staging_path.contains("O'Brien"),
+                    "structured recovery path must keep full apostrophe path, got: {staging_path}"
+                );
+                assert!(
+                    std::path::Path::new(&staging_path).is_dir(),
+                    "structured staging path must point to the real preserved dir: {staging_path}"
+                );
+            }
+            other => panic!("expected Recovery::Staging, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

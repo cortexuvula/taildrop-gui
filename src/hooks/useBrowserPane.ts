@@ -420,7 +420,9 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     [loadedPath],
   );
 
-  return {
+  const toggleHidden = useCallback(() => setHidden((h) => !h), []);
+
+  return useMemo(() => ({
     // state
     target,
     path,
@@ -465,7 +467,7 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     toggleMarkAtCursor,
     markAll,
     clearMarks,
-    setHidden: useCallback(() => setHidden((h) => !h), []),
+    setHidden: toggleHidden,
     cycleSort,
     setFilterText,
     setSelectAfterLoad,
@@ -473,7 +475,16 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     setPaneTarget,
     fullPath,
     paths,
-  };
+  }), [
+    target, path, loadedPath, loadedTarget, loadedUser, listingGeneration,
+    failedRequest, probe, probeFlavor, home, rows, skipped, truncated,
+    loading, error, blocked, hidden, sortKey, sortAsc, filterText, cursor,
+    cursorRow, visibleMarks, selection, selectAfterLoad, pathEditing,
+    load, currentNavGen, currentListing, refresh, refreshBackground, goUp,
+    goHome, openEntry, activateRow, moveCursor, toggleMark,
+    toggleMarkAtCursor, markAll, clearMarks, toggleHidden, cycleSort,
+    setSelectAfterLoad, setPaneTarget, fullPath,
+  ]);
 }
 
 export type BrowserPane = ReturnType<typeof useBrowserPane>;

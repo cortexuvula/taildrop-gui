@@ -36,6 +36,8 @@ export function useBrowserHosts() {
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const refreshSeq = useRef(0);
+  const inFlight = useRef(false);
+  const queuedPeriodic = useRef(false);
   const configVersion = useRef(0);
   const pendingMutations = useRef(0);
   const mounted = useRef(true);
@@ -44,40 +46,62 @@ export function useBrowserHosts() {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      queuedPeriodic.current = false;
+      ++refreshSeq.current;
     };
   }, []);
 
-  const refresh = useCallback(async () => {
+  const runRefresh = useCallback(async (mode: "explicit" | "periodic") => {
+    // Holistic Finding #22: periodic ticks never supersede an in-flight
+    // refresh (preventing starvation under slow discovery); at most one
+    // follow-up tick is coalesced after the current run completes.
+    if (mode === "periodic" && inFlight.current) {
+      queuedPeriodic.current = true;
+      return;
+    }
+    inFlight.current = true;
     const seq = ++refreshSeq.current;
     const version = configVersion.current;
-    // A slow or failed config read must never hide a successful discovery.
-    await Promise.all([
-      api.browserPeers().then((peers) => {
-        if (!mounted.current || seq !== refreshSeq.current) return;
-        setPeers(peers);
-        setDiscoveryError(null);
-      }).catch((e) => {
-        if (mounted.current && seq === refreshSeq.current) setDiscoveryError(toBrowserError(e).message);
-      }),
-      api.browserConfig().then((config) => {
-        if (!mounted.current || seq !== refreshSeq.current ||
-            version !== configVersion.current || pendingMutations.current > 0) return;
-        setConfig(config);
-        setConfigError(null);
-      }).catch((e) => {
-        if (mounted.current && seq === refreshSeq.current && version === configVersion.current) {
-          setConfigError(toBrowserError(e).message);
+    try {
+      // A slow or failed config read must never hide a successful discovery.
+      await Promise.all([
+        api.browserPeers().then((peers) => {
+          if (!mounted.current || seq !== refreshSeq.current) return;
+          setPeers(peers);
+          setDiscoveryError(null);
+        }).catch((e) => {
+          if (mounted.current && seq === refreshSeq.current) setDiscoveryError(toBrowserError(e).message);
+        }),
+        api.browserConfig().then((config) => {
+          if (!mounted.current || seq !== refreshSeq.current ||
+              version !== configVersion.current || pendingMutations.current > 0) return;
+          setConfig(config);
+          setConfigError(null);
+        }).catch((e) => {
+          if (mounted.current && seq === refreshSeq.current && version === configVersion.current) {
+            setConfigError(toBrowserError(e).message);
+          }
+        }),
+      ]);
+      if (mounted.current && seq === refreshSeq.current) setLoading(false);
+    } finally {
+      if (seq === refreshSeq.current) {
+        inFlight.current = false;
+        if (mounted.current && queuedPeriodic.current) {
+          queuedPeriodic.current = false;
+          void runRefresh("periodic");
         }
-      }),
-    ]);
-    if (mounted.current && seq === refreshSeq.current) setLoading(false);
+      }
+    }
   }, []);
 
+  const refresh = useCallback(() => runRefresh("explicit"), [runRefresh]);
+
   useEffect(() => {
-    void refresh();
-    const id = window.setInterval(() => void refresh(), PEER_REFRESH_MS);
+    void runRefresh("explicit");
+    const id = window.setInterval(() => void runRefresh("periodic"), PEER_REFRESH_MS);
     return () => window.clearInterval(id);
-  }, [refresh]);
+  }, [runRefresh]);
 
   /** Machine-picker list: local first, then browsable peers (phones/TVs are
    *  Taildrop-only and stay out of the browser — BrowserPeer.browsable). */

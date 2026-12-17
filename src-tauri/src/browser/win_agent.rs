@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::Engine as _;
 use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
 
 use super::agent::{self, AgentReply, ExecChannel, ReplyReader, CLEANUP_WAIT, PLACE_WAIT};
 use super::transfer::{stage_dir_name, CopySink, FileMeta};
@@ -18,7 +19,7 @@ pub const AGENT_CS: &str = include_str!("../../agents/agent.cs");
 /// Pin of the ACTIVE successor payload (reviewed vendor divergence; the
 /// upstream c95f1b7 bytes are preserved and pinned separately in
 /// agents/agent.upstream-c95f1b7.cs). See agents/THIRD_PARTY.md.
-pub const SOURCE_HASH: &str = "adefa12c41424c98";
+pub const SOURCE_HASH: &str = "50273b2220ba7e4e";
 const INSTALL_WAIT: Duration = Duration::from_secs(180);
 const IO_WAIT: Duration = Duration::from_secs(30);
 const CACHE_TTL: Duration = Duration::from_secs(600);
@@ -350,7 +351,7 @@ impl WinAgentCache {
                 let cell = Arc::new(OnceCell::new());
                 let active = Arc::new(AtomicBool::new(true));
                 map.insert(
-                    key,
+                    key.clone(),
                     CacheEntry {
                         at: Instant::now(),
                         active: active.clone(),
@@ -371,6 +372,16 @@ impl WinAgentCache {
                 }
             })
             .await;
+        // Holistic #15: evict completed failed probes immediately so transient
+        // errors do not pin writes disabled for CACHE_TTL (10 min), while still
+        // preserving single-flighting across concurrent callers.
+        if value.is_none() {
+            let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if map.get(&key).is_some_and(|e| Arc::ptr_eq(&e.cell, &cell)) {
+                map.remove(&key);
+            }
+            return None;
+        }
         if !active.load(Ordering::SeqCst) {
             if let Some(a) = value {
                 a.revoke();
@@ -510,6 +521,7 @@ pub struct WinAgentSink {
     paths: HashMap<String, String>,
     records: HashSet<String>,
     remaining: Option<u64>,
+    cancel: CancellationToken,
 }
 impl WinAgentSink {
     pub async fn open(
@@ -518,19 +530,46 @@ impl WinAgentSink {
         tag: &str,
         replace: bool,
     ) -> Result<Self, BrowserError> {
+        Self::open_with_cancel(t, dir, tag, replace, CancellationToken::new()).await
+    }
+    pub async fn open_with_cancel(
+        t: &dyn SftpTransport,
+        dir: &str,
+        tag: &str,
+        replace: bool,
+        cancel: CancellationToken,
+    ) -> Result<Self, BrowserError> {
         let agent = require(t)?;
         validate_absolute(dir)?;
-        let ch = tokio::time::timeout(IO_WAIT, t.open_exec(&agent.command()?))
-            .await
-            .map_err(|_| timeout_error())??;
-        Self::start(ch, agent, dir, tag, replace).await
+        let cmd = agent.command()?;
+        let ch = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(BrowserError::other("Cancelled").with_destination_changed(false));
+            }
+            res = tokio::time::timeout(IO_WAIT, t.open_exec(&cmd)) => {
+                res.map_err(|_| timeout_error())??
+            }
+        };
+        Self::start_with_cancel(ch, agent, dir, tag, replace, cancel).await
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn start(
         ch: Box<dyn ExecChannel>,
         agent: WinAgent,
         dir: &str,
         tag: &str,
         replace: bool,
+    ) -> Result<Self, BrowserError> {
+        Self::start_with_cancel(ch, agent, dir, tag, replace, CancellationToken::new()).await
+    }
+    async fn start_with_cancel(
+        ch: Box<dyn ExecChannel>,
+        agent: WinAgent,
+        dir: &str,
+        tag: &str,
+        replace: bool,
+        cancel: CancellationToken,
     ) -> Result<Self, BrowserError> {
         validate_absolute(dir)?;
         if tag.len() != 16
@@ -549,6 +588,7 @@ impl WinAgentSink {
             paths: HashMap::new(),
             records: HashSet::new(),
             remaining: None,
+            cancel,
         };
         let input = fields(
             "recv",
@@ -564,10 +604,57 @@ impl WinAgentSink {
         }
         Ok(sink)
     }
+    /// Holistic Finding #6 (Option A): cancel cooperatively on a record
+    /// boundary by sending `X` + closing stdin (or EOF if mid-payload), then
+    /// await bounded helper settlement so `agent.cs` cleans all `temps` before
+    /// returning.
+    async fn cancel_and_settle(&mut self) -> BrowserError {
+        if !self.stdin_closed && self.remaining.is_none() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.ch.write_all(b"X")).await;
+        }
+        let _ = self.eof().await;
+        let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
+        if rc.is_some() {
+            self.placed = true;
+        }
+        let changed = self.may_have_changed_destination();
+        match rc {
+            Some(3) | Some(0) => BrowserError::other("Cancelled").with_destination_changed(changed),
+            Some(code) => {
+                let stderr = self.ch.stderr_tail();
+                // EOF mid-payload surfaces rc 2 ("short input") after `catch`
+                // cleaned all open temp handles cleanly.
+                if self.remaining.is_some() && code == 2 && stderr.trim() == "short input" {
+                    BrowserError::other("Cancelled").with_destination_changed(changed)
+                } else {
+                    let fail = self.agent.failure(Some(code), &stderr);
+                    BrowserError::new(fail.kind, format!("Cancelled ({})", fail.message))
+                        .with_destination_changed(true)
+                }
+            }
+            None => BrowserError::new(
+                ErrorKind::Unreachable,
+                format!(
+                    "Cancelled (Windows copy helper did not exit within {}s of cancellation; unfinished temp items may remain)",
+                    CLEANUP_WAIT.as_secs()
+                ),
+            )
+            .with_destination_changed(true),
+        }
+    }
     async fn write(&mut self, bytes: &[u8]) -> Result<(), BrowserError> {
-        tokio::time::timeout(IO_WAIT, self.ch.write_all(bytes))
-            .await
-            .map_err(|_| timeout_error())?
+        let cancel = self.cancel.clone();
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            r = tokio::time::timeout(IO_WAIT, self.ch.write_all(bytes)) => {
+                Some(r.map_err(|_| timeout_error())?)
+            }
+        };
+        match res {
+            Some(inner) => inner,
+            None => Err(self.cancel_and_settle().await),
+        }
     }
     fn admit(&mut self, rel: &str) -> Result<(), BrowserError> {
         validate_relative(rel)?;
@@ -613,6 +700,9 @@ impl WinAgentSink {
 #[async_trait]
 impl CopySink for WinAgentSink {
     async fn dir_begin(&mut self, rel: &str, mode: u32, mtime: i64) -> Result<(), BrowserError> {
+        if self.cancel.is_cancelled() {
+            return Err(self.cancel_and_settle().await);
+        }
         self.admit(rel)?;
         if mtime < 0 {
             return Err(BrowserError::other("negative Windows mtime"));
@@ -625,6 +715,9 @@ impl CopySink for WinAgentSink {
         Ok(())
     }
     async fn file_begin(&mut self, rel: &str, meta: &FileMeta) -> Result<(), BrowserError> {
+        if self.cancel.is_cancelled() {
+            return Err(self.cancel_and_settle().await);
+        }
         self.admit(rel)?;
         if meta.mtime < 0 || meta.size > 999_999_999_999_999 {
             return Err(BrowserError::other(
@@ -638,6 +731,9 @@ impl CopySink for WinAgentSink {
         Ok(())
     }
     async fn file_chunk(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+        if self.cancel.is_cancelled() {
+            return Err(self.cancel_and_settle().await);
+        }
         let left = self
             .remaining
             .ok_or_else(|| BrowserError::other("Windows file header missing"))?;
@@ -664,43 +760,74 @@ impl CopySink for WinAgentSink {
     fn may_have_changed_destination(&self) -> bool {
         self.mutated || self.placed
     }
-    async fn place(
+    async fn place_selective(
         &mut self,
         _names: &[String],
         _replace: bool,
+        _replace_allow: Option<&[String]>,
+        cancel: &CancellationToken,
     ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
         if self.remaining.is_some() {
             return Err(BrowserError::other("unfinished Windows file payload"));
         }
-        let result = tokio::time::timeout(PLACE_WAIT, async {
-            self.write(b"Z").await?;
-            self.eof().await?;
-            let mut reader = ReplyReader::new();
-            let mut conflicts = Vec::new();
-            let mut errors = Vec::new();
-            let mut done = false;
-            while let Some(reply) = reader.next(self.ch.as_mut()).await? {
-                match reply {
-                    AgentReply::Conflict(p) => conflicts.push(p),
-                    AgentReply::Error(p) => {
-                        errors.push((p, "Windows helper placement failed".to_owned()))
-                    }
-                    AgentReply::Done => {
-                        done = true;
-                        break;
+        // Holistic Finding #6 (Option A): check cancellation BEFORE writing `Z`
+        // so `agent.cs` receives `X` instead of `Z`, aborts all pending `Finish`
+        // directory placements, and cleans `temps` cleanly.
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return Err(self.cancel_and_settle().await);
+        }
+        let sink_cancel = self.cancel.clone();
+        let deadline = tokio::time::Instant::now() + PLACE_WAIT;
+        self.write(b"Z").await?;
+        self.eof().await?;
+        let mut reader = ReplyReader::new();
+        let mut conflicts = Vec::new();
+        let mut errors = Vec::new();
+        let mut done = false;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(timeout_error().with_destination_changed(true));
+            }
+            let rem = deadline - now;
+            let step = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                _ = sink_cancel.cancelled() => None,
+                r = tokio::time::timeout(rem, reader.next(self.ch.as_mut())) => {
+                    match r {
+                        Ok(inner) => Some(inner?),
+                        Err(_) => return Err(timeout_error().with_destination_changed(true)),
                     }
                 }
+            };
+            let Some(reply_opt) = step else {
+                return Err(self.cancel_and_settle().await);
+            };
+            let Some(reply) = reply_opt else {
+                break;
+            };
+            match reply {
+                AgentReply::Conflict(p) => conflicts.push(p),
+                AgentReply::Error(p) => {
+                    errors.push((p, "Windows helper placement failed".to_owned()))
+                }
+                AgentReply::Cancelled => {
+                    return Err(self.cancel_and_settle().await);
+                }
+                AgentReply::Done => {
+                    done = true;
+                    break;
+                }
             }
-            let rc = self.ch.wait_exit(PLACE_WAIT).await;
-            if !done || rc != Some(0) {
-                return Err(self.agent.failure(rc, &self.ch.stderr_tail()));
-            }
-            self.placed = true;
-            Ok((conflicts, errors))
-        })
-        .await
-        .map_err(|_| timeout_error())?;
-        result
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let rc = self.ch.wait_exit(rem.max(Duration::from_secs(1))).await;
+        if !done || rc != Some(0) {
+            return Err(self.agent.failure(rc, &self.ch.stderr_tail()));
+        }
+        self.placed = true;
+        Ok((conflicts, errors))
     }
     async fn remove(&mut self) -> Result<(), BrowserError> {
         // EOF cleanup ONLY. Never delete a temporary path by client-known name.

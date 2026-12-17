@@ -15,7 +15,8 @@ import { newId } from "../lib/id";
 
 const MAX_TRANSFER_HISTORY = 200;
 const ACCEPT_SUPPRESSION_MS = 30000;
-const incomingIdentity = (file: IncomingFile) => JSON.stringify([file.name, file.size, file.peerName ?? null]);
+const incomingIdentity = (file: IncomingFile) =>
+  JSON.stringify([file.name, file.size, file.peerName ?? null, file.landingId ?? null]);
 
 export interface UseIncomingFilesOptions {
   settings: AppSettings;
@@ -38,6 +39,7 @@ export interface UseIncomingFilesOptions {
 
 export interface IncomingBridge {
   peerNameFor: (name: string) => string | undefined;
+  landingIdFor?: (name: string) => string | undefined;
   removeIncoming: (name: string) => void;
   markRecentlyAccepted: (name: string) => void;
   refreshIncoming: () => void | Promise<void>;
@@ -182,7 +184,10 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
         };
         try {
           const savedPath = await runAccept(file.name, () => invoke<string>("accept_file", {
-            name: file.name, saveDir: settingsRef.current.saveDirectory, receiveId,
+            name: file.name,
+            saveDir: settingsRef.current.saveDirectory,
+            receiveId,
+            ...(file.landingId ? { landingId: file.landingId } : {}),
           }));
           if (mountedRef.current) appendTransfersRef.current([{ ...record, status: "success", savedPath }]);
         } catch (e) {
@@ -425,6 +430,8 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
   const bridgeRef = useRef<IncomingBridge>({
     peerNameFor: (name: string) =>
       authoritativeFilesRef.current.find((f) => f.name === name)?.peerName,
+    landingIdFor: (name: string) =>
+      authoritativeFilesRef.current.find((f) => f.name === name)?.landingId,
     removeIncoming: (name: string) => {
       autoQueueRef.current = autoQueueRef.current.filter((file) => file.name !== name);
       showIncoming(incomingFilesRef.current.filter((file) => file.name !== name));

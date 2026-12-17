@@ -532,6 +532,7 @@ namespace TailFiles
                 {
                     int t = Byte();
                     if (t < 0) throw new Stop("short input", 2);
+                    if (t == 'X') throw new Stop("cancelled", 3);
                     if (t == 'Z') break;
                     string p = Field();
                     int slash = p.LastIndexOf('/');
@@ -609,11 +610,23 @@ namespace TailFiles
             }
             catch
             {
-                // Remove this copy's unfinished items, through their handles.
-                foreach (IntPtr h in temps)
+                // Close non-temp descendant dir handles innermost-first so
+                // emptying and unlinking parent temp dirs succeeds cleanly.
+                for (int i = stack.Count - 1; i >= 1; i--)
                 {
-                    try { if (Examine(h).Dir) Empty(h, 0); Unlink(h); } catch { }
+                    if (!stack[i].Skip && !stack[i].Temp && stack[i].H != IntPtr.Zero)
+                    {
+                        try { NtClose(stack[i].H); } catch { }
+                    }
                 }
+                // Remove this copy's unfinished items, through their handles.
+                for (int i = temps.Count - 1; i >= 0; i--)
+                {
+                    IntPtr h = temps[i];
+                    try { if (Examine(h).Dir) Empty(h, 0); Unlink(h); } catch { }
+                    try { NtClose(h); } catch { }
+                }
+                try { NtClose(D); } catch { }
                 throw;
             }
             NtClose(D);

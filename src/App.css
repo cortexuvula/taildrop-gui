@@ -2140,11 +2140,18 @@ body {
   text-align: center;
 }
 
+.pane-virtual-spacer {
+  position: relative;
+  width: 100%;
+}
+
 .pane-row {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr) auto auto;
   gap: 6px;
   align-items: center;
+  height: 28px;
+  box-sizing: border-box;
   padding: 3px 8px;
   cursor: default;
   color: var(--text-primary);

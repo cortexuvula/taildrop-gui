@@ -12,7 +12,7 @@
 
 | File here | Source in `bin/tailfiles` | Fidelity |
 |---|---|---|
-| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Patched under Decision 1A (2026-12-15): looped `syswrite` with `EINTR` retry + staged length check (Finding #2) and `END` stage-cleanup guard (Finding #21). Upstream unmodified sha256: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes); active patched body sha256: `f48ae09ee0ba1347d95cc83244eff9b325b911ae4a7bc7f4fd13fd5b1e16ce52` (10382 bytes). |
+| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Patched under Decision 1A (2026-12-15) and Holistic Finding #6 (2026-12-16): looped `syswrite` with `EINTR` retry + staged length check (Finding #2), `END` stage-cleanup guard (Finding #21), and non-blocking post-`Z` `STDIN` `select` cancellation emitting `K` + `drop_stage` (Holistic Finding #6). Upstream unmodified sha256: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes); active patched body sha256: `9eab73269808f977da7c843fa0182aa7abd8c54c41afeb2404cd4964facb3dc7` (10991 bytes). |
 | `posix_delete.sh` | runtime value of `POSIX_DELETE_SCRIPT`, lines ~2558–2573 (`POSIX_DELETE_CMD = "xargs -0 sh -c '%s' sh"`) | Byte-identical (633 bytes, single line, no single quotes); sha256 `b00c22f6f55502cac13983a040bfb6bd82b5851e63cf500b397ab9b5f50798ff`. A trailing newline is appended for file hygiene and trimmed at Rust embed time. |
 
 The fixed bootstrap command (`AGENT_CMD`, bin/tailfiles:1264–1265) is
@@ -58,10 +58,10 @@ Two payloads now exist:
 | File | Role | Bytes | SHA-256 |
 |---|---|---|---|
 | `agent.upstream-c95f1b7.cs` | Immutable upstream reference; never uploaded, compiled only inside the native Windows test fixture as the RED witness | 35158 | `cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133` |
-| `agent.cs` | ACTIVE payload (uploaded, installed, executed) — reviewed successor | 35927 | `adefa12c41424c983b78cf1ba5956ba23d1dd0e1a03be11784167cdf9e563f10` |
+| `agent.cs` | ACTIVE payload (uploaded, installed, executed) — reviewed successor | 36587 | `50273b2220ba7e4e04c143f4f6c290a11568e35cac1c79f3751a711d7061f098` |
 
 The active executable name uses the successor hash's first 16 hex
-characters: `agent-adefa12c41424c98.exe`. The Rust vendoring tests pin both
+characters: `agent-50273b2220ba7e4e.exe`. The Rust vendoring tests pin both
 files (upstream immutability + active hash/divergence), and `win_agent.rs`
 pins `SOURCE_HASH` to the active payload's first 16 hex characters. A host
 that already installed the upstream-named `agent-cfa1c1af6b161718.exe` keeps
@@ -86,6 +86,11 @@ handle-relative change that requests the documented newer semantic:
   UTF-16 name); `AllocHGlobal`/`FreeHGlobal` cleanup unchanged. A
   non-replacing rename keeps class 10 with flags 0, byte-equivalent to
   upstream, preserving its collision refusal.
+- Holistic Finding #6 (owner-approved Option A, 2026-12-16): `CmdRecv` now
+  recognizes an explicit `X` cancel record (`if (t == 'X') throw new Stop("cancelled", 3);`)
+  to abort before any subsequent records or remaining `Finish` directory
+  placements, and its `catch` cleanup closes non-temp child handles in `stack`
+  innermost-first before emptying/unlinking/closing `temps` handles innermost-first.
 - Everything else — `Pipe`, TOCTOU keep, RealName casing (the destination's
   real spelling is passed explicitly, so exact-name POSIX renames land on
   it), consent timing, per-item temp ownership, mtime/bytes, directory

@@ -276,16 +276,48 @@ async fn send_file(
 }
 
 /// Resolve and validate a save directory before any receive/drain/accept/recovery
-/// entry point executes (Finding #17). Refuses relative, missing, or unwritable
-/// paths without creating directories or touching the daemon inbox.
+/// entry point executes (Finding #17 & Holistic Finding #8). Always revalidates
+/// the configured path so a temporarily disconnected external volume recovers
+/// automatically when reconnected, without creating missing directories.
 async fn require_valid_save_dir(
     save_dir: &str,
-    cached_error: Option<&str>,
+    _cached_error: Option<&str>,
 ) -> Result<String, String> {
-    if let Some(err) = cached_error {
-        return Err(err.to_string());
-    }
     validate_save_dir_path(save_dir).await
+}
+
+/// Revalidate the current shared receive save directory and update
+/// `SharedReceiveSettings` (`validation_error` + canonical `save_dir`) ONLY if
+/// `revision_counter` has not moved since the read snapshot (Holistic Finding #8).
+async fn revalidate_shared_save_dir(
+    state: &SharedReceiveSettings,
+    revision_counter: &std::sync::atomic::AtomicU64,
+) -> Result<String, String> {
+    let (raw_save_dir, snapshot_rev) = {
+        let settings = state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rev = revision_counter.load(std::sync::atomic::Ordering::SeqCst);
+        (settings.save_dir.clone(), rev)
+    };
+    let result = validate_save_dir_path(&raw_save_dir).await;
+    {
+        let mut settings = state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if revision_counter.load(std::sync::atomic::Ordering::SeqCst) == snapshot_rev {
+            match &result {
+                Ok(canonical) => {
+                    settings.save_dir = canonical.clone();
+                    settings.validation_error = None;
+                }
+                Err(err) => {
+                    settings.validation_error = Some(err.clone());
+                }
+            }
+        }
+    }
+    result
 }
 
 #[tauri::command]
@@ -300,10 +332,17 @@ async fn accept_file(
     name: String,
     save_dir: String,
     receive_id: Option<String>,
+    landing_id: Option<String>,
 ) -> Result<String, String> {
     let _drain_permit = update_drain_gate().try_admit()?;
     let dir = require_valid_save_dir(&save_dir, None).await?;
-    tailscale::accept_incoming_file_with_id(&name, &dir, receive_id.as_deref()).await
+    tailscale::accept_incoming_file_with_ids(
+        &name,
+        &dir,
+        receive_id.as_deref(),
+        landing_id.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -724,16 +763,14 @@ fn recover_staging_files_blocking(
 async fn recover_staging_files(path: String) -> Result<Vec<String>, String> {
     let staging = receipts::validate_staging_path(&path)?;
     let _drain_permit = update_drain_gate().try_admit()?;
-    let (raw_save_dir, cached_err) = {
-        let app = APP_HANDLE.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        app.map(|app| {
-            let state = app.state::<SharedReceiveSettings>();
-            let settings = state.read().unwrap_or_else(|p| p.into_inner());
-            (settings.save_dir.clone(), settings.validation_error.clone())
-        })
-        .expect("recover_staging_files called before app setup")
-    };
-    let valid_dir = require_valid_save_dir(&raw_save_dir, cached_err.as_deref()).await?;
+    let app = APP_HANDLE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .expect("recover_staging_files called before app setup");
+    let valid_dir =
+        revalidate_shared_save_dir(&app.state::<SharedReceiveSettings>(), &SETTINGS_REVISION)
+            .await?;
     tokio::task::spawn_blocking(move || {
         recover_staging_files_blocking(&staging, std::path::Path::new(&valid_dir))
     })
@@ -848,30 +885,27 @@ async fn receive_loop(app: tauri::AppHandle) {
             continue;
         };
 
-        let (save_dir, validation_error) = {
-            let settings = app.state::<SharedReceiveSettings>();
-            let settings = settings
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (settings.save_dir.clone(), settings.validation_error.clone())
-        };
-        let validated_dir =
-            match require_valid_save_dir(&save_dir, validation_error.as_deref()).await {
-                Ok(dir) => dir,
-                Err(msg) => {
-                    // Finding #17: block destructive background polls when the
-                    // configured save directory is invalid; surface the error
-                    // immediately without creating directories or draining the inbox.
-                    if !error_emitted {
-                        error_emitted = true;
-                        if let Err(e) = app.emit("incoming-files-error", msg) {
-                            log::debug!("receive loop: emit incoming-files-error failed: {}", e);
-                        }
+        let validated_dir = match revalidate_shared_save_dir(
+            &app.state::<SharedReceiveSettings>(),
+            &SETTINGS_REVISION,
+        )
+        .await
+        {
+            Ok(dir) => dir,
+            Err(msg) => {
+                // Finding #17: block destructive background polls when the
+                // configured save directory is invalid; surface the error
+                // immediately without creating directories or draining the inbox.
+                if !error_emitted {
+                    error_emitted = true;
+                    if let Err(e) = app.emit("incoming-files-error", msg) {
+                        log::debug!("receive loop: emit incoming-files-error failed: {}", e);
                     }
-                    tokio::time::sleep(RECEIVE_IDLE_INTERVAL).await;
-                    continue;
                 }
-            };
+                tokio::time::sleep(RECEIVE_IDLE_INTERVAL).await;
+                continue;
+            }
+        };
 
         match tailscale::fetch_incoming_files(&validated_dir).await {
             Ok(files) => {
@@ -936,12 +970,17 @@ async fn receive_loop(app: tauri::AppHandle) {
     }
 }
 
-/// Compare incoming-file lists by (name, size) — the same identity the
-/// frontend's notification dedup uses. Order-insensitive so a daemon-side
-/// reshuffle doesn't spam `incoming-files-changed` events.
+/// Compare incoming-file lists by `(name, size, landing_id)` (Holistic #4).
+/// Order-insensitive so a daemon-side reshuffle doesn't spam
+/// `incoming-files-changed` events, while a fresh same-name daemon arrival
+/// (`landing_id: None`) is distinct from an earlier CLI-drained landing
+/// (`landing_id: Some(...)`).
 fn incoming_lists_differ(a: &[tailscale::IncomingFile], b: &[tailscale::IncomingFile]) -> bool {
-    fn sorted_keys(files: &[tailscale::IncomingFile]) -> Vec<(&str, u64)> {
-        let mut keys: Vec<(&str, u64)> = files.iter().map(|f| (f.name.as_str(), f.size)).collect();
+    fn sorted_keys(files: &[tailscale::IncomingFile]) -> Vec<(&str, u64, Option<&str>)> {
+        let mut keys: Vec<(&str, u64, Option<&str>)> = files
+            .iter()
+            .map(|f| (f.name.as_str(), f.size, f.landing_id.as_deref()))
+            .collect();
         keys.sort_unstable();
         keys
     }
@@ -1047,7 +1086,7 @@ const REVEAL_SUPERVISE_GRACE: std::time::Duration = std::time::Duration::from_mi
 /// `spawn()`. Stderr is captured via an immediately-unlinked temp file so
 /// detached processes can never hit SIGPIPE or leak temp files.
 #[cfg(unix)]
-fn spawn_and_supervise(
+pub(crate) fn spawn_and_supervise(
     mut cmd: std::process::Command,
     label: &str,
     grace: std::time::Duration,
@@ -1381,7 +1420,19 @@ mod tests {
             name: name.to_string(),
             size,
             peer_name: None,
+            landing_id: None,
         }
+    }
+
+    #[test]
+    fn lists_differ_detects_landing_id_change() {
+        let mut drained = file("b.txt", 10);
+        drained.landing_id = Some("land-1".to_string());
+        let fresh_daemon = file("b.txt", 10);
+        assert!(
+            incoming_lists_differ(&[drained], &[fresh_daemon]),
+            "fresh daemon arrival with same name/size must differ from prior CLI landing"
+        );
     }
 
     #[test]
@@ -3106,11 +3157,41 @@ mod tests {
         std::fs::create_dir_all(&valid_dir).unwrap();
         let valid_str = valid_dir.to_string_lossy().to_string();
 
-        // A cached validation error blocks even before touching disk.
-        let cached_err = require_valid_save_dir(&valid_str, Some("rejected earlier"))
+        // Holistic #8: require_valid_save_dir revalidates a recovered path
+        // instead of sticking permanently on a stale cached error, while still
+        // rejecting an invalid path; revalidate_shared_save_dir clears
+        // validation_error and publishes the canonical path ONLY when the
+        // settings revision still matches.
+        let recovered = require_valid_save_dir(&valid_str, Some("rejected earlier"))
             .await
-            .expect_err("cached validation error must block receive/recovery");
-        assert_eq!(cached_err, "rejected earlier");
+            .expect("recovered valid directory must succeed on revalidation");
+        assert!(!recovered.is_empty());
+
+        let missing_dir = valid_dir.join("external-volume");
+        let missing_str = missing_dir.to_string_lossy().to_string();
+        let shared = Arc::new(RwLock::new(ReceiveSettings {
+            save_dir: missing_str.clone(),
+            auto_accept: true,
+            validation_error: Some("initially disconnected".to_string()),
+        }));
+        let rev_counter = Arc::new(AtomicU64::new(4));
+        assert!(
+            revalidate_shared_save_dir(&shared, &rev_counter)
+                .await
+                .is_err(),
+            "still-missing volume must stay rejected"
+        );
+        // Volume reconnects: revalidation succeeds, clears validation_error,
+        // and updates canonical path when revision matches.
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        let canonical = revalidate_shared_save_dir(&shared, &rev_counter)
+            .await
+            .expect("reconnected volume must recover");
+        {
+            let s = shared.read().unwrap();
+            assert_eq!(s.validation_error, None);
+            assert_eq!(s.save_dir, canonical);
+        }
 
         // Ordered writer records explicit validation_error on invalid path and
         // clears it (with canonical path) once a valid path is submitted.

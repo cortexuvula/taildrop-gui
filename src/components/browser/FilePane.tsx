@@ -10,12 +10,29 @@
  * Windows peers remain browse + pull only until this pane's host/account
  * has proven agent capability. The server independently revalidates writes.
  */
-import { useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { BrowserPeer, BrowserError } from "../../types/browser";
 import type { BrowserPane, PaneEndpoint, PaneRow } from "../../hooks/useBrowserPane";
 import { MachinePicker } from "./MachinePicker";
 import { expandHome } from "../../lib/browser/paths";
 import { formatSize } from "../../lib/format";
+
+/** Fixed row height (px) for virtualized large directory listings (Holistic #23). */
+export const PANE_ROW_HEIGHT = 28;
+const VIRTUALIZE_THRESHOLD = 100;
+const VIRTUAL_OVERSCAN = 12;
+const DEFAULT_VIEWPORT_HEIGHT = 560;
+
+// Module-level formatters reused across all rows (Holistic #23).
+const DATE_FMT_SAME_YEAR = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+});
+const DATE_FMT_OTHER_YEAR = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
 
 export interface FilePaneProps {
   paneId: "left" | "right";
@@ -37,16 +54,12 @@ export interface FilePaneProps {
   onFilterClose: () => void;
 }
 
-function formatDate(mtimeSecs: number): string {
+function formatDate(mtimeSecs: number, currentYear: number): string {
   if (!Number.isFinite(mtimeSecs) || mtimeSecs <= 0) return "";
   const d = new Date(mtimeSecs * 1000);
-  const now = new Date();
-  const sameYear = d.getFullYear() === now.getFullYear();
-  return d.toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-    ...(sameYear ? {} : { year: "numeric" }),
-  });
+  return d.getFullYear() === currentYear
+    ? DATE_FMT_SAME_YEAR.format(d)
+    : DATE_FMT_OTHER_YEAR.format(d);
 }
 
 function rowGlyph(row: PaneRow): string {
@@ -55,7 +68,7 @@ function rowGlyph(row: PaneRow): string {
   return row.entry.type === "dir" ? "🗀" : "🗎";
 }
 
-export function FilePane({
+function FilePaneImpl({
   paneId,
   viewHidden,
   pane,
@@ -76,14 +89,55 @@ export function FilePane({
   const optionId = useId();
   const pathInputRef = useRef<HTMLInputElement>(null);
   const [pathDraft, setPathDraft] = useState("");
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT);
 
   const writesBlocked = !writable && pane.target !== "local" && !pane.loading;
+  const totalRows = pane.rows.length;
+  const virtualized = totalRows > VIRTUALIZE_THRESHOLD;
+  const activeCursor = totalRows > 0 ? Math.min(pane.cursor, totalRows - 1) : 0;
 
-  // Keep the cursor row visible.
+  // Measure the list viewport for virtualized rendering.
   useEffect(() => {
-    const el = listRef.current?.querySelector<HTMLElement>(`[data-index="${pane.cursor}"]`);
-    el?.scrollIntoView({ block: "nearest" });
-  }, [pane.cursor, pane.rows]);
+    const el = listRef.current;
+    if (!el) return;
+    const sync = () => {
+      if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [pane.error]);
+
+  // Reset scroll offset when navigating to a different folder/target.
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = 0;
+    setScrollTop(0);
+  }, [pane.loadedTarget, pane.loadedPath, pane.filterText]);
+
+  // Keep the cursor row visible (virtualized scroll math or native scrollIntoView).
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || totalRows === 0) return;
+    if (virtualized) {
+      const vh = el.clientHeight > 0 ? el.clientHeight : viewportHeight;
+      const top = activeCursor * PANE_ROW_HEIGHT;
+      const bottom = top + PANE_ROW_HEIGHT;
+      let nextTop = el.scrollTop;
+      if (top < nextTop) nextTop = top;
+      else if (bottom > nextTop + vh) nextTop = Math.max(0, bottom - vh);
+      if (nextTop !== el.scrollTop) {
+        el.scrollTop = nextTop;
+        setScrollTop(nextTop);
+      }
+      return;
+    }
+    const rowEl = el.querySelector<HTMLElement>(`[data-index="${activeCursor}"]`);
+    rowEl?.scrollIntoView?.({ block: "nearest" });
+  }, [activeCursor, totalRows, virtualized, viewportHeight]);
 
   // Focus the path input when path editing starts (Ctrl+L).
   useEffect(() => {
@@ -101,9 +155,74 @@ export function FilePane({
     void pane.load(undefined, expanded);
   };
 
-  const entryCount = pane.rows.filter((r) => r.rowKind === "entry").length;
+  const entryCount = useMemo(
+    () => pane.rows.reduce((acc, r) => acc + (r.rowKind === "entry" ? 1 : 0), 0),
+    [pane.rows],
+  );
+  const currentYear = new Date().getFullYear();
+  const renderedIndices = useMemo(() => {
+    if (!virtualized) {
+      return null;
+    }
+    const visibleCount = Math.max(1, Math.ceil((viewportHeight || DEFAULT_VIEWPORT_HEIGHT) / PANE_ROW_HEIGHT));
+    const start = Math.max(0, Math.floor(scrollTop / PANE_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+    const end = Math.min(totalRows, Math.floor(scrollTop / PANE_ROW_HEIGHT) + visibleCount + VIRTUAL_OVERSCAN);
+    const indices: number[] = [];
+    if (activeCursor < start) indices.push(activeCursor);
+    for (let i = start; i < end; i++) indices.push(i);
+    if (activeCursor >= end && activeCursor < totalRows) indices.push(activeCursor);
+    return indices;
+  }, [virtualized, viewportHeight, scrollTop, totalRows, activeCursor]);
   const failed = pane.failedRequest;
   const failedTarget = failed?.target ?? pane.target;
+
+  const renderRow = (row: PaneRow, i: number, positioned: boolean) => {
+    const isEntry = row.rowKind === "entry";
+    const name = isEntry ? row.entry.name : row.name;
+    const marked = isEntry && pane.marks.has(name);
+    return (
+      <div
+        key={`${isEntry ? "e" : "u"}-${name}`}
+        className={`pane-row ${i === pane.cursor ? "cursor" : ""} ${marked ? "marked" : ""}`}
+        role="option"
+        id={`${optionId}-${i}`}
+        aria-selected={marked || (i === pane.cursor && pane.marks.size === 0)}
+        aria-setsize={totalRows}
+        aria-posinset={i + 1}
+        data-index={i}
+        data-name={name}
+        data-kind={isEntry ? row.entry.type : "up"}
+        style={positioned ? {
+          position: "absolute",
+          top: i * PANE_ROW_HEIGHT,
+          left: 0,
+          right: 0,
+          height: PANE_ROW_HEIGHT,
+        } : undefined}
+        onClick={(e) => {
+          onFocusPane();
+          listRef.current?.focus();
+          if (e.detail === 2) {
+            pane.activateRow(row); // double click activates
+          } else if (marked) {
+            pane.toggleMark(name); // click on a marked row unmarks
+            pane.setCursor(i);
+          } else {
+            pane.setCursor(i);
+          }
+        }}
+      >
+        <span className="col-glyph" aria-hidden="true">
+          {rowGlyph(row)}
+        </span>
+        <span className="col-name">{name}</span>
+        {isEntry && row.entry.type === "file" && (
+          <span className="col-size">{formatSize(row.entry.size)}</span>
+        )}
+        {isEntry && <span className="col-time">{formatDate(row.entry.mtime, currentYear)}</span>}
+      </div>
+    );
+  };
 
   return (
     <section
@@ -250,53 +369,26 @@ export function FilePane({
           role="listbox"
           aria-multiselectable="true"
           aria-label={`Files on ${pane.target}`}
-          aria-activedescendant={pane.rows.length > 0 ? `${optionId}-${Math.min(pane.cursor, pane.rows.length - 1)}` : undefined}
+          aria-activedescendant={totalRows > 0 ? `${optionId}-${activeCursor}` : undefined}
           aria-busy={pane.loading}
           tabIndex={0}
           onFocus={onFocusPane}
+          onScroll={virtualized ? (e) => setScrollTop(e.currentTarget.scrollTop) : undefined}
         >
           {pane.loading && <div className="pane-loading" aria-hidden="true">Loading…</div>}
           {!pane.loading && entryCount === 0 && (
             <div className="pane-empty">{pane.filterText !== "" ? "No items match filter" : "This folder is empty"}</div>
           )}
-          {pane.rows.map((row, i) => {
-            const isEntry = row.rowKind === "entry";
-            const name = isEntry ? row.entry.name : row.name;
-            const marked = isEntry && pane.marks.has(name);
-            return (
-              <div
-                key={`${isEntry ? "e" : "u"}-${name}`}
-                className={`pane-row ${i === pane.cursor ? "cursor" : ""} ${marked ? "marked" : ""}`}
-                role="option"
-                id={`${optionId}-${i}`}
-                aria-selected={marked || (i === pane.cursor && pane.marks.size === 0)}
-                data-index={i}
-                data-name={name}
-                data-kind={isEntry ? row.entry.type : "up"}
-                onClick={(e) => {
-                  onFocusPane();
-                  listRef.current?.focus();
-                  if (e.detail === 2) {
-                    pane.activateRow(row); // double click activates
-                  } else if (marked) {
-                    pane.toggleMark(name); // click on a marked row unmarks
-                    pane.setCursor(i);
-                  } else {
-                    pane.setCursor(i);
-                  }
-                }}
-              >
-                <span className="col-glyph" aria-hidden="true">
-                  {rowGlyph(row)}
-                </span>
-                <span className="col-name">{name}</span>
-                {isEntry && row.entry.type === "file" && (
-                  <span className="col-size">{formatSize(row.entry.size)}</span>
-                )}
-                {isEntry && <span className="col-time">{formatDate(row.entry.mtime)}</span>}
-              </div>
-            );
-          })}
+          {virtualized && renderedIndices ? (
+            <div
+              className="pane-virtual-spacer"
+              style={{ height: totalRows * PANE_ROW_HEIGHT, position: "relative" }}
+            >
+              {renderedIndices.map((i) => renderRow(pane.rows[i], i, true))}
+            </div>
+          ) : (
+            pane.rows.map((row, i) => renderRow(row, i, false))
+          )}
         </div>
       )}
 
@@ -329,6 +421,8 @@ export function FilePane({
     </section>
   );
 }
+
+export const FilePane = memo(FilePaneImpl);
 
 /** Kind-specific error pane (FilePane.qml:732-808 port). */
 export function ErrorPane({

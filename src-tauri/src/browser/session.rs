@@ -326,11 +326,36 @@ impl client::Handler for ClientHandler {
             BrowserError::new(ErrorKind::Hostkey, format!("hostkey: {e}"))
         })?;
         let openssh = openssh.trim();
-        // M0 cross-check: for Tailscale SSH, the negotiated key must appear
-        // in `tailscale status` sshHostKeys (base64 blobs). The tailnet
-        // already authenticated this machine; a key outside the published
-        // set means something is between us and the peer.
-        if self.flavor == ServerFlavor::TailscaleSsh && !self.tailscale_host_keys.is_empty() {
+        // Holistic Finding #1 (P0): verify cross-flavor endpoint binding BEFORE
+        // consulting the banner-selected flavor alone. If this host is already
+        // pinned under another flavor (or has conflicting multi-flavor pins),
+        // refuse before authentication — an unauthenticated banner must never
+        // escape into another flavor's empty accept-new store.
+        let bound = match self.trust.bound_flavor(&self.host) {
+            Ok(b) => b,
+            Err(e) => {
+                self.record(format!("hostkey: {}", e.message));
+                return Ok(false);
+            }
+        };
+        if let Some((pinned_flavor, _)) = &bound {
+            if *pinned_flavor != self.flavor {
+                self.record(format!(
+                    "hostkey: changed server flavor refused — {} is pinned as {} but presented {}. \
+                     If this change is legitimate, remove the existing pin in Known Hosts and reconnect.",
+                    self.host,
+                    pinned_flavor.as_str(),
+                    self.flavor.as_str()
+                ));
+                return Ok(false);
+            }
+        }
+        // M0 cross-check: for Tailscale SSH (whether bound or newly offering
+        // Tailscale SSH), the negotiated key must appear in `tailscale status`
+        // sshHostKeys.
+        let expect_tailscale = self.flavor == ServerFlavor::TailscaleSsh
+            || matches!(bound, Some((ServerFlavor::TailscaleSsh, _)));
+        if expect_tailscale && !self.tailscale_host_keys.is_empty() {
             // Real sshHostKeys entries are FULL LINES: "<algorithm> <base64>"
             // (M0 evidence/fleet.json; the spike's probe.py splits on
             // whitespace for the same reason). Compare (algorithm, blob)
@@ -509,11 +534,11 @@ impl std::fmt::Debug for RusshTransport {
 pub struct RusshTransport {
     ssh: client::Handle<ClientHandler>,
     sftp: SftpSession,
-    /// Retained raw SFTP session when the server advertises
-    /// `posix-rename@openssh.com` (Finding #3: high-level `SftpSession` does
-    /// not expose extended `posix-rename`, whereas `RawSftpSession::extended`
-    /// sends it atomically).
-    raw: Option<RawSftpSession>,
+    /// Retained raw SFTP session (Holistic Findings #16 & #20): used for
+    /// `posix-rename@openssh.com`, append-only paged `READDIR` (both capped
+    /// listings and unlimited walkers), and pipelined chunk writes without
+    /// per-chunk `fsync`.
+    raw: Arc<RawSftpSession>,
     extensions: BTreeMap<String, String>,
     flavor: ServerFlavor,
     user: String,
@@ -771,13 +796,8 @@ async fn connect_with_setup_timeout(
         for (k, v) in version.extensions {
             extensions.insert(k, v);
         }
-        let raw = if extensions.contains_key("posix-rename@openssh.com") {
-            raw.set_timeout(OP_TIMEOUT_SECS);
-            Some(raw)
-        } else {
-            let _ = raw.close_session();
-            None
-        };
+        raw.set_timeout(OP_TIMEOUT_SECS);
+        let raw = Arc::new(raw);
 
         let mut channel = ssh
             .channel_open_session()
@@ -792,14 +812,9 @@ async fn connect_with_setup_timeout(
             .await
             .map_err(|e| classify_sftp_init_err("sftp session init", e))?;
         sftp.set_timeout(OP_TIMEOUT_SECS);
-        Ok::<
-            (
-                SftpSession,
-                Option<RawSftpSession>,
-                BTreeMap<String, String>,
-            ),
-            BrowserError,
-        >((sftp, raw, extensions))
+        Ok::<(SftpSession, Arc<RawSftpSession>, BTreeMap<String, String>), BrowserError>((
+            sftp, raw, extensions,
+        ))
     })
     .await;
 
@@ -1004,41 +1019,226 @@ impl RemoteReader for RusshReader {
     }
 }
 
+/// Bounded pipelined SFTP writer backed directly by `RawSftpSession`
+/// (Holistic Finding #20): streams up to `MAX_IN_FLIGHT_WRITES` concurrent
+/// `SSH_FXP_WRITE` packets, drains server write acknowledgements on `flush()`
+/// for accurate progress reporting WITHOUT triggering per-chunk `fsync`, and
+/// reserves optional `fsync@openssh.com` strictly for `close()`.
+const SFTP_WRITE_CHUNK: usize = 32 * 1024;
+const MAX_IN_FLIGHT_WRITES: usize = 8;
+
 struct RusshWriter {
-    file: russh_sftp::client::fs::File,
+    raw: Arc<RawSftpSession>,
+    handle: Option<String>,
+    offset: u64,
+    fsync_on_close: bool,
+    in_flight: std::collections::VecDeque<tokio::task::JoinHandle<Result<(), BrowserError>>>,
+}
+
+impl RusshWriter {
+    fn new(raw: Arc<RawSftpSession>, handle: String, fsync_on_close: bool) -> Self {
+        Self {
+            raw,
+            handle: Some(handle),
+            offset: 0,
+            fsync_on_close,
+            in_flight: std::collections::VecDeque::with_capacity(MAX_IN_FLIGHT_WRITES),
+        }
+    }
+
+    async fn drain_one(&mut self) -> Result<(), BrowserError> {
+        if let Some(jh) = self.in_flight.pop_front() {
+            jh.await
+                .map_err(|e| BrowserError::other(format!("write task failed: {e}")))??;
+        }
+        Ok(())
+    }
+
+    async fn drain_all(&mut self) -> Result<(), BrowserError> {
+        let mut first_err: Option<BrowserError> = None;
+        while let Some(jh) = self.in_flight.pop_front() {
+            let res = jh
+                .await
+                .map_err(|e| BrowserError::other(format!("write task failed: {e}")))
+                .and_then(|r| r);
+            if let Err(e) = res {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for RusshWriter {
+    fn drop(&mut self) {
+        while let Some(jh) = self.in_flight.pop_front() {
+            jh.abort();
+        }
+        if let Some(h) = self.handle.take() {
+            let raw = Arc::clone(&self.raw);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = raw.close(h).await;
+                });
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl RemoteWriter for RusshWriter {
     async fn write_all(&mut self, data: &[u8]) -> Result<(), BrowserError> {
-        AsyncWriteExt::write_all(&mut self.file, data)
-            .await
-            .map_err(|e| BrowserError::new(classify_message(&e.to_string()), format!("write: {e}")))
+        let handle = self
+            .handle
+            .as_ref()
+            .ok_or_else(|| BrowserError::other("write: file handle closed"))?
+            .clone();
+        for piece in data.chunks(SFTP_WRITE_CHUNK) {
+            while self.in_flight.len() >= MAX_IN_FLIGHT_WRITES {
+                self.drain_one().await?;
+            }
+            let raw = Arc::clone(&self.raw);
+            let h = handle.clone();
+            let off = self.offset;
+            let buf = piece.to_vec();
+            self.offset += piece.len() as u64;
+            self.in_flight.push_back(tokio::spawn(async move {
+                raw.write(h, off, buf)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| sftp_err("write", e))
+            }));
+        }
+        Ok(())
     }
+
     async fn flush(&mut self) -> Result<(), BrowserError> {
-        // The ACK barrier: flush drains pending writes so reported progress
-        // reflects server-acknowledged bytes (M0 upload pattern).
-        AsyncWriteExt::flush(&mut self.file)
-            .await
-            .map_err(|e| BrowserError::new(classify_message(&e.to_string()), format!("flush: {e}")))
+        // The ACK barrier: drain all pending SFTP write acknowledgements so
+        // reported progress reflects server-acknowledged bytes WITHOUT calling
+        // `fsync@openssh.com` per chunk (Holistic Finding #20).
+        self.drain_all().await
     }
-    async fn close(self: Box<Self>) -> Result<(), BrowserError> {
-        self.file
-            .close()
+
+    async fn close(mut self: Box<Self>) -> Result<(), BrowserError> {
+        let write_res = self.drain_all().await;
+        let Some(handle) = self.handle.take() else {
+            return write_res;
+        };
+        let fsync_res = if write_res.is_ok() && self.fsync_on_close {
+            match self.raw.fsync(handle.clone()).await {
+                Ok(_) => Ok(()),
+                Err(SftpClientError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
+                    Ok(())
+                }
+                Err(e) => Err(sftp_err("fsync", e)),
+            }
+        } else {
+            Ok(())
+        };
+        let close_res = self
+            .raw
+            .close(handle)
             .await
-            .map_err(|e| BrowserError::new(ErrorKind::Other, format!("close: {e}")))
+            .map(|_| ())
+            .map_err(|e| sftp_err("close", e));
+        write_res.and(fsync_res).and(close_res)
     }
 }
 
-/// Collect all `RemoteNode` items returned by an SFTP `read_dir` stream
-/// without truncating at the UI presentation cap (Finding #3: `read_dir` is
-/// shared with copy/delete walkers, which must never silently drop entries;
-/// display capping and `Listing.truncated` live in `listing.rs`).
-fn collect_all_nodes<I>(iter: I) -> Vec<RemoteNode>
-where
-    I: IntoIterator<Item = RemoteNode>,
-{
-    iter.into_iter().collect()
+/// Drop guard that ensures an opened SFTP directory handle is closed even if
+/// the caller's future is dropped/cancelled mid-page (Holistic Finding #16).
+struct DirHandleGuard {
+    raw: Arc<RawSftpSession>,
+    handle: Option<String>,
+}
+
+impl DirHandleGuard {
+    fn new(raw: Arc<RawSftpSession>, handle: String) -> Self {
+        Self {
+            raw,
+            handle: Some(handle),
+        }
+    }
+
+    fn handle(&self) -> &str {
+        self.handle.as_deref().unwrap_or("")
+    }
+
+    async fn close_now(mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = self.raw.close(h).await;
+        }
+    }
+}
+
+impl Drop for DirHandleGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let raw = Arc::clone(&self.raw);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = raw.close(h).await;
+                });
+            }
+        }
+    }
+}
+
+/// Append-only paged `READDIR` over `RawSftpSession` (Holistic Finding #16).
+/// Serves BOTH unlimited `read_dir` (for copy/delete walkers, `max_valid = None`)
+/// and capped `read_dir_limited` (for UI listings, `max_valid = Some(cap)`),
+/// avoiding `russh-sftp`'s quadratic `SftpSession::read_dir` accumulation and
+/// closing the directory handle on completion, early cap, error, and drop.
+async fn read_dir_paged(
+    raw: &Arc<RawSftpSession>,
+    path: &str,
+    max_valid: Option<usize>,
+) -> Result<Vec<RemoteNode>, BrowserError> {
+    let opened = raw.opendir(path).await.map_err(|e| sftp_err("list", e))?;
+    let guard = DirHandleGuard::new(Arc::clone(raw), opened.handle);
+    let mut out: Vec<RemoteNode> = Vec::new();
+    let mut valid_seen: Option<std::collections::HashSet<String>> =
+        max_valid.map(|cap| std::collections::HashSet::with_capacity(cap.min(4096) + 1));
+    let mut result: Result<(), BrowserError> = Ok(());
+
+    'pages: loop {
+        match raw.readdir(guard.handle()).await {
+            Ok(batch) => {
+                if batch.files.is_empty() {
+                    break;
+                }
+                for f in batch.files {
+                    let node = node_from(f.filename, &f.attrs);
+                    if let (Some(cap), Some(seen)) = (max_valid, valid_seen.as_mut()) {
+                        if crate::browser::listing::safe_remote_name(&node.name) {
+                            seen.insert(node.name.clone());
+                        }
+                        out.push(node);
+                        if seen.len() > cap {
+                            // Truncation is now proven (cap + 1 distinct valid entries).
+                            break 'pages;
+                        }
+                    } else {
+                        out.push(node);
+                    }
+                }
+            }
+            Err(SftpClientError::Status(s)) if s.status_code == StatusCode::Eof => break,
+            Err(e) => {
+                result = Err(sftp_err("list", e));
+                break;
+            }
+        }
+    }
+
+    guard.close_now().await;
+    result?;
+    Ok(out)
 }
 
 #[async_trait]
@@ -1051,15 +1251,15 @@ impl SftpTransport for RusshTransport {
     }
 
     async fn read_dir(&self, path: &str) -> Result<Vec<RemoteNode>, BrowserError> {
-        let entries = self
-            .sftp
-            .read_dir(path)
-            .await
-            .map_err(|e| sftp_err("list", e))?;
-        Ok(collect_all_nodes(entries.map(|e| {
-            let m = e.metadata();
-            node_from(e.file_name(), &m)
-        })))
+        read_dir_paged(&self.raw, path, None).await
+    }
+
+    async fn read_dir_limited(
+        &self,
+        path: &str,
+        max_valid_entries: usize,
+    ) -> Result<Vec<RemoteNode>, BrowserError> {
+        read_dir_paged(&self.raw, path, Some(max_valid_entries)).await
     }
 
     async fn stat(&self, path: &str) -> Result<Option<RemoteNode>, BrowserError> {
@@ -1120,11 +1320,12 @@ impl SftpTransport for RusshTransport {
     }
 
     async fn posix_rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
-        let Some(raw) = &self.raw else {
+        if !self.has_posix_rename() {
             return Err(BrowserError::unsupported(
                 "posix-rename@openssh.com is not advertised by this server",
             ));
-        };
+        }
+        let raw = &self.raw;
         let from_len = u32::try_from(from.len())
             .map_err(|_| BrowserError::other("posix_rename: source path too long"))?;
         let to_len = u32::try_from(to.len())
@@ -1186,9 +1387,9 @@ impl SftpTransport for RusshTransport {
         path: &str,
         perm: u32,
     ) -> Result<Box<dyn RemoteWriter>, BrowserError> {
-        let file = self
-            .sftp
-            .open_with_flags_and_attributes(
+        let opened = self
+            .raw
+            .open(
                 path,
                 OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
                 FileAttributes {
@@ -1198,7 +1399,12 @@ impl SftpTransport for RusshTransport {
             )
             .await
             .map_err(|e| sftp_err("create", e))?;
-        Ok(Box::new(RusshWriter { file }))
+        let fsync_on_close = self.extensions.contains_key("fsync@openssh.com");
+        Ok(Box::new(RusshWriter::new(
+            Arc::clone(&self.raw),
+            opened.handle,
+            fsync_on_close,
+        )))
     }
 
     async fn set_attrs(
@@ -1255,9 +1461,7 @@ impl SftpTransport for RusshTransport {
     }
 
     async fn close(self: Box<Self>) -> Result<(), BrowserError> {
-        if let Some(raw) = self.raw {
-            let _ = raw.close_session();
-        }
+        let _ = self.raw.close_session();
         let _ = self.sftp.close().await;
         let _ = self
             .ssh
@@ -1761,23 +1965,146 @@ ZUL/jkhM15B4OWsgkIS9a2a6+670bW1uL5660HbtwSxvAt7VhCa6IsULxDyx0Jx4
 Wdlj8alBZoITtFBHPGIPvHqqAjV8fNbDomLxImXrVYxsgRa3DssZ
 -----END RSA PRIVATE KEY-----";
 
-    #[test]
-    fn read_dir_collect_does_not_truncate_over_ui_cap() {
-        let make_node = |i: usize| RemoteNode {
-            name: format!("file-{i}"),
-            is_dir: false,
-            is_symlink: false,
-            is_regular: true,
-            is_unknown: false,
-            size: i as u64,
-            mtime: 0,
-            perm: 0o644,
-        };
-        let total = crate::browser::MAX_LISTING_ENTRIES + 7;
-        let all = collect_all_nodes((0..total).map(make_node));
-        assert_eq!(all.len(), total);
-        assert_eq!(all[0].name, "file-0");
-        assert_eq!(all.last().unwrap().name, format!("file-{}", total - 1));
+    /// Holistic U2 (#16): append-only paged `read_dir_paged` over a real
+    /// in-process `russh-sftp` server covers BOTH capped presentation listings
+    /// (stopping after cap+1 distinct safe entries without reading remaining
+    /// pages) AND unlimited walker traversal (consuming every page), closing
+    /// the directory handle on completion, early cap, and error.
+    #[tokio::test]
+    async fn holistic_u2_f16_paged_readdir_caps_presentation_and_traverses_unlimited_with_close() {
+        use russh_sftp::protocol::{File, Handle, Name, Status, StatusCode, Version};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct PagedSftpServer {
+            pages_total: usize,
+            per_page: usize,
+            fail_on_page: Option<usize>,
+            readdir_calls: Arc<AtomicUsize>,
+            close_calls: Arc<AtomicUsize>,
+            cur_page: AtomicUsize,
+            closed: AtomicBool,
+        }
+
+        impl russh_sftp::server::Handler for PagedSftpServer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn init(
+                &mut self,
+                version: u32,
+                _extensions: std::collections::HashMap<String, String>,
+            ) -> Result<Version, Self::Error> {
+                Ok(Version {
+                    version,
+                    extensions: std::collections::HashMap::new(),
+                })
+            }
+            async fn opendir(&mut self, id: u32, _path: String) -> Result<Handle, Self::Error> {
+                self.cur_page.store(0, Ordering::SeqCst);
+                self.closed.store(false, Ordering::SeqCst);
+                Ok(Handle {
+                    id,
+                    handle: "dir-1".into(),
+                })
+            }
+            async fn readdir(&mut self, id: u32, _handle: String) -> Result<Name, Self::Error> {
+                let p = self.cur_page.fetch_add(1, Ordering::SeqCst);
+                self.readdir_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_on_page == Some(p) {
+                    return Err(StatusCode::Failure);
+                }
+                if p >= self.pages_total {
+                    return Err(StatusCode::Eof);
+                }
+                let mut files = Vec::with_capacity(self.per_page);
+                for j in 0..self.per_page {
+                    let idx = p * self.per_page + j;
+                    let name = format!("item-{idx:05}");
+                    files.push(File::new(
+                        name,
+                        FileAttributes {
+                            size: Some(idx as u64),
+                            permissions: Some(0o100644),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                Ok(Name { id, files })
+            }
+            async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+                self.closed.store(true, Ordering::SeqCst);
+                self.close_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: "ok".into(),
+                    language_tag: "en".into(),
+                })
+            }
+        }
+
+        async fn run_case(
+            pages_total: usize,
+            per_page: usize,
+            fail_on_page: Option<usize>,
+            limit: Option<usize>,
+        ) -> (Result<Vec<RemoteNode>, BrowserError>, usize, usize) {
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let readdir_calls = Arc::new(AtomicUsize::new(0));
+            let close_calls = Arc::new(AtomicUsize::new(0));
+            let srv = PagedSftpServer {
+                pages_total,
+                per_page,
+                fail_on_page,
+                readdir_calls: Arc::clone(&readdir_calls),
+                close_calls: Arc::clone(&close_calls),
+                cur_page: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
+            };
+            let srv_task = tokio::spawn(async move {
+                russh_sftp::server::run(server_io, srv).await;
+            });
+            let raw = Arc::new(RawSftpSession::new(client_io));
+            raw.init().await.unwrap();
+            let res = read_dir_paged(&raw, "/big", limit).await;
+            let _ = raw.close_session();
+            let _ = srv_task.await;
+            (
+                res,
+                readdir_calls.load(Ordering::SeqCst),
+                close_calls.load(Ordering::SeqCst),
+            )
+        }
+
+        // 1. Capped presentation listing stops early (after 1 page of 25 > cap 10)
+        //    instead of reading all 20 pages, and closes the dir handle.
+        let (capped, calls, closes) = run_case(20, 25, None, Some(10)).await;
+        let capped = capped.unwrap();
+        assert_eq!(
+            capped.len(),
+            11,
+            "stops right at cap + 1 to prove truncation"
+        );
+        assert_eq!(calls, 1, "must not fetch remaining pages past cap");
+        assert_eq!(closes, 1, "must close dir handle on early cap");
+
+        // 2. Unlimited walker reads ALL pages (20 * 25 = 500 entries) and closes handle.
+        let (all, calls_all, closes_all) = run_case(20, 25, None, None).await;
+        let all = all.unwrap();
+        assert_eq!(all.len(), 500);
+        assert_eq!(all[0].name, "item-00000");
+        assert_eq!(all[499].name, "item-00499");
+        assert_eq!(calls_all, 21, "20 data pages + 1 EOF");
+        assert_eq!(closes_all, 1, "must close dir handle on EOF");
+
+        // 3. Error mid-listing still closes the dir handle cleanly.
+        let (err, _, closes_err) = run_case(5, 10, Some(2), None).await;
+        assert!(err.is_err());
+        assert_eq!(
+            closes_err, 1,
+            "must close dir handle even on mid-stream error"
+        );
     }
 }
 
@@ -2296,5 +2623,153 @@ mod exec_status_loopback {
             crate::browser::ErrorKind::Denied,
             "{e_sub_ref:?}"
         );
+    }
+
+    /// Holistic U3 (#20): `RusshWriter` pipelines `RawSftpSession::write`
+    /// packets and drains write acknowledgements on `flush()` WITHOUT calling
+    /// `fsync@openssh.com` per chunk, reserving optional `fsync` strictly for
+    /// `close()`.
+    #[tokio::test]
+    async fn holistic_u3_f20_russh_writer_pipelines_without_per_chunk_fsync() {
+        use russh_sftp::protocol::{Handle, Packet, Status, StatusCode, Version};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct WriteTrackingServer {
+            writes: Arc<AtomicUsize>,
+            fsyncs: Arc<AtomicUsize>,
+            closes: Arc<AtomicUsize>,
+            written_bytes: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl russh_sftp::server::Handler for WriteTrackingServer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn init(
+                &mut self,
+                version: u32,
+                _extensions: std::collections::HashMap<String, String>,
+            ) -> Result<Version, Self::Error> {
+                let mut exts = std::collections::HashMap::new();
+                exts.insert("fsync@openssh.com".to_string(), "1".to_string());
+                Ok(Version {
+                    version,
+                    extensions: exts,
+                })
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                _filename: String,
+                _pflags: OpenFlags,
+                _attrs: FileAttributes,
+            ) -> Result<Handle, Self::Error> {
+                Ok(Handle {
+                    id,
+                    handle: "file-1".into(),
+                })
+            }
+            async fn write(
+                &mut self,
+                id: u32,
+                _handle: String,
+                offset: u64,
+                data: Vec<u8>,
+            ) -> Result<Status, Self::Error> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                let mut buf = self.written_bytes.lock().unwrap();
+                let end = offset as usize + data.len();
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+                buf[offset as usize..end].copy_from_slice(&data);
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+            async fn extended(
+                &mut self,
+                id: u32,
+                request: String,
+                _data: Vec<u8>,
+            ) -> Result<Packet, Self::Error> {
+                if request == "fsync@openssh.com" {
+                    self.fsyncs.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Packet::Status(Status {
+                        id,
+                        status_code: StatusCode::Ok,
+                        error_message: String::new(),
+                        language_tag: String::new(),
+                    }));
+                }
+                Err(StatusCode::OpUnsupported)
+            }
+            async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+        }
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let fsyncs = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let written_bytes = Arc::new(Mutex::new(Vec::new()));
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(russh_sftp::server::run(
+            server_io,
+            WriteTrackingServer {
+                writes: Arc::clone(&writes),
+                fsyncs: Arc::clone(&fsyncs),
+                closes: Arc::clone(&closes),
+                written_bytes: Arc::clone(&written_bytes),
+            },
+        ));
+        let raw = Arc::new(RawSftpSession::new(client_io));
+        raw.init().await.unwrap();
+        let opened = raw
+            .open(
+                "/staged.bin",
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                FileAttributes::default(),
+            )
+            .await
+            .unwrap();
+        let mut writer = Box::new(RusshWriter::new(Arc::clone(&raw), opened.handle, true));
+        let mut expected = Vec::new();
+        for chunk_idx in 0u8..3 {
+            let chunk = vec![chunk_idx.wrapping_add(1); 256 * 1024];
+            expected.extend_from_slice(&chunk);
+            writer.write_all(&chunk).await.unwrap();
+            writer.flush().await.unwrap();
+            assert_eq!(
+                fsyncs.load(Ordering::SeqCst),
+                0,
+                "flush() must drain write ACKs without calling per-chunk fsync"
+            );
+        }
+        // Every byte must already be acknowledged before close().
+        assert_eq!(*written_bytes.lock().unwrap(), expected);
+        assert!(
+            writes.load(Ordering::SeqCst) >= 24,
+            "768 KiB in 32 KiB pipelined writes must produce >= 24 write packets"
+        );
+        writer.close().await.unwrap();
+        assert_eq!(
+            fsyncs.load(Ordering::SeqCst),
+            1,
+            "optional fsync is reserved strictly for close()"
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        drop(raw);
+        let _ = server_task.await;
     }
 }

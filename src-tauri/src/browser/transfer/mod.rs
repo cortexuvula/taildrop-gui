@@ -126,20 +126,22 @@ pub trait CopySink: Send {
         &mut self,
         top_names: &[String],
         replace: bool,
-    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError>;
-    /// Selective-replace variant of [`place`] (Finding #2): when `replace` is
-    /// true and `replace_allow` is `Some(allow)`, only top-level names in
-    /// `allow` may overwrite existing items; all other items enforce
-    /// no-replace semantics.
+    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+        self.place_selective(top_names, replace, None, &CancellationToken::new())
+            .await
+    }
+    /// Selective-replace + cooperatively cancellable variant of [`place`]
+    /// (Finding #2 & Holistic Finding #6): when `replace` is true and
+    /// `replace_allow` is `Some(allow)`, only top-level names in `allow` may
+    /// overwrite existing items; all other items enforce no-replace semantics.
+    /// Checks `cancel` before starting each new mutation or recursive merge.
     async fn place_selective(
         &mut self,
         top_names: &[String],
         replace: bool,
         replace_allow: Option<&[String]>,
-    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
-        let _ = replace_allow;
-        self.place(top_names, replace).await
-    }
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError>;
     /// Remove the staging area through the sink's OWN references only
     /// (local: held fds + dev/ino-matched unlink; remote: our own random-tag
     /// dir). Runs on every exit path. Best effort — errors logged.
@@ -834,11 +836,12 @@ async fn run_copy_single(
             // the Perl helper when proven and otherwise its unchanged SFTP tiers.
             if *windows {
                 Box::new(
-                    crate::browser::win_agent::WinAgentSink::open(
+                    crate::browser::win_agent::WinAgentSink::open_with_cancel(
                         *transport,
                         &req.dst_dir,
                         &stage_tag,
                         req.replace,
+                        cancel.clone(),
                     )
                     .await?,
                 )
@@ -950,10 +953,17 @@ async fn stream_place_aggregate(
 
     // ---- 4. Placement ----
     let (conflicts, errors) = sink
-        .place_selective(&req.names, req.replace, req.replace_names.as_deref())
+        .place_selective(
+            &req.names,
+            req.replace,
+            req.replace_names.as_deref(),
+            cancel,
+        )
         .await
         .map_err(|err| {
-            let changed = err.destination_changed.unwrap_or(true);
+            let changed = err
+                .destination_changed
+                .unwrap_or_else(|| sink.may_have_changed_destination());
             err.with_destination_changed(changed)
         })?;
     prog.flush();
@@ -971,8 +981,16 @@ async fn stream_place_aggregate(
             .take(3)
             .map(|(n, why)| format!("{n}: {why}"))
             .collect();
-        return Err(BrowserError::new(
-            ErrorKind::Other,
+        let all_backup_cleanup = errors
+            .iter()
+            .all(|(_, why)| why.contains("failed to remove backup"));
+        let message = if all_backup_cleanup {
+            format!(
+                "Replaced {} in {}, but cleanup left temporary backup files behind",
+                shown.join(", "),
+                req.dst_dir,
+            )
+        } else {
             format!(
                 "Couldn't move {} into {} without a chance of replacing something (that disk \
                  can't rename atomically), so {} left out",
@@ -983,9 +1001,14 @@ async fn stream_place_aggregate(
                 } else {
                     "they were"
                 }
-            ),
-        )
-        .with_destination_changed(true));
+            )
+        };
+        return Err(BrowserError::new(ErrorKind::Other, message).with_destination_changed(true));
+    }
+    // Holistic Finding #6: observe cancellation after placement settles if no
+    // higher-priority mutation/cleanup error occurred.
+    if cancel.is_cancelled() {
+        return Err(cancelled_err().with_destination_changed(sink.may_have_changed_destination()));
     }
     if !conflicts.is_empty() {
         let (replace_mismatches, unallowed_conflicts): (Vec<String>, Vec<String>) = conflicts
@@ -1024,8 +1047,10 @@ fn cancelled_err() -> BrowserError {
 }
 
 /// Convenience used by commands.rs: is this error the cancellation sentinel?
+/// Matches both clean `"Cancelled"` and `"Cancelled (...)"` (Holistic Finding #26:
+/// cancellation carrying cleanup/rollback diagnostics).
 pub fn is_cancelled(e: &BrowserError) -> bool {
-    e.message == "Cancelled"
+    e.message == "Cancelled" || e.message.starts_with("Cancelled (")
 }
 
 #[cfg(test)]

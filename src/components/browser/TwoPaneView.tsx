@@ -9,11 +9,11 @@
  * explicit. Windows writes require host/account-scoped agent proof; the
  * server independently revalidates every write.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import type { CopyJobSnapshot, CopyRequest } from "../../types/browser";
 import { LOCAL_TARGET } from "../../types/browser";
 import { useBrowserHosts } from "../../hooks/useBrowserHosts";
-import { useBrowserPane, type BrowserPane } from "../../hooks/useBrowserPane";
+import { useBrowserPane, type BrowserPane, type PaneEndpoint } from "../../hooks/useBrowserPane";
 import { useBrowserTransfers } from "../../hooks/useBrowserTransfers";
 import * as api from "../../lib/browser/api";
 import {
@@ -74,11 +74,95 @@ export interface TwoPaneViewProps {
   } | null;
 }
 
+interface TransferQueueBridge {
+  startCopy: (req: CopyRequest) => Promise<number>;
+  replaceJob: (job: CopyJobSnapshot) => Promise<number>;
+}
+
+/**
+ * Isolated host for `useBrowserTransfers` (Holistic Finding #23):
+ * 4 Hz progress events re-render only the queue strip, never `TwoPaneView` or
+ * unchanged `FilePane`s.
+ */
+function TransferQueueHost({
+  bridgeRef,
+  nameFor,
+  onReplace,
+  onDestinationChanged,
+}: {
+  bridgeRef: MutableRefObject<TransferQueueBridge | null>;
+  nameFor: (target: string) => string;
+  onReplace: (job: CopyJobSnapshot) => void;
+  onDestinationChanged: (endpoint: PaneEndpoint) => void;
+}) {
+  const transfers = useBrowserTransfers();
+  const observedJobs = useRef(new Map<number, CopyJobSnapshot>());
+  const startedJobIds = useRef(new Set<number>());
+  const finishedJobIds = useRef(new Set<number>());
+  const runningJobIds = useRef(new Set<number>());
+  const onDestChangedRef = useRef(onDestinationChanged);
+  onDestChangedRef.current = onDestinationChanged;
+
+  const finishObservedJob = useCallback((job: CopyJobSnapshot) => {
+    if (job.state === "queued" || job.state === "running" || finishedJobIds.current.has(job.id)) return;
+    finishedJobIds.current.add(job.id);
+    startedJobIds.current.delete(job.id);
+    const changed = job.destinationChanged ?? (
+      job.state === "done" || (job.state === "failed" && job.kind !== "exists") ||
+      (job.state === "cancelled" && runningJobIds.current.has(job.id))
+    );
+    runningJobIds.current.delete(job.id);
+    if (!changed) return;
+    onDestChangedRef.current({
+      target: job.request.dstTarget,
+      path: job.request.dstDir,
+      user: job.request.dstUser ?? null,
+    });
+  }, []);
+
+  const trackStartedJob = useCallback((jobId: number) => {
+    startedJobIds.current.add(jobId);
+    const observed = observedJobs.current.get(jobId);
+    if (observed) finishObservedJob(observed);
+  }, [finishObservedJob]);
+
+  useEffect(() => {
+    for (const job of transfers.jobs) {
+      const prior = observedJobs.current.get(job.id);
+      if (job.state === "running") runningJobIds.current.add(job.id);
+      if (startedJobIds.current.has(job.id) || prior?.state === "queued" || prior?.state === "running") {
+        finishObservedJob(job);
+      }
+      observedJobs.current.set(job.id, job);
+    }
+  }, [transfers.jobs, finishObservedJob]);
+
+  bridgeRef.current = {
+    startCopy: (req) => transfers.startCopy(req, trackStartedJob),
+    replaceJob: (job) => transfers.replaceJob(job, trackStartedJob),
+  };
+
+  return (
+    <TransferQueue
+      jobs={transfers.jobs}
+      pendingCancels={transfers.pendingCancels}
+      cancelErrors={transfers.cancelErrors}
+      liveError={transfers.liveError}
+      snapshotError={transfers.snapshotError}
+      onRefresh={() => void transfers.resync()}
+      nameFor={nameFor}
+      onCancel={(id) => void transfers.cancel(id)}
+      onReplace={onReplace}
+      onDismiss={transfers.dismiss}
+    />
+  );
+}
+
 const STATUS_MS = 6000;
 
 export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }: TwoPaneViewProps) {
   const hosts = useBrowserHosts();
-  const transfers = useBrowserTransfers();
+  const transfersBridgeRef = useRef<TransferQueueBridge | null>(null);
   const [activePane, setActivePane] = useState<PaneId>("left");
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [status, setStatus] = useState<{ msg: string; isError: boolean } | null>(null);
@@ -166,42 +250,9 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hidden, seedPeer, seedSelectionRevision, hosts.loading, machines]);
 
-  // One classifier handles both fast-settling local jobs and later transitions.
-  const observedJobs = useRef(new Map<number, CopyJobSnapshot>());
-  const startedJobIds = useRef(new Set<number>());
-  const finishedJobIds = useRef(new Set<number>());
-  const runningJobIds = useRef(new Set<number>());
-
-  const finishObservedJob = useCallback((job: CopyJobSnapshot) => {
-    if (job.state === "queued" || job.state === "running" || finishedJobIds.current.has(job.id)) return;
-    finishedJobIds.current.add(job.id);
-    startedJobIds.current.delete(job.id);
-    const changed = job.destinationChanged ?? (
-      job.state === "done" || (job.state === "failed" && job.kind !== "exists") ||
-      (job.state === "cancelled" && runningJobIds.current.has(job.id))
-    );
-    runningJobIds.current.delete(job.id);
-    if (!changed) return;
-    const endpoint = { target: job.request.dstTarget, path: job.request.dstDir, user: job.request.dstUser ?? null };
+  const handleDestinationChanged = useCallback((endpoint: PaneEndpoint) => {
     for (const pane of Object.values(panesRef.current)) pane.refreshBackground(endpoint);
   }, []);
-
-  const trackStartedJob = useCallback((jobId: number) => {
-    startedJobIds.current.add(jobId);
-    const observed = observedJobs.current.get(jobId);
-    if (observed) finishObservedJob(observed);
-  }, [finishObservedJob]);
-
-  useEffect(() => {
-    for (const job of transfers.jobs) {
-      const prior = observedJobs.current.get(job.id);
-      if (job.state === "running") runningJobIds.current.add(job.id);
-      if (startedJobIds.current.has(job.id) || prior?.state === "queued" || prior?.state === "running") {
-        finishObservedJob(job);
-      }
-      observedJobs.current.set(job.id, job);
-    }
-  }, [transfers.jobs, finishObservedJob]);
 
   const nameFor = useCallback(
     (target: string): string => {
@@ -364,8 +415,10 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
         return;
       }
       if (!requireWritable(paneById(d.dstPaneId))) return;
-      void transfers
-        .replaceJob(d.job, trackStartedJob)
+      const bridge = transfersBridgeRef.current;
+      if (!bridge) return;
+      void bridge
+        .replaceJob(d.job)
         .then(() => {
           src.clearMarks();
           notice("Replace queued");
@@ -491,8 +544,10 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
         names: [...src.selection],
         replace: false,
       };
-      void transfers
-        .startCopy(req, trackStartedJob)
+      const bridge = transfersBridgeRef.current;
+      if (!bridge) return;
+      void bridge
+        .startCopy(req)
         .then(() => {
           src.clearMarks();
           notice(
@@ -501,7 +556,7 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
         })
         .catch((e) => notice(toBrowserError(e).message, true));
     },
-    [paneById, requireWritable, nameFor, notice, transfers, trackStartedJob],
+    [paneById, requireWritable, nameFor, notice],
   );
 
   // ---- keyboard router (App.qml:435-490 port) ----
@@ -681,29 +736,30 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
     }
   };
 
-  const paneProps = (id: PaneId) => {
-    const p = paneById(id);
-    return {
-      paneId: id,
-      viewHidden: hidden,
-      pane: p,
-      machines,
-      active: activePane === id,
-      writable: writableFor(p),
-      userFor,
-      onFocusPane: () => setActivePane(id),
-      onPickMachine: (host: string) => {
-        p.setPaneTarget(host);
-        if (host !== LOCAL_TARGET) void hosts.setLast(host);
-      },
-      onChangeUser: (host: string) => openChangeUser(id, host),
-      onMkdir: () => openMkdir(id),
-      onRename: () => openRename(id),
-      onDelete: () => openDelete(id),
-      filterOpen: filterPane === id,
-      onFilterClose: () => setFilterPane((f) => (f === id ? null : f)),
-    };
-  };
+  const setLast = hosts.setLast;
+  const onFocusLeft = useCallback(() => setActivePane("left"), []);
+  const onFocusRight = useCallback(() => setActivePane("right"), []);
+  const onPickLeft = useCallback((host: string) => {
+    panesRef.current.left.setPaneTarget(host);
+    if (host !== LOCAL_TARGET) void setLast(host);
+  }, [setLast]);
+  const onPickRight = useCallback((host: string) => {
+    panesRef.current.right.setPaneTarget(host);
+    if (host !== LOCAL_TARGET) void setLast(host);
+  }, [setLast]);
+  const onChangeUserLeft = useCallback((host: string) => openChangeUser("left", host), [openChangeUser]);
+  const onChangeUserRight = useCallback((host: string) => openChangeUser("right", host), [openChangeUser]);
+  const onMkdirLeft = useCallback(() => openMkdir("left"), [openMkdir]);
+  const onMkdirRight = useCallback(() => openMkdir("right"), [openMkdir]);
+  const onRenameLeft = useCallback(() => openRename("left"), [openRename]);
+  const onRenameRight = useCallback(() => openRename("right"), [openRename]);
+  const onDeleteLeft = useCallback(() => openDelete("left"), [openDelete]);
+  const onDeleteRight = useCallback(() => openDelete("right"), [openDelete]);
+  const onFilterCloseLeft = useCallback(() => setFilterPane((f) => (f === "left" ? null : f)), []);
+  const onFilterCloseRight = useCallback(() => setFilterPane((f) => (f === "right" ? null : f)), []);
+
+  const leftWritable = writableFor(left);
+  const rightWritable = writableFor(right);
 
   return (
     <div
@@ -720,13 +776,29 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
         </div>
       )}
       <div className="browser-panes">
-        <FilePane {...paneProps("left")} />
+        <FilePane
+          paneId="left"
+          viewHidden={hidden}
+          pane={left}
+          machines={machines}
+          active={activePane === "left"}
+          writable={leftWritable}
+          userFor={userFor}
+          onFocusPane={onFocusLeft}
+          onPickMachine={onPickLeft}
+          onChangeUser={onChangeUserLeft}
+          onMkdir={onMkdirLeft}
+          onRename={onRenameLeft}
+          onDelete={onDeleteLeft}
+          filterOpen={filterPane === "left"}
+          onFilterClose={onFilterCloseLeft}
+        />
         <div className="browser-toolbar" role="toolbar" aria-label="Copy direction">
           <button
             type="button"
             className="toolbar-btn"
             title="Copy from left to right (c with left active)"
-            disabled={!listingReady(left) || !writableFor(right)}
+            disabled={!listingReady(left) || !rightWritable}
             onClick={() => copyFrom("left")}
           >
             Copy →
@@ -735,7 +807,7 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
             type="button"
             className="toolbar-btn"
             title="Copy from right to left"
-            disabled={!listingReady(right) || !writableFor(left)}
+            disabled={!listingReady(right) || !leftWritable}
             onClick={() => copyFrom("right")}
           >
             ← Copy
@@ -750,24 +822,34 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
             Known hosts
           </button>
         </div>
-        <FilePane {...paneProps("right")} />
+        <FilePane
+          paneId="right"
+          viewHidden={hidden}
+          pane={right}
+          machines={machines}
+          active={activePane === "right"}
+          writable={rightWritable}
+          userFor={userFor}
+          onFocusPane={onFocusRight}
+          onPickMachine={onPickRight}
+          onChangeUser={onChangeUserRight}
+          onMkdir={onMkdirRight}
+          onRename={onRenameRight}
+          onDelete={onDeleteRight}
+          filterOpen={filterPane === "right"}
+          onFilterClose={onFilterCloseRight}
+        />
       </div>
 
       <div className="browser-status" role="status" aria-live="polite">
         {status && <span className={status.isError ? "status-error" : "status-ok"}>{status.msg}</span>}
       </div>
 
-      <TransferQueue
-        jobs={transfers.jobs}
-        pendingCancels={transfers.pendingCancels}
-        cancelErrors={transfers.cancelErrors}
-        liveError={transfers.liveError}
-        snapshotError={transfers.snapshotError}
-        onRefresh={() => void transfers.resync()}
+      <TransferQueueHost
+        bridgeRef={transfersBridgeRef}
         nameFor={nameFor}
-        onCancel={(id) => void transfers.cancel(id)}
         onReplace={openReplace}
-        onDismiss={transfers.dismiss}
+        onDestinationChanged={handleDestinationChanged}
       />
 
       {dialog?.kind === "mkdir" && (

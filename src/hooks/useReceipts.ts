@@ -358,8 +358,13 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
         // Retry re-invokes accept_file which the backend handles idempotently
         // via acknowledge_already_received (TD05-A).
         // Use the configured save directory, not the default Downloads fallback.
-        const run = () => invoke<string>("accept_file", { name, saveDir: settings.saveDirectory });
         const bridge = incomingBridgeRef?.current;
+        const landingId = bridge?.landingIdFor?.(name);
+        const run = () => invoke<string>("accept_file", {
+          name,
+          saveDir: settings.saveDirectory,
+          ...(landingId ? { landingId } : {}),
+        });
         await (bridge ? bridge.runAccept(name, run) : run());
         await replayReceipts();
       } catch (e) {

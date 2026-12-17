@@ -821,7 +821,9 @@ impl russh_sftp::server::Handler for SftpHandler {
             Some(HEntry::File(p)) => p.clone(),
             _ => return Err(StatusCode::Failure),
         };
-        let meta = std::fs::symlink_metadata(&path).map_err(map_io)?;
+        // POSIX fstat(fd) reports the opened target's metadata (following symlinks
+        // resolved at open time), not the symlink entry's own lstat metadata.
+        let meta = std::fs::metadata(&path).map_err(map_io)?;
         Ok(Attrs {
             id,
             attrs: attrs_of(&meta),
