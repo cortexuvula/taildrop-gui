@@ -742,7 +742,7 @@ async fn open_side(
             state.probes.put(target, transport.user(), info);
         }
     }
-    let windows = transport.flavor().is_windows();
+    let windows = is_remote_windows(&os_hint, transport.flavor());
     // M2b: exec-agent capability — probed ONCE per host/account (cached, no
     // TTL; invalidated on account change / forget-host). Windows flavors are
     // never probed here (the M3 C# agent is a separate lane). A refused or
@@ -752,7 +752,7 @@ async fn open_side(
     // (get_or_init-shaped) — concurrent first opens of the same host+account
     // coalesce onto exactly one bounded probe and every caller receives the
     // same result.
-    let cap = if !is_posix(&os_hint, transport.flavor()) {
+    let cap = if windows {
         AgentCap::SftpOnly
     } else {
         state
@@ -1205,33 +1205,49 @@ pub async fn browser_mkdir(
         })?;
         return Ok(());
     }
-    let transport = open_remote_mut(&state, &target, as_user.as_deref()).await?;
-    if transport.flavor().is_windows() {
+    let (transport, windows) = open_remote_mut(&state, &target, as_user.as_deref()).await?;
+    if windows {
         attach_windows_agent(&state, &target, &transport).await;
     }
-    let r = mkdir_remote(&transport, &target, &path, &name).await;
+    let r = mkdir_remote(&transport, &target, &path, &name, windows).await;
     let _ = Box::new(transport).close().await;
     r
 }
 
-async fn mkdir_remote(
-    t: &RusshTransport,
+pub(super) async fn mkdir_remote(
+    t: &dyn SftpTransport,
     _target: &str,
     path: &str,
     name: &str,
+    windows: bool,
 ) -> Result<(), BrowserError> {
-    if t.flavor().is_windows() {
+    if windows {
         return mkdir_windows_remote(t, path, name).await;
     }
     // Note: for non-Windows targets the plugin validates names only on the
     // Windows destination itself; this branch intentionally does not refuse
     // winnames-problematic names when the target is not Windows (parity).
-    t.mkdir(path, 0o755).await.map_err(|mut e| {
-        if e.kind == ErrorKind::Exists {
-            e.message = format!("{name} already exists");
+    match t.mkdir(path, 0o755).await {
+        Ok(()) => Ok(()),
+        Err(mut e) => {
+            if e.kind == ErrorKind::Exists {
+                e.message = format!("{name} already exists");
+                return Err(e);
+            }
+            // Bug #61: OpenSSH sftp-server replies with generic SSH_FX_FAILURE
+            // ("Failure") when mkdir collides with an existing entry. Probe
+            // lstat to disambiguate existing paths into typed ErrorKind::Exists.
+            if e.sftp_status == Some(russh_sftp::protocol::StatusCode::Failure as u32)
+                && matches!(t.lstat(path).await, Ok(Some(_)))
+            {
+                return Err(BrowserError::new(
+                    ErrorKind::Exists,
+                    format!("{name} already exists"),
+                ));
+            }
+            Err(e)
         }
-        e
-    })
+    }
 }
 
 /// Rename — NEVER replaces an existing target (invariant §4.13). Local:
@@ -1270,9 +1286,9 @@ pub async fn browser_rename(
         local_write_name_guard(&new_name)?;
         return local_rename(&old, &new_name);
     }
-    let transport = open_remote_mut(&state, &target, as_user.as_deref()).await?;
+    let (transport, windows) = open_remote_mut(&state, &target, as_user.as_deref()).await?;
     let r = async {
-        if transport.flavor().is_windows() {
+        if windows {
             attach_windows_agent(&state, &target, &transport).await;
             return rename_windows_remote(&transport, &old, &new, &old_name, &new_name).await;
         }
@@ -1442,7 +1458,7 @@ pub async fn browser_delete(
     } else {
         vec![probe.home.clone()]
     };
-    let transport = open_remote_mut(&state, &target, Some(&probe.user)).await?;
+    let (transport, conn_windows) = open_remote_mut(&state, &target, Some(&probe.user)).await?;
     if transport.user() != probe.user {
         let _ = Box::new(transport).close().await;
         return Err(BrowserError::new(
@@ -1450,7 +1466,7 @@ pub async fn browser_delete(
             "Delete account changed between probe and mutation; aborted safely",
         ));
     }
-    let windows = transport.flavor().is_windows();
+    let windows = !probe.posix || conn_windows;
     if windows {
         attach_windows_agent(&state, &target, &transport).await;
     }
@@ -1464,7 +1480,7 @@ pub async fn browser_delete(
             {
                 return Err(BrowserError::new(ErrorKind::Denied, why));
             }
-            let real = resolve_parent(&transport, p).await?;
+            let real = resolve_parent(&transport, p, windows).await?;
             if let Some(why) =
                 crate::browser::guards::guard_delete_problem(&real, &homes_strs(&homes), windows)
             {
@@ -1534,10 +1550,35 @@ fn homes_strs(homes: &[String]) -> Vec<&str> {
 /// Resolve the PARENT via realpath and re-append the basename — the item
 /// itself is never resolved (a symlink item is deleted as a link, never its
 /// target). Port of the plugin's local `realpath(parent)+name` rule.
-async fn resolve_parent(t: &RusshTransport, path: &str) -> Result<String, BrowserError> {
-    let parent = parent_of(path);
+///
+/// Bug #2: On Windows targets, preserve the drive-root trailing slash via
+/// `windows_parent_of` (e.g. `"/C:/"`, never drive-relative `"/C:"` which
+/// Win32-OpenSSH resolves to `$HOME`), and assert a drive-root parent stays on
+/// that exact drive root.
+async fn resolve_parent(
+    t: &dyn SftpTransport,
+    path: &str,
+    windows: bool,
+) -> Result<String, BrowserError> {
+    let parent = if windows {
+        windows_parent_of(path)
+    } else {
+        parent_of(path)
+    };
     let name = listing_basename(path)?;
     let real_parent = t.realpath(&parent).await?;
+    if windows {
+        let parent_key = crate::browser::guards::guard_key(&parent, true);
+        let real_key = crate::browser::guards::guard_key(&real_parent, true);
+        if crate::browser::guards::is_windows_drive_root(&parent_key) && real_key != parent_key {
+            return Err(BrowserError::new(
+                ErrorKind::Denied,
+                format!(
+                    "Refusing to delete {path}: parent {parent} resolved unexpectedly to {real_parent}"
+                ),
+            ));
+        }
+    }
     Ok(transfer::join_remote(&real_parent, &name))
 }
 
@@ -1710,7 +1751,7 @@ pub async fn browser_open(
     }
     // Validate the basename before opening an SSH session.
     let _ = listing_basename(&path)?;
-    let transport = open_remote_mut(&state, &target, as_user.as_deref()).await?;
+    let (transport, _windows) = open_remote_mut(&state, &target, as_user.as_deref()).await?;
     let local = stage_remote_open(&transport, &state.config_dir, &target, &path).await;
     let _ = Box::new(transport).close().await;
     let local_path = local?.to_string_lossy().to_string();
@@ -1771,7 +1812,7 @@ async fn stage_remote_open(
 static OPEN_CACHE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
-    let base = stem.split('.').next().unwrap_or(stem);
+    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ');
     let upper = base.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -2250,11 +2291,17 @@ pub async fn browser_forget_host_key(
 // helpers
 // ---------------------------------------------------------------------------
 
+/// Bug #11: derive Windows classification consistently from both the Tailscale
+/// peer OS hint and the SSH server flavor (`!is_posix`), matching `probe_impl`.
+fn is_remote_windows(os_hint: &str, flavor: ServerFlavor) -> bool {
+    !is_posix(os_hint, flavor)
+}
+
 async fn open_remote_mut(
     state: &BrowserState,
     target: &str,
     as_user: Option<&str>,
-) -> Result<RusshTransport, BrowserError> {
+) -> Result<(RusshTransport, bool), BrowserError> {
     if !valid_host(target) {
         return Err(BrowserError::new(
             ErrorKind::Other,
@@ -2263,8 +2310,14 @@ async fn open_remote_mut(
     }
     let user = state.ctx.resolve_user(target, as_user).await?;
     let meta = state.peers.meta(target).await;
-    let ts_keys = meta.map(|m| m.ssh_host_keys).unwrap_or_default();
-    state.ctx.open(target, &user, ts_keys).await
+    let ts_keys = meta
+        .as_ref()
+        .map(|m| m.ssh_host_keys.clone())
+        .unwrap_or_default();
+    let os_hint = meta.map(|m| m.os).unwrap_or_default();
+    let transport = state.ctx.open(target, &user, ts_keys).await?;
+    let windows = is_remote_windows(&os_hint, transport.flavor());
+    Ok((transport, windows))
 }
 
 async fn attach_windows_agent(state: &BrowserState, target: &str, t: &RusshTransport) {
@@ -3756,5 +3809,330 @@ mod tests {
         assert_eq!(ev.error.as_deref(), Some(err.message.as_str()));
         assert_eq!(ev.kind, Some(ErrorKind::Unreachable));
         assert_eq!(ev.destination_changed, Some(true));
+    }
+
+    /// Bug #2: `resolve_parent` on Windows drive roots (`/C:/notes.txt`) MUST
+    /// query `realpath("/C:/")` (never drive-relative `"/C:"` which
+    /// Win32-OpenSSH resolves to `$HOME`), and MUST fail closed if a server
+    /// resolves a drive-root parent away from that drive root.
+    #[tokio::test]
+    async fn bug2_resolve_parent_windows_drive_root_preserves_slash_and_fails_closed() {
+        struct WinRealpathTransport {
+            exts: std::collections::BTreeMap<String, String>,
+            queried: Mutex<Vec<String>>,
+            broken_server: bool,
+        }
+        #[async_trait::async_trait]
+        impl SftpTransport for WinRealpathTransport {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                self.queried.lock().unwrap().push(p.to_string());
+                if self.broken_server {
+                    return Ok("/C:/Users/alice".to_string());
+                }
+                // Model real Win32-OpenSSH: bare `/C:` resolves to CWD (`$HOME`),
+                // whereas `/C:/` resolves to the C: drive root.
+                if p == "/C:" {
+                    Ok("/C:/Users/alice".to_string())
+                } else if p == "/C:/" {
+                    Ok("/C:/".to_string())
+                } else {
+                    Ok(p.to_string())
+                }
+            }
+            async fn read_dir(
+                &self,
+                _: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                unreachable!()
+            }
+            async fn stat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                unreachable!()
+            }
+            async fn lstat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+                unreachable!()
+            }
+            async fn open_read(
+                &self,
+                _: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                unreachable!()
+            }
+            async fn create_exclusive(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                unreachable!()
+            }
+            async fn set_attrs(
+                &self,
+                _: &str,
+                _: Option<u32>,
+                _: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            fn has_hardlink(&self) -> bool {
+                false
+            }
+            fn has_posix_rename(&self) -> bool {
+                false
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                &self.exts
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let t = WinRealpathTransport {
+            exts: Default::default(),
+            queried: Mutex::new(Vec::new()),
+            broken_server: false,
+        };
+        let resolved = resolve_parent(&t, "/C:/notes.txt", true)
+            .await
+            .expect("Windows drive-root parent resolves cleanly");
+        assert_eq!(resolved, "/C:/notes.txt");
+        assert_eq!(*t.queried.lock().unwrap(), vec!["/C:/".to_string()]);
+
+        let broken = WinRealpathTransport {
+            exts: Default::default(),
+            queried: Mutex::new(Vec::new()),
+            broken_server: true,
+        };
+        let err = resolve_parent(&broken, "/C:/notes.txt", true)
+            .await
+            .expect_err("drive-root realpath jumping to $HOME must fail closed");
+        assert_eq!(err.kind, ErrorKind::Denied, "{err:?}");
+    }
+
+    /// Bug #11 & Bug #61:
+    /// - `is_remote_windows` classifies Windows peers from `os_hint` even when
+    ///   the SSH banner is non-Windows (e.g. Tailscale SSH / Cygwin), and
+    ///   `mkdir_remote(..., windows=true)` routes to `win_agent` (zero SFTP
+    ///   mkdir calls).
+    /// - `mkdir_remote` disambiguates OpenSSH's generic `SSH_FX_FAILURE`
+    ///   (`"mkdir: Failure"`) into `ErrorKind::Exists` when `lstat` shows the
+    ///   target already exists, while preserving non-collision failures.
+    #[tokio::test]
+    async fn bug11_and_bug61_windows_os_hint_and_openssh_mkdir_exists() {
+        use std::sync::atomic::AtomicUsize;
+
+        assert!(is_remote_windows("windows", ServerFlavor::TailscaleSsh));
+        assert!(is_remote_windows("Windows", ServerFlavor::Openssh));
+        assert!(is_remote_windows("linux", ServerFlavor::OpensshWindows));
+        assert!(!is_remote_windows("linux", ServerFlavor::Openssh));
+
+        // Wiring tripwire (Bug #11): production code in commands.rs must derive
+        // Windows status via `is_remote_windows` / `!is_posix`, never flavor alone.
+        let prod_src = include_str!("commands.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let forbidden = format!(".{}().{}()", "flavor", "is_windows");
+        assert!(
+            !prod_src.contains(&forbidden),
+            "commands.rs must derive Windows status via is_remote_windows / !is_posix"
+        );
+
+        struct MkdirMockTransport {
+            exts: std::collections::BTreeMap<String, String>,
+            mkdir_calls: AtomicUsize,
+            path_exists: bool,
+        }
+        #[async_trait::async_trait]
+        impl SftpTransport for MkdirMockTransport {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                Ok(p.to_string())
+            }
+            async fn read_dir(
+                &self,
+                _: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                unreachable!()
+            }
+            async fn stat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                unreachable!()
+            }
+            async fn lstat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                if self.path_exists {
+                    let mut n = crate::browser::transport::RemoteNode::empty();
+                    n.is_dir = true;
+                    n.is_unknown = false;
+                    Ok(Some(n))
+                } else {
+                    Ok(None)
+                }
+            }
+            async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+                self.mkdir_calls.fetch_add(1, Ordering::SeqCst);
+                Err(BrowserError::other("mkdir: Failure")
+                    .with_sftp_status(russh_sftp::protocol::StatusCode::Failure as u32))
+            }
+            async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+                unreachable!()
+            }
+            async fn open_read(
+                &self,
+                _: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                unreachable!()
+            }
+            async fn create_exclusive(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                unreachable!()
+            }
+            async fn set_attrs(
+                &self,
+                _: &str,
+                _: Option<u32>,
+                _: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                unreachable!()
+            }
+            fn has_hardlink(&self) -> bool {
+                false
+            }
+            fn has_posix_rename(&self) -> bool {
+                false
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                &self.exts
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        // Bug #11: Windows peer without unproven win_agent fails closed without
+        // falling through to SFTP mkdir.
+        let win_t = MkdirMockTransport {
+            exts: Default::default(),
+            mkdir_calls: AtomicUsize::new(0),
+            path_exists: false,
+        };
+        let err = mkdir_remote(&win_t, "win-ts", "/C:/Users/alice/newdir", "newdir", true)
+            .await
+            .expect_err("Windows mkdir without win_agent must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(win_t.mkdir_calls.load(Ordering::SeqCst), 0);
+
+        // Bug #61: OpenSSH generic `mkdir: Failure` on existing path -> Exists.
+        let exists_t = MkdirMockTransport {
+            exts: Default::default(),
+            mkdir_calls: AtomicUsize::new(0),
+            path_exists: true,
+        };
+        let err = mkdir_remote(&exists_t, "linux-ossh", "/tmp/dupdir", "dupdir", false)
+            .await
+            .expect_err("existing dir must fail");
+        assert_eq!(err.kind, ErrorKind::Exists, "{err:?}");
+        assert_eq!(err.message, "dupdir already exists");
+
+        // Bug #61: OpenSSH generic `mkdir: Failure` on non-existing path -> Other.
+        let other_t = MkdirMockTransport {
+            exts: Default::default(),
+            mkdir_calls: AtomicUsize::new(0),
+            path_exists: false,
+        };
+        let err = mkdir_remote(&other_t, "linux-ossh", "/tmp/full", "full", false)
+            .await
+            .expect_err("non-collision failure stays Other");
+        assert_eq!(err.kind, ErrorKind::Other, "{err:?}");
+        assert_eq!(err.message, "mkdir: Failure");
+    }
+
+    /// Bug #32: `is_windows_reserved_stem`, `safe_open_cache_filename`, and
+    /// `verify_open_cache_dest` reject reserved device names with spaces before
+    /// the dot (e.g. `CON .txt`, `CON .foo.txt`, `COM1 .log`).
+    #[test]
+    fn bug32_open_cache_blocks_reserved_stem_with_space_before_dot() {
+        let slot = std::env::temp_dir().join("taildrop-bug32-slot");
+        for raw in [
+            "CON .txt",
+            "CON  .foo.txt",
+            "nul .log",
+            "COM1 .dat",
+            "lpt9 .x",
+        ] {
+            assert!(
+                is_windows_reserved_stem(raw),
+                "is_windows_reserved_stem must reject {raw:?}"
+            );
+            assert!(
+                verify_open_cache_dest(&slot, raw).is_err(),
+                "verify_open_cache_dest must reject raw {raw:?}"
+            );
+            let safe = safe_open_cache_filename(raw);
+            assert!(
+                !is_windows_reserved_stem(&safe),
+                "safe_open_cache_filename({raw:?}) -> {safe:?} must not be reserved"
+            );
+            verify_open_cache_dest(&slot, &safe)
+                .expect("sanitized name must pass strict containment");
+        }
     }
 }

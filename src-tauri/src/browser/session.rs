@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,6 +61,7 @@ const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 /// Everything needed to open one transport. One connection per session —
 /// no multiplexing, so the Windows sshd shared-session stall class cannot
 /// occur (report §6.6.1).
+#[derive(Clone)]
 pub struct ConnectParams {
     pub host: String,
     pub port: u16,
@@ -471,15 +473,26 @@ async fn agent_connect() -> Option<DynAgent> {
     None
 }
 
-/// Try every ssh-agent identity (certificates skipped in M1). Ok(None) when
-/// no agent / no identities; Ok(Some(method)) on success.
+enum AgentAuthOutcome {
+    Authenticated(String),
+    NotAuthenticated { tried_any: bool },
+}
+
+/// Try every ssh-agent identity (certificates skipped in M1). Reports whether
+/// any identity was actually attempted so auth fallback doesn't misclassify a
+/// rejected agent identity as an RSA-file-only failure (Bug #33), and bails
+/// early when the server already recorded a banner/hostkey refusal (Bug #9).
 async fn agent_auth(
     ssh: &mut client::Handle<ClientHandler>,
     user: &str,
-) -> Result<Option<String>, russh::Error> {
+    failure: &Arc<Mutex<Option<String>>>,
+) -> Result<AgentAuthOutcome, russh::Error> {
+    if recorded_failure(failure).is_some() {
+        return Ok(AgentAuthOutcome::NotAuthenticated { tried_any: false });
+    }
     let mut agent = match agent_connect().await {
         Some(a) => a,
-        None => return Ok(None), // no agent reachable on this platform
+        None => return Ok(AgentAuthOutcome::NotAuthenticated { tried_any: false }),
     };
     // OpenSSH agents want session-bind before exposing destination-
     // constrained identities; best effort (plain agents work without it).
@@ -488,34 +501,50 @@ async fn agent_auth(
     }
     let identities = match agent.request_identities().await {
         Ok(ids) => ids,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(AgentAuthOutcome::NotAuthenticated { tried_any: false }),
     };
     if identities.is_empty() {
-        return Ok(None);
+        return Ok(AgentAuthOutcome::NotAuthenticated { tried_any: false });
     }
+    let mut tried_any = false;
     for id in &identities {
+        if recorded_failure(failure).is_some() {
+            return Ok(AgentAuthOutcome::NotAuthenticated { tried_any });
+        }
         let pubkey = match id {
             AgentIdentity::PublicKey { key, .. } => key.clone(),
             // Certificate client-auth: not in M1 (nothing in the fleet
             // presented one; keeps the trust story simple).
             AgentIdentity::Certificate { .. } => continue,
         };
+        tried_any = true;
         let hash = ssh.best_supported_rsa_hash().await.ok().flatten().flatten();
         match ssh
             .authenticate_publickey_with(user, pubkey, hash, &mut agent)
             .await
         {
-            Ok(r) if r.success() => return Ok(Some("publickey-agent".to_string())),
-            Ok(_) => continue,
+            Ok(r) if r.success() => {
+                return Ok(AgentAuthOutcome::Authenticated(
+                    "publickey-agent".to_string(),
+                ))
+            }
+            Ok(_) => {
+                if recorded_failure(failure).is_some() {
+                    return Ok(AgentAuthOutcome::NotAuthenticated { tried_any });
+                }
+            }
             Err(e) => {
-                // Per-identity failures fall through; a dead connection
+                // Per-identity failures fall through unless the server already
+                // recorded a banner refusal (Bug #9); a dead connection
                 // surfaces in the final typed auth error.
                 log::debug!("browser auth: agent identity rejected: {e}");
-                continue;
+                if recorded_failure(failure).is_some() {
+                    return Ok(AgentAuthOutcome::NotAuthenticated { tried_any });
+                }
             }
         }
     }
-    Ok(None)
+    Ok(AgentAuthOutcome::NotAuthenticated { tried_any })
 }
 
 /// The live russh transport: one SSH connection, one SFTP session, plus the
@@ -539,6 +568,13 @@ pub struct RusshTransport {
     extensions: BTreeMap<String, String>,
     flavor: ServerFlavor,
     user: String,
+    /// Saved connect parameters for opening a dedicated exec-only SSH
+    /// connection when a `MaxSessions=1` server refuses a second session
+    /// channel alongside SFTP (Bug #10).
+    connect_params: ConnectParams,
+    /// Set once a server refuses a second session channel on `self.ssh` so
+    /// subsequent `open_exec` calls go straight to a dedicated exec connection.
+    single_session: AtomicBool,
     /// Diagnostics surface: which auth method succeeded (probe detail, M2).
     #[allow(dead_code)]
     auth_method: String,
@@ -571,6 +607,23 @@ impl RusshTransport {
     }
 }
 
+fn recorded_failure(failure: &Arc<Mutex<Option<String>>>) -> Option<BrowserError> {
+    let slot = failure.lock().ok()?;
+    let message = slot.as_ref()?;
+    if message.starts_with("auth") || message.starts_with("hostkey") {
+        let kind = classify_message(message);
+        return Some(BrowserError {
+            message: message.clone(),
+            kind,
+            names: None,
+            sftp_status: None,
+            agent_rc: None,
+            destination_changed: None,
+        });
+    }
+    None
+}
+
 fn typed_or_recorded<E: std::fmt::Display>(
     failure: &Arc<Mutex<Option<String>>>,
     e: E,
@@ -601,26 +654,22 @@ fn typed_or_recorded<E: std::fmt::Display>(
     }
 }
 
-/// Open an authenticated SFTP transport. Never prompts: tailscale-ssh tries
-/// `none` (tailnet identity) first, then unencrypted key files, then
-/// ssh-agent identities. Password / keyboard-interactive are never attempted.
-pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserError> {
-    connect_with_setup_timeout(params, SFTP_SETUP_TIMEOUT).await
-}
-
-async fn connect_with_setup_timeout(
-    params: ConnectParams,
-    setup_timeout: Duration,
-) -> Result<RusshTransport, BrowserError> {
-    let ConnectParams {
-        host,
-        port,
-        user,
-        flavor,
-        trust,
-        tailscale_host_keys,
-        key_files,
-    } = params;
+/// Open an authenticated SSH handle (no SFTP subsystem yet). Used both by
+/// `connect_with_setup_timeout` and by the `MaxSessions=1` exec fallback.
+async fn connect_ssh_only(
+    params: &ConnectParams,
+) -> Result<
+    (
+        client::Handle<ClientHandler>,
+        String,
+        Arc<Mutex<Option<String>>>,
+    ),
+    BrowserError,
+> {
+    let host = &params.host;
+    let port = params.port;
+    let user = &params.user;
+    let flavor = params.flavor;
     let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let cfg = Arc::new(client::Config {
         inactivity_timeout: Some(Duration::from_secs(20)),
@@ -631,8 +680,8 @@ async fn connect_with_setup_timeout(
     let handler = ClientHandler {
         host: host.clone(),
         flavor,
-        trust,
-        tailscale_host_keys,
+        trust: Arc::clone(&params.trust),
+        tailscale_host_keys: params.tailscale_host_keys.clone(),
         failure: failure.clone(),
     };
     let mut ssh = tokio::time::timeout(
@@ -648,21 +697,26 @@ async fn connect_with_setup_timeout(
     })?
     .map_err(|e| typed_or_recorded(&failure, e, "unreachable: SSH connect"))?;
 
-    let key_files = if key_files.is_empty() {
+    let key_files = if params.key_files.is_empty() {
         default_key_files()
     } else {
-        key_files
+        params.key_files.clone()
     };
 
     // Auth phase, bounded overall. Each method is non-interactive; failures
-    // fall through to the next method, and the recorded banner refusal (if
-    // any) wins the final error message.
-    let auth_method = tokio::time::timeout(AUTH_TIMEOUT, async {
+    // fall through to the next method, and any recorded banner refusal wins
+    // immediately and overrides fallback/timeout errors (Bug #9).
+    let auth_res = tokio::time::timeout(AUTH_TIMEOUT, async {
         // 1. Tailscale SSH: tailnet identity via `none` (M0-proven).
         if flavor == ServerFlavor::TailscaleSsh {
-            if let Ok(result) = ssh.authenticate_none(user.clone()).await {
-                if result.success() {
+            match ssh.authenticate_none(user.clone()).await {
+                Ok(result) if result.success() => {
                     return Ok::<String, BrowserError>("tailnet-identity/none".to_string());
+                }
+                Ok(_) | Err(_) => {
+                    if let Some(err) = recorded_failure(&failure) {
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -671,13 +725,14 @@ async fn connect_with_setup_timeout(
         //    B7 (decisions.md #6): the russh `rsa` feature is dropped
         //    (RUSTSEC-2023-0071, Marvin timing side channel, no fixed
         //    upgrade), so RSA key FILES can no longer sign in-process.
-        //    Detect them and produce a clear typed error below instead of a
-        //    confusing signature failure. RSA identities held by the
-        //    ssh-agent still work (signing happens inside the agent, and
-        //    russh's hash negotiation is not feature-gated).
+        //    Detect them and produce a clear typed error below ONLY when no
+        //    supported key file or ssh-agent identity was tried (Bug #33).
         let mut loaded_any = false;
         let mut rsa_skipped: Vec<String> = Vec::new();
         for path in &key_files {
+            if let Some(err) = recorded_failure(&failure) {
+                return Err(err);
+            }
             let private = match keys::load_secret_key(path, None) {
                 Ok(k) => k,
                 Err(_) => continue, // encrypted or unreadable — agent's turn
@@ -701,7 +756,11 @@ async fn connect_with_setup_timeout(
                         path.file_name().unwrap_or_default().to_string_lossy()
                     ))
                 }
-                Ok(_) => continue,
+                Ok(_) => {
+                    if let Some(err) = recorded_failure(&failure) {
+                        return Err(err);
+                    }
+                }
                 Err(e) => {
                     return Err(typed_or_recorded(
                         &failure,
@@ -714,60 +773,77 @@ async fn connect_with_setup_timeout(
         // 3. ssh-agent identities (M0: not exercised — the agent was empty —
         //    but the key-file path proves the flow; agent signing is best
         //    effort and never blocks the key-file result).
-        match agent_auth(&mut ssh, &user).await {
-            Ok(Some(method)) => return Ok(method),
-            Ok(None) => {}
+        let agent_tried_any = match agent_auth(&mut ssh, user, &failure).await {
+            Ok(AgentAuthOutcome::Authenticated(method)) => return Ok(method),
+            Ok(AgentAuthOutcome::NotAuthenticated { tried_any }) => {
+                if let Some(err) = recorded_failure(&failure) {
+                    return Err(err);
+                }
+                tried_any
+            }
             Err(e) => return Err(typed_or_recorded(&failure, e, "auth: agent attempt failed")),
-        }
-        let _ = loaded_any;
-        // B7: name the dropped-RSA-support blocker explicitly when RSA key
-        // files were the only file credentials found.
-        if !rsa_skipped.is_empty() {
-            return Err(BrowserError::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "auth: RSA key file(s) {} found for {user}@{host}, but this build no \
-                     longer supports in-process RSA signing (RUSTSEC-2023-0071, owner \
-                     decision). Use an Ed25519 or ECDSA key file, or add the RSA key to \
-                     your ssh-agent — agent-side signing still works.",
-                    rsa_skipped.join(", ")
-                ),
-            ));
-        }
-        Err(BrowserError::new(
-            ErrorKind::Auth,
-            format!(
-                "auth: no working credential for {user}@{host} — tried tailnet identity, \
-                 key files (id_ed25519/id_ecdsa) and ssh-agent. Password auth is \
-                 never attempted; an encrypted key file needs the ssh-agent."
-            ),
+        };
+        // B7 + Bug #33: only surface the RSA-unsupported error when RSA key
+        // files were the ONLY credentials found. If a supported Ed25519/ECDSA
+        // file or ssh-agent identity was tried and rejected, classify as
+        // `ErrorKind::Auth` so the UI still offers "Change user".
+        Err(classify_exhausted_auth(
+            user,
+            host,
+            loaded_any,
+            agent_tried_any,
+            &rsa_skipped,
         ))
     })
-    .await
-    .map_err(|_| {
-        BrowserError::new(
-            ErrorKind::Auth,
-            "auth: timed out (possible Tailscale check-mode; see banner in debug log)",
-        )
-    })??;
+    .await;
 
-    // A banner refusal recorded during auth always wins (spike behavior):
-    // russh may report success:false or a channel error either way.
-    if let Ok(slot) = failure.lock() {
-        if let Some(message) = slot.as_ref() {
-            if message.starts_with("auth") || message.starts_with("hostkey") {
-                let kind = classify_message(message);
-                return Err(BrowserError {
-                    message: message.clone(),
-                    kind,
-                    names: None,
-                    sftp_status: None,
-                    agent_rc: None,
-                    destination_changed: None,
-                });
-            }
-        }
+    // Bug #9: A banner refusal recorded during auth ALWAYS wins — inspect
+    // `failure` before returning any timeout or fallback auth error.
+    if let Some(err) = recorded_failure(&failure) {
+        let _ = ssh
+            .disconnect(Disconnect::ByApplication, "auth refused by banner", "en")
+            .await;
+        return Err(err);
     }
+
+    let auth_method = match auth_res {
+        Ok(Ok(method)) => method,
+        Ok(Err(err)) => {
+            let _ = ssh
+                .disconnect(Disconnect::ByApplication, "auth failed", "en")
+                .await;
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = ssh
+                .disconnect(Disconnect::ByApplication, "auth timed out", "en")
+                .await;
+            return Err(BrowserError::new(
+                ErrorKind::Auth,
+                "auth: timed out (possible Tailscale check-mode; see banner in debug log)",
+            ));
+        }
+    };
+
+    Ok((ssh, auth_method, failure))
+}
+
+/// Open an authenticated SFTP transport. Never prompts: tailscale-ssh tries
+/// `none` (tailnet identity) first, then unencrypted key files, then
+/// ssh-agent identities. Password / keyboard-interactive are never attempted.
+pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserError> {
+    connect_with_setup_timeout(params, SFTP_SETUP_TIMEOUT).await
+}
+
+async fn connect_with_setup_timeout(
+    params: ConnectParams,
+    setup_timeout: Duration,
+) -> Result<RusshTransport, BrowserError> {
+    let (ssh, auth_method, failure) = connect_ssh_only(&params).await?;
+    let host = params.host.clone();
+    let port = params.port;
+    let user = params.user.clone();
+    let flavor = params.flavor;
 
     // Findings #26, #34 & Audit Bug #15: open ONE SFTP session channel, perform
     // VERSION handshake to capture server extensions, and reuse that single
@@ -829,6 +905,8 @@ async fn connect_with_setup_timeout(
         extensions,
         flavor,
         user,
+        connect_params: params,
+        single_session: AtomicBool::new(false),
         auth_method,
         agent_cap: Mutex::new(None),
         win_agent: Mutex::new(None),
@@ -1494,8 +1572,13 @@ impl SftpTransport for RusshTransport {
     }
 
     async fn symlink(&self, target: &str, path: &str) -> Result<(), BrowserError> {
+        // Bug #1: OpenSSH `sftp-server` (PROTOCOL §4.1) and Tailscale SSH
+        // (`github.com/pkg/sftp`) reverse the SFTP v3 draft argument order on
+        // the wire: string 1 is `targetpath`, string 2 is `linkpath`.
+        // `russh_sftp::RawSftpSession::symlink(a, b)` serializes `a` first and
+        // `b` second, so pass `(target, path)`.
         self.raw
-            .symlink(path, target)
+            .symlink(target, path)
             .await
             .map(|_| ())
             .map_err(|e| sftp_err("symlink", e))
@@ -1557,12 +1640,17 @@ impl SftpTransport for RusshTransport {
         mode: Option<u32>,
         mtime: Option<i64>,
     ) -> Result<(), BrowserError> {
+        // Bug #60: Clamp timestamps to SFTP v3 u32 range instead of wrapping,
+        // and mirror `mtime` into `atime` because SFTP v3 packs both under
+        // `SSH_FILEXFER_ATTR_ACMODTIME` (leaving `atime: None` sends 0 = 1970-01-01).
+        let ts = mtime.map(clamp_sftp_time);
         self.raw
             .setstat(
                 path,
                 FileAttributes {
                     permissions: mode,
-                    mtime: mtime.map(|t| t.max(0) as u32),
+                    atime: ts,
+                    mtime: ts,
                     ..Default::default()
                 },
             )
@@ -1615,39 +1703,128 @@ impl SftpTransport for RusshTransport {
     }
 }
 
+fn classify_exhausted_auth(
+    user: &str,
+    host: &str,
+    loaded_any: bool,
+    agent_tried_any: bool,
+    rsa_skipped: &[String],
+) -> BrowserError {
+    if !loaded_any && !agent_tried_any && !rsa_skipped.is_empty() {
+        return BrowserError::new(
+            ErrorKind::Unsupported,
+            format!(
+                "auth: RSA key file(s) {} found for {user}@{host}, but this build no \
+                 longer supports in-process RSA signing (RUSTSEC-2023-0071, owner \
+                 decision). Use an Ed25519 or ECDSA key file, or add the RSA key to \
+                 your ssh-agent — agent-side signing still works.",
+                rsa_skipped.join(", ")
+            ),
+        );
+    }
+    BrowserError::new(
+        ErrorKind::Auth,
+        format!(
+            "auth: no working credential for {user}@{host} — tried tailnet identity, \
+             key files (id_ed25519/id_ecdsa) and ssh-agent. Password auth is \
+             never attempted; an encrypted key file needs the ssh-agent."
+        ),
+    )
+}
+
+fn clamp_sftp_time(secs: i64) -> u32 {
+    secs.clamp(0, i64::from(u32::MAX)) as u32
+}
+
 impl RusshTransport {
+    async fn open_exec_on_dedicated_ssh(
+        &self,
+    ) -> Result<(russh::Channel<client::Msg>, client::Handle<ClientHandler>), BrowserError> {
+        let (ssh, _auth, _failure) = connect_ssh_only(&self.connect_params).await?;
+        match ssh.channel_open_session().await {
+            Ok(ch) => Ok((ch, ssh)),
+            Err(e) => {
+                let _ = ssh
+                    .disconnect(Disconnect::ByApplication, "exec channel failed", "en")
+                    .await;
+                Err(BrowserError::unsupported(format!(
+                    "denied: exec channel open: {e}"
+                )))
+            }
+        }
+    }
+
     async fn open_exec_with_timeout(
         &self,
         cmd: &str,
         timeout: Duration,
     ) -> Result<Box<dyn crate::browser::agent::ExecChannel>, BrowserError> {
-        // Finding #26: bound both `channel_open_session` and `exec` so a peer
-        // that answers keepalives but never confirms a session channel cannot
-        // stall probes or the serial copy pump indefinitely.
-        let channel = tokio::time::timeout(timeout, async {
-            let mut channel = self.ssh.channel_open_session().await.map_err(|e| {
-                BrowserError::unsupported(format!("denied: exec channel open: {e}"))
-            })?;
-            channel
-                .exec(true, cmd)
-                .await
-                .map_err(|e| BrowserError::unsupported(format!("denied: exec request: {e}")))?;
-            await_channel_confirmation(
-                &mut channel,
-                BrowserError::unsupported("the server refused the remote exec request"),
-                "exec request",
-            )
-            .await?;
-            Ok::<russh::Channel<client::Msg>, BrowserError>(channel)
-        })
-        .await
-        .map_err(|_| {
+        // Finding #26 & Bug #10: bound both `channel_open_session` and `exec`
+        // (including any `MaxSessions=1` dedicated-connection fallback) so a
+        // peer that answers keepalives but never confirms cannot stall callers.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let run = async {
+            let (mut channel, mut aux_ssh) = if self.single_session.load(Ordering::Relaxed) {
+                let (ch, ssh) = self.open_exec_on_dedicated_ssh().await?;
+                (ch, Some(ssh))
+            } else {
+                match self.ssh.channel_open_session().await {
+                    Ok(ch) => (ch, None),
+                    Err(russh::Error::ChannelOpenFailure(_)) => {
+                        // Bug #10: `MaxSessions=1` servers refuse a second
+                        // session channel while SFTP occupies slot #1. Fall
+                        // back to a dedicated exec-only SSH connection.
+                        self.single_session.store(true, Ordering::Relaxed);
+                        let (ch, ssh) = self.open_exec_on_dedicated_ssh().await?;
+                        (ch, Some(ssh))
+                    }
+                    Err(e) => {
+                        return Err(BrowserError::unsupported(format!(
+                            "denied: exec channel open: {e}"
+                        )));
+                    }
+                }
+            };
+
+            let exec_res = async {
+                channel
+                    .exec(true, cmd)
+                    .await
+                    .map_err(|e| BrowserError::unsupported(format!("denied: exec request: {e}")))?;
+                await_channel_confirmation(
+                    &mut channel,
+                    BrowserError::unsupported("the server refused the remote exec request"),
+                    "exec request",
+                )
+                .await?;
+                Ok::<(), BrowserError>(())
+            }
+            .await;
+
+            if let Err(err) = exec_res {
+                if let Some(ssh) = aux_ssh.take() {
+                    let _ = ssh
+                        .disconnect(Disconnect::ByApplication, "exec setup failed", "en")
+                        .await;
+                }
+                return Err(err);
+            }
+            Ok::<
+                (
+                    russh::Channel<client::Msg>,
+                    Option<client::Handle<ClientHandler>>,
+                ),
+                BrowserError,
+            >((channel, aux_ssh))
+        };
+
+        let (channel, aux_ssh) = tokio::time::timeout_at(deadline, run).await.map_err(|_| {
             BrowserError::new(
                 ErrorKind::Unreachable,
                 "unreachable: timed out opening remote exec channel",
             )
         })??;
-        Ok(Box::new(SshExecChannel::new(channel)))
+        Ok(Box::new(SshExecChannel::new(channel, aux_ssh)))
     }
 }
 
@@ -1662,6 +1839,9 @@ impl RusshTransport {
 struct SshExecChannel {
     channel: russh::Channel<client::Msg>,
     writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    /// Dedicated SSH handle opened on `MaxSessions=1` fallback; disconnected
+    /// when this exec channel is dropped.
+    aux_ssh: Option<client::Handle<ClientHandler>>,
     stdout: std::collections::VecDeque<u8>,
     stderr: Arc<Mutex<Vec<u8>>>,
     exit: Option<u32>,
@@ -1680,12 +1860,30 @@ struct SshExecChannel {
     closed: bool,
 }
 
+impl Drop for SshExecChannel {
+    fn drop(&mut self) {
+        if let Some(ssh) = self.aux_ssh.take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = ssh
+                        .disconnect(Disconnect::ByApplication, "exec channel done", "en")
+                        .await;
+                });
+            }
+        }
+    }
+}
+
 impl SshExecChannel {
-    fn new(channel: russh::Channel<client::Msg>) -> Self {
+    fn new(
+        channel: russh::Channel<client::Msg>,
+        aux_ssh: Option<client::Handle<ClientHandler>>,
+    ) -> Self {
         let writer = Box::new(channel.make_writer());
         Self {
             channel,
             writer,
+            aux_ssh,
             stdout: std::collections::VecDeque::new(),
             stderr: Arc::new(Mutex::new(Vec::new())),
             exit: None,
@@ -2053,7 +2251,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    const OPENSSH_FORMAT_RSA_TEST_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+    pub(super) const OPENSSH_FORMAT_RSA_TEST_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAQEAvlcbDHN9FOYVbs9NEzX/JKUQGcvil3Sa/JOQMcJDoUcEdzHVxxdZ
 WztDGy+ctLJt9NwRcXQwM/seYSSSQGX2Up3rQ6HgVCH5xVINrFBgTZC2ZLMS84OAl/lDMB
@@ -2291,11 +2489,55 @@ mod exec_status_loopback {
         NeverConfirm,
     }
 
-    struct MinimalSftp;
+    #[derive(Clone, Default)]
+    struct RecordedSftp {
+        symlinks: Arc<Mutex<Vec<(String, String)>>>,
+        setstats: Arc<Mutex<Vec<(String, FileAttributes)>>>,
+    }
+
+    struct MinimalSftp {
+        recorded: RecordedSftp,
+    }
     impl SftpHandler for MinimalSftp {
         type Error = StatusCode;
         fn unimplemented(&self) -> Self::Error {
             StatusCode::OpUnsupported
+        }
+        async fn symlink(
+            &mut self,
+            id: u32,
+            linkpath: String,
+            targetpath: String,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            self.recorded
+                .symlinks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((linkpath, targetpath));
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "ok".into(),
+                language_tag: "en".into(),
+            })
+        }
+        async fn setstat(
+            &mut self,
+            id: u32,
+            path: String,
+            attrs: FileAttributes,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            self.recorded
+                .setstats
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((path, attrs));
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "ok".into(),
+                language_tag: "en".into(),
+            })
         }
     }
 
@@ -2332,12 +2574,16 @@ mod exec_status_loopback {
     #[derive(Clone)]
     struct LoopServer {
         scripts: Arc<HashMap<String, Seq>>,
-        channels: Arc<Mutex<HashMap<ChannelId, Channel<SrvMsg>>>>,
+        max_sessions: Option<usize>,
+        recorded: RecordedSftp,
     }
 
     struct LoopHandler {
         scripts: Arc<HashMap<String, Seq>>,
         channels: Arc<Mutex<HashMap<ChannelId, Channel<SrvMsg>>>>,
+        max_sessions: Option<usize>,
+        opened_sessions: usize,
+        recorded: RecordedSftp,
     }
 
     impl server::Handler for LoopHandler {
@@ -2357,6 +2603,15 @@ mod exec_status_loopback {
             reply: ChannelOpenHandle,
             _session: &mut SrvSession,
         ) -> Result<(), Self::Error> {
+            if let Some(limit) = self.max_sessions {
+                if self.opened_sessions >= limit {
+                    reply
+                        .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                        .await;
+                    return Ok(());
+                }
+            }
+            self.opened_sessions += 1;
             self.channels
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2381,8 +2636,9 @@ mod exec_status_loopback {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&channel_id)
             {
+                let recorded = self.recorded.clone();
                 tokio::spawn(async move {
-                    russh_sftp::server::run(ch.into_stream(), MinimalSftp).await;
+                    russh_sftp::server::run(ch.into_stream(), MinimalSftp { recorded }).await;
                 });
             }
             Ok(())
@@ -2427,12 +2683,23 @@ mod exec_status_loopback {
         fn new_client(&mut self, _addr: Option<std::net::SocketAddr>) -> LoopHandler {
             LoopHandler {
                 scripts: self.scripts.clone(),
-                channels: self.channels.clone(),
+                channels: Arc::new(Mutex::new(HashMap::new())),
+                max_sessions: self.max_sessions,
+                opened_sessions: 0,
+                recorded: self.recorded.clone(),
             }
         }
     }
 
     async fn loop_setup(scripts: HashMap<String, Seq>) -> (u16, PathBuf, PathBuf) {
+        let (port, key, dir, _recorded) = loop_setup_ext(scripts, None).await;
+        (port, key, dir)
+    }
+
+    async fn loop_setup_ext(
+        scripts: HashMap<String, Seq>,
+        max_sessions: Option<usize>,
+    ) -> (u16, PathBuf, PathBuf, RecordedSftp) {
         use russh::keys::ssh_key::private::Ed25519Keypair;
         use russh::keys::PrivateKey;
         let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[1u8; 32]));
@@ -2463,17 +2730,22 @@ mod exec_status_loopback {
         let config = Arc::new(config);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let recorded = RecordedSftp::default();
         let mut server = LoopServer {
             scripts: Arc::new(scripts),
-            channels: Arc::new(Mutex::new(HashMap::new())),
+            max_sessions,
+            recorded: recorded.clone(),
         };
         tokio::spawn(async move {
-            if let Ok((socket, _)) = listener.accept().await {
+            while let Ok((socket, _)) = listener.accept().await {
                 let handler = server.new_client(socket.peer_addr().ok());
-                let _ = server::run_stream(config, socket, handler).await;
+                let cfg = Arc::clone(&config);
+                tokio::spawn(async move {
+                    let _ = server::run_stream(cfg, socket, handler).await;
+                });
             }
         });
-        (port, key_path, dir)
+        (port, key_path, dir, recorded)
     }
 
     async fn connect_loop(port: u16, key: PathBuf, dir: PathBuf) -> RusshTransport {
@@ -2915,5 +3187,197 @@ mod exec_status_loopback {
         assert_eq!(closes.load(Ordering::SeqCst), 1);
         drop(raw);
         let _ = server_task.await;
+    }
+
+    /// Bug #1: `RusshTransport::symlink(target, path)` MUST serialize
+    /// `(target, path)` on the wire per OpenSSH PROTOCOL §4.1 & Tailscale SSH.
+    #[tokio::test]
+    async fn bug1_symlink_sends_openssh_wire_order() {
+        let (port, key, dir, recorded) = loop_setup_ext(HashMap::new(), None).await;
+        let t = connect_loop(port, key, dir.clone()).await;
+        t.symlink("target-rel/file.txt", "/staged/my-link")
+            .await
+            .expect("symlink succeeds");
+        let calls = recorded.symlinks.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![(
+                "target-rel/file.txt".to_string(),
+                "/staged/my-link".to_string()
+            )],
+            "OpenSSH wire order sends targetpath first, linkpath second"
+        );
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bug #60: `RusshTransport::set_attrs` mirrors `mtime` into `atime` so
+    /// SFTP v3 `ACMODTIME` never resets remote `atime` to 1970-01-01, and
+    /// clamps timestamps to `0..=u32::MAX` instead of wrapping.
+    #[tokio::test]
+    async fn bug60_set_attrs_preserves_atime_and_clamps_timestamps() {
+        assert_eq!(clamp_sftp_time(-42), 0);
+        assert_eq!(clamp_sftp_time(0), 0);
+        assert_eq!(clamp_sftp_time(1_700_000_000), 1_700_000_000);
+        assert_eq!(clamp_sftp_time(i64::from(u32::MAX) + 500), u32::MAX);
+
+        let (port, key, dir, recorded) = loop_setup_ext(HashMap::new(), None).await;
+        let t = connect_loop(port, key, dir.clone()).await;
+        t.set_attrs("/a", Some(0o640), Some(1_700_000_000))
+            .await
+            .unwrap();
+        t.set_attrs("/b", None, Some(i64::from(u32::MAX) + 999))
+            .await
+            .unwrap();
+        t.set_attrs("/c", Some(0o600), None).await.unwrap();
+
+        let calls = recorded.setstats.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "/a");
+        assert_eq!(calls[0].1.permissions, Some(0o640));
+        assert_eq!(calls[0].1.mtime, Some(1_700_000_000));
+        assert_eq!(
+            calls[0].1.atime,
+            Some(1_700_000_000),
+            "atime must not be zeroed to Unix epoch"
+        );
+
+        assert_eq!(calls[1].0, "/b");
+        assert_eq!(calls[1].1.mtime, Some(u32::MAX));
+        assert_eq!(calls[1].1.atime, Some(u32::MAX));
+
+        assert_eq!(calls[2].0, "/c");
+        assert_eq!(calls[2].1.permissions, Some(0o600));
+        assert_eq!(calls[2].1.mtime, None);
+        assert_eq!(calls[2].1.atime, None);
+
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bug #10: `RusshTransport::open_exec` falls back to a dedicated
+    /// exec-only SSH connection when a `MaxSessions=1` server rejects a second
+    /// session channel while SFTP occupies slot #1, keeping SFTP alive.
+    #[tokio::test]
+    async fn bug10_open_exec_falls_back_on_max_sessions_1() {
+        let (port, key, dir, recorded) =
+            loop_setup_ext(one("s", Seq::EofThenStatus(0)), Some(1)).await;
+        let t = connect_loop(port, key, dir.clone()).await;
+
+        // First exec hits ChannelOpenFailure on primary connection -> falls
+        // back to dedicated exec-only SSH connection and succeeds.
+        let mut ch1 = t
+            .open_exec("s")
+            .await
+            .expect("open_exec must succeed on MaxSessions=1 via dedicated SSH fallback");
+        assert_eq!(drain(ch1.as_mut()).await, b"out");
+        assert_eq!(ch1.wait_exit(Duration::from_secs(5)).await, Some(0));
+        drop(ch1);
+
+        // Second exec reuses the single_session fast-path and succeeds too.
+        let mut ch2 = t
+            .open_exec("s")
+            .await
+            .expect("second open_exec on MaxSessions=1 must also succeed");
+        assert_eq!(drain(ch2.as_mut()).await, b"out");
+        assert_eq!(ch2.wait_exit(Duration::from_secs(5)).await, Some(0));
+        drop(ch2);
+
+        // Primary SFTP channel stayed alive throughout.
+        t.set_attrs("/still-alive", Some(0o644), None)
+            .await
+            .expect("primary SFTP session remains usable after exec fallback");
+        assert_eq!(recorded.setstats.lock().unwrap().len(), 1);
+
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bug #9: Tailscale SSH check-mode URLs and tailnet policy refusal banners
+    /// override generic fallback auth / RSA errors instead of being lost.
+    #[tokio::test]
+    async fn bug9_banner_refusal_overrides_auth_fallback_and_rsa_error() {
+        use crate::browser::fake::{temp_root, FakeConfig, FakeServer};
+
+        let key_dir = temp_root("bug9-rsa");
+        let rsa_path = key_dir.join("id_rsa");
+        std::fs::write(&rsa_path, tests::OPENSSH_FORMAT_RSA_TEST_KEY).unwrap();
+
+        // 1. Check-mode URL banner must win even with an RSA key file present.
+        let mut cfg = FakeConfig::tailscale(temp_root("bug9-check"));
+        cfg.reject_all_auth = true;
+        cfg.auth_banner = Some(
+            "To authenticate, visit https://login.tailscale.com/a/check-xyz (check mode)".into(),
+        );
+        let srv = FakeServer::start(cfg).await;
+        let trust = temp_root("bug9-trust-1");
+        let err = srv
+            .try_connect(&trust, "alice", std::slice::from_ref(&rsa_path), vec![])
+            .await
+            .expect_err("check-mode banner must fail auth");
+        assert_eq!(err.kind, ErrorKind::Auth, "{err:?}");
+        assert!(
+            err.message
+                .contains("https://login.tailscale.com/a/check-xyz"),
+            "check-mode URL must surface in error message: {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&trust);
+
+        // 2. Tailnet policy refusal banner must surface verbatim.
+        let mut cfg2 = FakeConfig::tailscale(temp_root("bug9-policy"));
+        cfg2.reject_all_auth = true;
+        cfg2.auth_banner = Some("tailnet policy does not permit ssh access".into());
+        let srv2 = FakeServer::start(cfg2).await;
+        let trust2 = temp_root("bug9-trust-2");
+        let err2 = srv2
+            .try_connect(&trust2, "alice", &[rsa_path], vec![])
+            .await
+            .expect_err("policy refusal banner must fail auth");
+        assert_eq!(err2.kind, ErrorKind::Auth, "{err2:?}");
+        assert!(
+            err2.message.contains("tailnet policy does not permit"),
+            "policy refusal must surface in error message: {err2:?}"
+        );
+        let _ = std::fs::remove_dir_all(&trust2);
+        let _ = std::fs::remove_dir_all(&key_dir);
+    }
+
+    /// Bug #33: an unused `id_rsa` alongside a tried Ed25519 key or ssh-agent
+    /// identity must classify as `ErrorKind::Auth` (keeping "Change user"
+    /// visible), while RSA-only credentials still report `ErrorKind::Unsupported`.
+    #[tokio::test]
+    async fn bug33_unused_rsa_key_with_tried_key_returns_auth_not_unsupported() {
+        use crate::browser::fake::{temp_root, write_temp_key, FakeConfig, FakeServer};
+
+        // Pure decision coverage (immune to ambient SSH_AUTH_SOCK).
+        let rsa_only = classify_exhausted_auth("u", "h", false, false, &["id_rsa".into()]);
+        assert_eq!(rsa_only.kind, ErrorKind::Unsupported);
+        let ed_and_rsa = classify_exhausted_auth("u", "h", true, false, &["id_rsa".into()]);
+        assert_eq!(ed_and_rsa.kind, ErrorKind::Auth);
+        let agent_and_rsa = classify_exhausted_auth("u", "h", false, true, &["id_rsa".into()]);
+        assert_eq!(agent_and_rsa.kind, ErrorKind::Auth);
+
+        // End-to-end against OpenSSH FakeServer rejecting all auth with both
+        // an explicit Ed25519 fixture key and an unused RSA key file.
+        let mut cfg = FakeConfig::openssh(temp_root("bug33-ossh"));
+        cfg.reject_all_auth = true;
+        let srv = FakeServer::start(cfg).await;
+        let trust = temp_root("bug33-trust");
+        let (ed_key, _ed_guard) = write_temp_key("bug33-ed");
+        let rsa_dir = temp_root("bug33-rsa-dir");
+        let rsa_key = rsa_dir.join("id_rsa");
+        std::fs::write(&rsa_key, tests::OPENSSH_FORMAT_RSA_TEST_KEY).unwrap();
+
+        let err = srv
+            .try_connect(&trust, "wronguser", &[ed_key, rsa_key], vec![])
+            .await
+            .expect_err("rejected auth must fail");
+        assert_eq!(
+            err.kind,
+            ErrorKind::Auth,
+            "tried Ed25519 + unused RSA must classify as Auth so Change user stays visible: {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&trust);
+        let _ = std::fs::remove_dir_all(&rsa_dir);
     }
 }

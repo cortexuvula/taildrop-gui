@@ -22,10 +22,11 @@ fn has_bad_char(name: &str) -> bool {
 }
 
 /// Reserved device names. `CON`, `PRN`, `AUX`, `NUL`, and `COM1..COM9` /
-/// `LPT1..LPT9` — matched on the part before the first dot, case-insensitive
-/// (so `con`, `CON.txt`, `Com1.log` are all refused).
+/// `LPT1..LPT9` — matched on the part before the first dot (after stripping
+/// trailing spaces, which Win32 ignores before `.`), case-insensitive
+/// (so `con`, `CON.txt`, `CON .txt`, `Com1.log` are all refused).
 fn is_reserved_stem(stem: &str) -> bool {
-    let up = stem.to_ascii_uppercase();
+    let up = stem.trim_end_matches(' ').to_ascii_uppercase();
     match up.as_str() {
         "CON" | "PRN" | "AUX" | "NUL" => true,
         _ => {
@@ -67,7 +68,7 @@ pub fn windows_name_problem(name: &str) -> Option<&'static str> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Some("Windows doesn't allow names that end with a dot or a space");
     }
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     if is_reserved_stem(stem) {
         return Some("Windows reserves that device name");
     }
@@ -186,5 +187,28 @@ mod tests {
     #[test]
     fn refuses_empty() {
         assert!(windows_name_problem("").is_some());
+    }
+
+    #[test]
+    fn bug32_refuses_reserved_device_names_with_space_before_dot() {
+        for n in [
+            "CON .txt",
+            "CON  .log",
+            "con .tar.gz",
+            "NUL .dat",
+            "PRN   .pdf",
+            "AUX .x",
+            "COM1 .txt",
+            "lpt9 .log",
+        ] {
+            assert!(
+                windows_name_problem(n).is_some(),
+                "should refuse reserved device name with trailing space before dot: {n:?}"
+            );
+        }
+        // Non-reserved stems with space before dot remain allowed.
+        for n in ["CON A.txt", "CONSOLE .txt", "report .pdf"] {
+            assert_eq!(windows_name_problem(n), None, "should accept {n:?}");
+        }
     }
 }

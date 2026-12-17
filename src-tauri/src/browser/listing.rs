@@ -86,7 +86,11 @@ pub fn list_local(path: &str) -> Result<Listing, BrowserError> {
 /// (`/C:/Users/alice`, `/C:/`) so `paths.ts` Up/parent/join navigation works
 /// identically for local and remote Windows panes (Audit Bug #9).
 pub fn normalize_local_windows_path(raw: &str) -> String {
-    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let trimmed = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    };
     let slashed = trimmed.replace('\\', "/");
     let without_leading = slashed.strip_prefix('/').unwrap_or(&slashed);
     let bytes = without_leading.as_bytes();
@@ -98,7 +102,7 @@ pub fn normalize_local_windows_path(raw: &str) -> String {
         }
         return format!("/{drive}/{rest}");
     }
-    if slashed.is_empty() {
+    if slashed.trim_matches('/').is_empty() {
         "/".to_string()
     } else {
         slashed
@@ -131,27 +135,90 @@ pub fn to_local_os_path(path: &str) -> PathBuf {
     to_local_os_path_for(path, cfg!(windows))
 }
 
+#[cfg(any(windows, test))]
+fn build_windows_drive_listing(
+    drives: impl IntoIterator<Item = (char, i64, u32)>,
+    max_entries: usize,
+    user: String,
+    home: String,
+) -> Listing {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for (letter, mtime, perm) in drives {
+        if entries.len() >= max_entries {
+            truncated = true;
+            break;
+        }
+        entries.push(Entry {
+            name: format!("{letter}:"),
+            kind: EntryKind::Dir,
+            link: false,
+            size: 0,
+            mtime,
+            perm,
+        });
+    }
+    Listing {
+        path: "/".to_string(),
+        entries,
+        skipped: 0,
+        user,
+        home,
+        truncated,
+    }
+}
+
+#[cfg(windows)]
+fn list_windows_drives(max_entries: usize, user: String, home: String) -> Listing {
+    let drives = ('A'..='Z').filter_map(|letter| {
+        let root = format!("{letter}:\\");
+        let meta = std::fs::metadata(&root).ok()?;
+        Some((letter, mtime_of(&meta), perm_of(&meta)))
+    });
+    build_windows_drive_listing(drives, max_entries, user, home)
+}
+
+fn map_local_open_err(requested: &str, e: std::io::Error) -> BrowserError {
+    let kind = match e.kind() {
+        std::io::ErrorKind::NotFound => crate::browser::ErrorKind::Notfound,
+        std::io::ErrorKind::PermissionDenied => crate::browser::ErrorKind::Denied,
+        _ => crate::browser::ErrorKind::Other,
+    };
+    BrowserError::new(kind, format!("Can't open {requested}: {e}"))
+}
+
 fn list_local_with_cap(path: &str, max_entries: usize) -> Result<Listing, BrowserError> {
     let home = local_home();
     let expanded = expand_home(path, &home);
-    let resolved = if cfg!(windows) {
+    let requested = if cfg!(windows) {
         normalize_local_windows_path(&expanded)
     } else {
         expanded
     };
-    let dir = to_local_os_path(&resolved);
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_default();
 
-    let rd = std::fs::read_dir(&dir).map_err(|e| {
-        let kind = match e.kind() {
-            std::io::ErrorKind::NotFound => crate::browser::ErrorKind::Notfound,
-            std::io::ErrorKind::PermissionDenied => crate::browser::ErrorKind::Denied,
-            _ => crate::browser::ErrorKind::Other,
-        };
-        BrowserError::new(kind, format!("Can't open {}: {e}", resolved))
-    })?;
+    // Bug #29: On Windows, `"/"` is the virtual root listing existing logical
+    // drive roots (`C:`, `D:`, ...) so going Up from `/C:/` or `/D:/` never
+    // drops drive letters or jumps onto the process CWD drive.
+    #[cfg(windows)]
+    if requested == "/" {
+        return Ok(list_windows_drives(max_entries, user, home));
+    }
+
+    let dir = to_local_os_path(&requested);
+    // Bug #30: Canonicalize real directories before building `Listing.path` so
+    // `..`, `.`, relative paths, and parent symlinks collapse to the true
+    // absolute folder (matching `list_remote`'s `realpath` behavior).
+    let canon_dir = std::fs::canonicalize(&dir).map_err(|e| map_local_open_err(&requested, e))?;
+    let resolved = if cfg!(windows) {
+        normalize_local_windows_path(&canon_dir.to_string_lossy())
+    } else {
+        canon_dir.to_string_lossy().to_string()
+    };
+
+    let rd = std::fs::read_dir(&canon_dir).map_err(|e| map_local_open_err(&resolved, e))?;
 
     let mut entries = Vec::new();
     let mut skipped = 0u32;
@@ -545,6 +612,103 @@ mod tests {
             assert!(dangling.link);
             assert_eq!(dangling.kind, EntryKind::File);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bug #29: Windows `"/"` virtual listing enumerates logical drive roots
+    /// (`C:`, `D:`, ...) as directory entries with `Listing.path = "/"`, and
+    /// `to_local_os_path_for` + `normalize_local_windows_path` round-trip drive
+    /// roots cleanly.
+    #[test]
+    fn bug29_windows_virtual_drive_root_listing_and_roundtrip() {
+        let listing = build_windows_drive_listing(
+            [('C', 100, 0o755), ('D', 200, 0o755)],
+            10,
+            "alice".into(),
+            "/C:/Users/alice".into(),
+        );
+        assert_eq!(listing.path, "/");
+        assert!(!listing.truncated);
+        assert_eq!(listing.skipped, 0);
+        assert_eq!(listing.entries.len(), 2);
+        assert_eq!(listing.entries[0].name, "C:");
+        assert_eq!(listing.entries[0].kind, EntryKind::Dir);
+        assert_eq!(listing.entries[1].name, "D:");
+        assert_eq!(listing.entries[1].kind, EntryKind::Dir);
+
+        let capped = build_windows_drive_listing(
+            [('C', 0, 0o755), ('D', 0, 0o755)],
+            1,
+            "alice".into(),
+            "/C:/Users/alice".into(),
+        );
+        assert_eq!(capped.entries.len(), 1);
+        assert!(capped.truncated);
+
+        assert_eq!(normalize_local_windows_path("/"), "/");
+        assert_eq!(normalize_local_windows_path(r"\"), "/");
+        assert_eq!(normalize_local_windows_path("//"), "/");
+        assert_eq!(normalize_local_windows_path(r"\\?\C:\"), "/C:/");
+        assert_eq!(
+            normalize_local_windows_path(r"\\?\UNC\server\share\dir"),
+            "//server/share/dir"
+        );
+        assert_eq!(to_local_os_path_for("/C:", true), PathBuf::from(r"C:\"));
+        assert_eq!(to_local_os_path_for("/C:/", true), PathBuf::from(r"C:\"));
+
+        #[cfg(windows)]
+        {
+            let real = list_local("/").expect("Windows list_local(\"/\") lists drives");
+            assert_eq!(real.path, "/");
+            assert!(
+                !real.entries.is_empty(),
+                "Windows host must report at least one logical drive"
+            );
+            assert!(real
+                .entries
+                .iter()
+                .all(|e| e.kind == EntryKind::Dir && e.name.len() == 2 && e.name.ends_with(':')));
+        }
+    }
+
+    /// Bug #30: `list_local` canonicalizes `..` and relative paths so
+    /// `Listing.path` never retains uncanonicalized traversal segments.
+    #[test]
+    fn bug30_local_listing_canonicalizes_dotdot_and_relative_paths() {
+        let dir = tempdir("bug30-canon");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("marker.txt"), b"ok").unwrap();
+
+        let expected = std::fs::canonicalize(&dir).unwrap();
+        let expected_str = if cfg!(windows) {
+            normalize_local_windows_path(&expected.to_string_lossy())
+        } else {
+            expected.to_string_lossy().to_string()
+        };
+
+        let dotdot = format!("{}/..", sub.to_string_lossy());
+        let listing = list_local(&dotdot).expect("dotdot local listing succeeds");
+        assert_eq!(listing.path, expected_str);
+        assert!(
+            !listing.path.split('/').any(|s| s == "." || s == ".."),
+            "canonical Listing.path must not contain `.` or `..`: {}",
+            listing.path
+        );
+        assert!(listing.entries.iter().any(|e| e.name == "marker.txt"));
+
+        let rel = list_local(".").expect("relative `.` listing succeeds");
+        assert!(
+            rel.path.starts_with('/'),
+            "relative `.` must canonicalize to an absolute browser path: {}",
+            rel.path
+        );
+        assert!(
+            !rel.path.split('/').any(|s| s == "." || s == ".."),
+            "relative `.` must not retain dot segments: {}",
+            rel.path
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

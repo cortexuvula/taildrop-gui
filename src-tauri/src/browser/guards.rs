@@ -27,12 +27,29 @@ pub fn control_char_problem(s: &str) -> Option<&'static str> {
 
 /// Comparable form of a path for guard decisions. Windows paths are
 /// case-insensitive, accept either slash, and may be written `/C:/x` or
-/// `C:/x` — normalize all three so a guard can't be dodged by respelling.
+/// `C:/x` — normalize all three and collapse consecutive slashes so a guard
+/// can't be dodged by respelling (e.g. `/home//alice`, `//C:/`, `/a//docs`).
 /// Faithful port of guard_key.
 pub fn guard_key(path: &str, windows: bool) -> String {
     let mut p = path.to_string();
     if windows {
         p = p.replace('\\', "/");
+    }
+    let mut collapsed = String::with_capacity(p.len());
+    let mut prev_slash = false;
+    for ch in p.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    let mut p = collapsed;
+    if windows {
         if is_drive_qualified(&p) {
             p = format!("/{p}");
         }
@@ -55,9 +72,23 @@ fn is_drive_qualified(p: &str) -> bool {
 
 /// True for a bare drive root after normalization (`/c:`), matching the
 /// plugin's `^/[a-z]:$` (case-insensitive).
-fn is_windows_drive_root(norm: &str) -> bool {
+pub(crate) fn is_windows_drive_root(norm: &str) -> bool {
     let b = norm.as_bytes();
     b.len() == 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':'
+}
+
+/// True when `path` contains an empty interior or leading duplicate segment
+/// (e.g. `//C:/`, `/home//alice`, `C:\\\\Users`). Trailing slashes are ignored
+/// here because callers trim them before acting.
+fn has_empty_interior_segment(path: &str, windows: bool) -> bool {
+    let normalized = if windows {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let trimmed = normalized.trim_end_matches('/');
+    let rest = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    rest.split('/').any(|seg| seg.is_empty())
 }
 
 /// Refuse anything but a plain absolute path that is not a root, a drive, a
@@ -85,6 +116,7 @@ pub fn guard_delete_problem(path: &str, homes: &[&str], windows: bool) -> Option
     }
     let norm = guard_key(path, windows);
     let bad = !norm.starts_with('/')
+        || has_empty_interior_segment(path, windows)
         || norm.split('/').any(|seg| seg == "." || seg == "..")
         || norm == "/"
         || is_windows_drive_root(&norm)
@@ -521,6 +553,51 @@ mod tests {
         assert_eq!(
             exists_message(&many, "/dst", false),
             "a, b, c… already exist in /dst"
+        );
+    }
+
+    // ---- Bug #31: consecutive slash collapse + empty interior segments ----
+    #[test]
+    fn bug31_guard_key_collapses_consecutive_slashes() {
+        assert_eq!(guard_key("/home//alice", false), "/home/alice");
+        assert_eq!(guard_key("/home///alice///", false), "/home/alice");
+        assert_eq!(guard_key("///", false), "/");
+        assert_eq!(guard_key("//C:/", true), "/c:");
+        assert_eq!(guard_key("C:\\\\Users\\\\Alice", true), "/c:/users/alice");
+        assert_eq!(guard_key("/a//docs", false), "/a/docs");
+    }
+
+    #[test]
+    fn bug31_delete_and_copy_guards_refuse_double_slash_bypass() {
+        let posix_homes = ["/home/alice"];
+        assert!(guard_delete_problem("/home//alice", &posix_homes, false).is_some());
+        assert!(guard_delete_problem("//home/alice", &posix_homes, false).is_some());
+        assert!(guard_delete_problem("/home/alice//sub", &posix_homes, false).is_some());
+        assert!(guard_delete_problem("//home", &posix_homes, false).is_some());
+        // Trailing slash on a valid descendant stays allowed (callers trim it).
+        assert_eq!(
+            guard_delete_problem("/home/alice/docs/", &posix_homes, false),
+            None
+        );
+
+        let win_homes = ["C:\\Users\\alice"];
+        assert!(guard_delete_problem("//C:/", &win_homes, true).is_some());
+        assert!(guard_delete_problem("//C:/Users/alice", &win_homes, true).is_some());
+        assert!(guard_delete_problem("/C://Users/alice", &win_homes, true).is_some());
+        assert!(guard_delete_problem("C:\\\\Users\\\\alice\\\\sub", &win_homes, true).is_some());
+
+        // Copy-into-itself cannot be dodged with duplicate slashes.
+        assert!(
+            copy_precondition_problem("h", "h", "/a", "/a//docs", &s(&["docs"]), false).is_some()
+        );
+        assert!(
+            copy_precondition_problem("h", "h", "//a", "/a/docs/sub", &s(&["docs"]), false)
+                .is_some()
+        );
+        assert!(copy_precondition_problem("h", "h", "/a", "/a//", &s(&["docs"]), false).is_some());
+        assert!(
+            copy_precondition_problem("h", "h", "C:\\\\a", "c:/a//DOCS", &s(&["docs"]), true)
+                .is_some()
         );
     }
 }

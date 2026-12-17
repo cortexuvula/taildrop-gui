@@ -169,6 +169,9 @@ pub struct FakeConfig {
     pub infinite_dup_readdir: bool,
     /// Audit Bug #14: inject N duplicate entries on a finite directory listing.
     pub dup_readdir_count: usize,
+    /// Bug #9: optional SSH_MSG_USERAUTH_BANNER sent before auth finishes
+    /// (exercises Tailscale SSH check-mode URL & policy refusal overrides).
+    pub auth_banner: Option<String>,
 }
 
 impl FakeConfig {
@@ -198,6 +201,7 @@ impl FakeConfig {
             max_sessions: None,
             infinite_dup_readdir: false,
             dup_readdir_count: 0,
+            auth_banner: None,
         }
     }
     /// macOS/Windows OpenSSH-like defaults (M0: refused replacing renames).
@@ -226,6 +230,7 @@ impl FakeConfig {
             max_sessions: None,
             infinite_dup_readdir: false,
             dup_readdir_count: 0,
+            auth_banner: None,
         }
     }
 }
@@ -401,6 +406,10 @@ struct FakeSession {
 
 impl russh::server::Handler for FakeSession {
     type Error = russh::Error;
+
+    async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
+        Ok(self.cfg.auth_banner.clone())
+    }
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
         Ok(if self.cfg.accept_none_auth && !self.cfg.reject_all_auth {
@@ -1106,13 +1115,16 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn symlink(
         &mut self,
         id: u32,
-        linkpath: String,
-        targetpath: String,
+        // Bug #1: OpenSSH PROTOCOL §4.1 & Tailscale SSH (pkg/sftp) send
+        // `(targetpath, linkpath)` on the wire (reversed relative to the SFTP
+        // v3 draft slot names in russh-sftp).
+        wire_target: String,
+        wire_link: String,
     ) -> Result<Status, Self::Error> {
-        let link = self.resolve(&linkpath);
+        let link = self.resolve(&wire_link);
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&targetpath, &link).map_err(map_io)?;
+            std::os::unix::fs::symlink(&wire_target, &link).map_err(map_io)?;
         }
         #[cfg(windows)]
         {
@@ -1122,7 +1134,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             // when it fails the error travels back and the copy engine treats
             // it as "destination can't hold links" (skip+count) — honest.
             use std::os::windows::fs::{symlink_dir, symlink_file};
-            let target = Path::new(&targetpath);
+            let target = Path::new(&wire_target);
             let resolved = if target.is_absolute() {
                 target.to_path_buf()
             } else {
@@ -1132,9 +1144,9 @@ impl russh_sftp::server::Handler for SftpHandler {
                     .join(target)
             };
             let r = if resolved.is_dir() {
-                symlink_dir(&targetpath, &link)
+                symlink_dir(&wire_target, &link)
             } else {
-                symlink_file(&targetpath, &link)
+                symlink_file(&wire_target, &link)
             };
             r.map_err(map_io)?;
         }
@@ -4732,5 +4744,42 @@ mod tests {
             Box::new(t).close().await.unwrap();
             let _ = std::fs::remove_dir_all(&trust);
         }
+    }
+
+    /// Bug #1: end-to-end OpenSSH `FakeServer` symlink test using an explicit
+    /// fixture key (`write_temp_key`) so keyless CI runners pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug1_fake_server_symlink_creates_link_at_path_pointing_to_target() {
+        let root = temp_root("bug1-symlink");
+        let srv = FakeServer::start(FakeConfig::openssh(root)).await;
+        let trust = temp_root("bug1-symlink-trust");
+        let (key, _guard) = write_temp_key("bug1-symlink");
+        let t = srv.connect_as(&trust, "fakeuser", &[key]).await;
+
+        t.symlink("target-file.txt", "/created-link")
+            .await
+            .expect("symlink succeeds");
+
+        let created = srv.root.join("created-link");
+        assert!(
+            std::fs::symlink_metadata(&created)
+                .expect("link created at path")
+                .file_type()
+                .is_symlink(),
+            "symlink must be created at `path`"
+        );
+        assert_eq!(
+            std::fs::read_link(&created).unwrap(),
+            PathBuf::from("target-file.txt"),
+            "symlink must point to `target`"
+        );
+        assert!(
+            !srv.root.join("target-file.txt").exists(),
+            "symlink must NOT be created at `target`"
+        );
+
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust);
     }
 }
