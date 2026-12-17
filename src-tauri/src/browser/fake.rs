@@ -4688,16 +4688,22 @@ mod tests {
             std::fs::write(root.join("old.txt"), b"old-data").unwrap();
             std::fs::write(root.join("new.txt"), b"keep-data").unwrap();
             let mut cfg = if is_openssh {
-                let mut c = FakeConfig::openssh(root);
-                c.accept_none_auth = true;
-                c
+                FakeConfig::openssh(root)
             } else {
                 FakeConfig::tailscale(root)
             };
             cfg.max_sessions = None;
             let srv = FakeServer::start(cfg).await;
             let trust = temp_root(&format!("u2-bug5-trust-{label}"));
-            let t = srv.connect(&trust).await;
+            let _key_guard;
+            let t = if is_openssh {
+                let (key, guard) = write_temp_key("u2-bug5-openssh");
+                _key_guard = Some(guard);
+                srv.connect_as(&trust, "fakeuser", &[key]).await
+            } else {
+                _key_guard = None;
+                srv.connect(&trust).await
+            };
             let caps = crate::browser::agent::AgentCapCache::new();
             let err = crate::browser::commands::rename_posix_remote(
                 &caps,

@@ -1610,6 +1610,7 @@ fn validate_received_length(advertised: u64, written: u64) -> Result<(), String>
 ///
 /// Wired into the Linux socket download path; also compiled and unit-tested
 /// on macOS so the framing logic is exercised on every Unix CI target.
+#[cfg(unix)]
 #[cfg_attr(not(test), allow(dead_code))]
 async fn read_http_download_async<R, W>(reader: &mut R, writer: &mut W) -> Result<(), String>
 where
@@ -2485,7 +2486,7 @@ where
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 async fn receive_http_stream_durable_async<R, F, Fut>(
     dir_path: &std::path::Path,
