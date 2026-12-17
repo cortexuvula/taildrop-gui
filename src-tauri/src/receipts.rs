@@ -1031,18 +1031,16 @@ fn saved_parent_matches_dir(saved_path: &str, save_dir: &std::path::Path) -> boo
 /// Verify that `meta` (from `symlink_metadata`) represents a real, non-symlink
 /// directory owned by the current effective UID on Unix.
 pub(crate) fn is_trusted_staging_dir_meta(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
-    }
+    let real_dir = !meta.file_type().is_symlink() && meta.is_dir();
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let my_uid = unsafe { libc::geteuid() };
-        if meta.uid() != my_uid {
-            return false;
-        }
+        real_dir && meta.uid() == unsafe { libc::geteuid() }
     }
-    true
+    #[cfg(not(unix))]
+    {
+        real_dir
+    }
 }
 
 pub fn scan_staging_dirs() -> Vec<StagingDir> {
