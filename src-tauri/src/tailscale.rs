@@ -499,14 +499,16 @@ fn accept_file_inner_with_id(
     retain_staging_for_salvage: bool,
     receive_id: Option<&str>,
 ) -> Result<String, String> {
-    accept_file_inner_cancellable(
+    accept_file_inner_cancellable_with_landing(
         name,
         save_dir,
         run_get,
         retain_staging_for_salvage,
         receive_id,
         None,
+        None,
     )
+    .map_err(|e| e.message)
 }
 
 #[allow(dead_code)] // Only used on macOS/Windows & tests
@@ -518,12 +520,13 @@ fn accept_file_inner_cancellable(
     receive_id: Option<&str>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, String> {
-    accept_file_inner_cancellable_structured(
+    accept_file_inner_cancellable_with_landing(
         name,
         save_dir,
         run_get,
         retain_staging_for_salvage,
         receive_id,
+        None,
         cancel,
     )
     .map_err(|e| e.message)
@@ -534,8 +537,29 @@ fn accept_file_inner_cancellable_structured(
     name: &str,
     save_dir: &str,
     run_get: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    retain_staging_for_salvage: bool,
+    receive_id: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String, AcceptError> {
+    accept_file_inner_cancellable_with_landing(
+        name,
+        save_dir,
+        run_get,
+        retain_staging_for_salvage,
+        receive_id,
+        None,
+        cancel,
+    )
+}
+
+#[allow(dead_code)] // Only used on macOS/Windows & tests
+fn accept_file_inner_cancellable_with_landing(
+    name: &str,
+    save_dir: &str,
+    run_get: impl FnOnce(&std::path::Path) -> Result<(), String>,
     _retain_staging_for_salvage: bool,
     receive_id: Option<&str>,
+    landing_id: Option<&str>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, AcceptError> {
     // Sanitize filename to prevent path traversal
@@ -572,6 +596,7 @@ fn accept_file_inner_cancellable_structured(
     // publish it as a recovery group. Dropped on every return path.
     let _active = ActiveStagingGuard::new(&staging);
 
+    let mut pre_drain_arrivals = crate::receipts::ReceiptStore::snapshot_active_inbox_arrivals();
     let result = (|| -> Result<String, AcceptError> {
         if let Err(e) = run_get(&staging) {
             match staging_is_known_empty(&staging) {
@@ -628,23 +653,48 @@ fn accept_file_inner_cancellable_structured(
             match move_file_into_dir_cancellable(&path, save_dir_path, &file_name, cancel) {
                 Ok(dest) => {
                     if file_name == safe_name {
-                        crate::receipts::ReceiptStore::record_saved_with_receive_id(
+                        let resolved_lid = crate::receipts::ReceiptStore::take_active_inbox_arrival(
+                            &file_name, size, landing_id,
+                        );
+                        if let Some(ref lid) = resolved_lid {
+                            pre_drain_arrivals.retain(|a| &a.arrival_id != lid);
+                        }
+                        crate::receipts::ReceiptStore::record_saved_with_landing(
                             &file_name,
                             &dest.to_string_lossy(),
                             size,
                             None,
                             receive_id.map(str::to_string),
+                            resolved_lid,
                         );
                         requested_path = Some(dest);
                     } else {
-                        // Oracle P1: assign an explicit collateral landing_id
-                        // so a queued accept for this file resolves its actual
-                        // collision-renamed path instead of falling back to
-                        // any preexisting `save_dir/name`.
-                        crate::receipts::ReceiptStore::record_collateral_landing(
+                        // Oracle R2 P1: correlate collateral landings strictly
+                        // with the active inbox arrival identity assigned at
+                        // discovery (falling back to the pre-drain snapshot if
+                        // a concurrent empty poll ran mid-drain, never
+                        // oldest/newest filename heuristics).
+                        let collateral_lid =
+                            crate::receipts::ReceiptStore::take_active_inbox_arrival(
+                                &file_name, size, None,
+                            )
+                            .or_else(|| {
+                                let pos = pre_drain_arrivals.iter().position(|a| {
+                                    a.filename == file_name
+                                        && a.size == size
+                                        && !crate::receipts::ReceiptStore::has_saved_landing_id(
+                                            &a.arrival_id,
+                                        )
+                                })?;
+                                Some(pre_drain_arrivals.remove(pos).arrival_id)
+                            });
+                        crate::receipts::ReceiptStore::record_saved_with_landing(
                             &file_name,
                             &dest.to_string_lossy(),
                             size,
+                            None,
+                            None,
+                            collateral_lid,
                         );
                         moved_names.push(file_name);
                     }
@@ -670,16 +720,13 @@ fn accept_file_inner_cancellable_structured(
             return Ok(dest.to_string_lossy().to_string());
         }
 
-        // Oracle P1: when the CLI inbox drain returned empty, resolve ONLY an
-        // explicitly tracked one-shot collateral landing (preserving its real
-        // collision-renamed path), and reject an empty uncorrelated drain
-        // instead of manufacturing success from an unrelated `save_dir/name`.
-        if let Some(collateral_path) = crate::receipts::ReceiptStore::claim_pending_collateral(
-            safe_name,
-            save_dir_path,
-            receive_id,
-        ) {
-            return Ok(collateral_path);
+        // Oracle R2 P1: when the CLI inbox drain returned empty, resolve ONLY
+        // a caller-correlated recorded landing (matching `receive_id` or
+        // caller-supplied `landing_id`); fail closed otherwise.
+        if let Some(recorded) =
+            acknowledge_already_received(safe_name, save_dir, receive_id, landing_id)
+        {
+            return Ok(recorded);
         }
 
         let suffix = if moved_names.is_empty() {
@@ -2920,12 +2967,18 @@ mod platform {
                             e
                         );
                     }
-                    crate::receipts::ReceiptStore::record_saved_with_receive_id(
+                    let resolved_lid = crate::receipts::ReceiptStore::take_active_inbox_arrival(
+                        safe_name,
+                        verified_bytes,
+                        landing_id.as_deref(),
+                    );
+                    crate::receipts::ReceiptStore::record_saved_with_landing(
                         safe_name,
                         &save_path.to_string_lossy(),
                         verified_bytes,
                         None,
                         receive_id,
+                        resolved_lid,
                     );
                     Ok(save_path.to_string_lossy().to_string())
                 }
@@ -2946,7 +2999,7 @@ mod platform {
                         "macOS: socket unavailable ({}), falling back to CLI",
                         socket_err
                     );
-                    super::accept_file_inner_cancellable_structured(
+                    super::accept_file_inner_cancellable_with_landing(
                         &name,
                         &save_dir,
                         |staging| {
@@ -2969,6 +3022,7 @@ mod platform {
                         },
                         false,
                         receive_id.as_deref(),
+                        landing_id.as_deref(),
                         Some(&cancel_worker),
                     )
                     .map_err(|e| {
@@ -3322,7 +3376,7 @@ mod platform {
             ) {
                 return Ok(recorded);
             }
-            super::accept_file_inner_cancellable_structured(
+            super::accept_file_inner_cancellable_with_landing(
                 &name,
                 &save_dir,
                 |staging| {
@@ -3342,6 +3396,7 @@ mod platform {
                 },
                 false,
                 receive_id.as_deref(),
+                landing_id.as_deref(),
                 Some(&cancel),
             )
             .map_err(|e| {
@@ -3494,17 +3549,24 @@ pub async fn send_file_to_peer(
     platform::send_file(peer_id, peer_name, file_path).await
 }
 
-pub async fn fetch_incoming_files(save_dir: &str) -> Result<Vec<IncomingFile>, String> {
-    let body = platform::get_incoming_files(save_dir).await?;
+/// Parse raw incoming-file JSON from daemon LocalAPI or CLI fallback and
+/// assign stable per-arrival `landing_id`s to live daemon entries (Oracle R2 P1).
+pub(crate) fn parse_and_correlate_incoming_files(body: &[u8]) -> Result<Vec<IncomingFile>, String> {
     // The Tailscale daemon returns `null` (not `[]`) when no files are pending.
     // Handle that gracefully instead of failing the parse.
-    let body_str = String::from_utf8_lossy(&body);
-    if body_str.trim() == "null" || body_str.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let files: Vec<IncomingFile> =
-        serde_json::from_slice(&body).map_err(|e| format!("Failed to parse files: {}", e))?;
+    let body_str = String::from_utf8_lossy(body);
+    let mut files: Vec<IncomingFile> = if body_str.trim() == "null" || body_str.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_slice(body).map_err(|e| format!("Failed to parse files: {}", e))?
+    };
+    crate::receipts::ReceiptStore::reconcile_inbox_arrivals(&mut files);
     Ok(files)
+}
+
+pub async fn fetch_incoming_files(save_dir: &str) -> Result<Vec<IncomingFile>, String> {
+    let body = platform::get_incoming_files(save_dir).await?;
+    parse_and_correlate_incoming_files(&body)
 }
 
 #[allow(dead_code)] // kept for legacy callers/tests
@@ -3965,12 +4027,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Oracle P1 regression: on Windows/CLI accept, draining A.txt and B.txt
-    /// while save_dir already holds an unrelated B.txt lands the new B as
-    /// `B (1).txt` with an explicit collateral identity. The queued accept of
-    /// B resolves `B (1).txt` ("new B"), binds `receive_id` for idempotent
-    /// retries, rejects subsequent uncorrelated empty drains, and still drains
-    /// a fresh same-name daemon arrival when present.
+    /// Oracle R1 & R2 P1 regression:
+    /// 1. Pre-existing unrelated `B.txt` + batch `A+B1`: accepting `A` lands
+    ///    `B1` as `B (1).txt` with `B1`'s discovery `arrival_id`; queued accept
+    ///    of `B1` resolves `B (1).txt` (not preexisting `B.txt`), binds
+    ///    `receive_id` for idempotent retry, and rejects uncorrelated empty drains.
+    /// 2. Successive collateral batches (`A+B1` left unacknowledged -> empty
+    ///    listing -> `C+B2` with same name `B.txt`, including same byte size):
+    ///    accepting `C` lands `B2` with `B2`'s fresh `arrival_id`, and queued
+    ///    accept of `B2` resolves `B2` (NEVER stale `B1`), while uncorrelated
+    ///    empty drains fail closed.
     #[test]
     fn oracle_p1_collateral_collision_resolves_new_landing_and_rejects_uncorrelated_empty_drain() {
         let _iso = super::staging_guard::StagingRootGuard::new("oracle_p1_collateral");
@@ -3984,14 +4050,31 @@ mod tests {
         // Pre-existing unrelated B.txt already sits in save_dir.
         std::fs::write(dir.join("B.txt"), "preexisting unrelated B").unwrap();
 
-        // 1. Accepting A.txt drains both A.txt and new B.txt; new B collides
-        //    with preexisting B.txt and lands as `B (1).txt`.
-        let landed_a = accept_file_inner_with_id(
+        // 1. Discovery lists A.txt + B.txt and assigns stable arrival IDs.
+        let batch1 = parse_and_correlate_incoming_files(
+            br#"[{"Name":"A.txt","Size":5},{"Name":"B.txt","Size":5}]"#,
+        )
+        .unwrap();
+        let id_a = batch1[0].landing_id.clone().expect("A arrival id");
+        let id_b = batch1[1].landing_id.clone().expect("B arrival id");
+        // Repeated poll of the unchanged inbox keeps the exact same IDs.
+        let batch1_again = parse_and_correlate_incoming_files(
+            br#"[{"Name":"A.txt","Size":5},{"Name":"B.txt","Size":5}]"#,
+        )
+        .unwrap();
+        assert_eq!(batch1_again[0].landing_id.as_deref(), Some(id_a.as_str()));
+        assert_eq!(batch1_again[1].landing_id.as_deref(), Some(id_b.as_str()));
+
+        // Accepting A.txt drains both A.txt and new B.txt; new B collides with
+        // preexisting B.txt and lands as `B (1).txt` correlated to `id_b`.
+        let landed_a = accept_file_inner_cancellable_with_landing(
             "A.txt",
             dir_str,
             fake_cli_delivering(vec![("A.txt", "new A"), ("B.txt", "new B")]),
             false,
             Some("rid-a"),
+            Some(&id_a),
+            None,
         )
         .unwrap();
         assert_eq!(std::path::PathBuf::from(&landed_a), dir.join("A.txt"));
@@ -4000,17 +4083,10 @@ mod tests {
             "new B"
         );
 
-        // 2. Queued accept for B.txt (receive_id="rid-b", landing_id=None):
-        //    fast path does not match by filename alone, CLI drain is empty,
-        //    and collateral claim resolves `B (1).txt` ("new B") — NOT old `B.txt`.
-        assert!(
-            acknowledge_already_received("B.txt", dir_str, Some("rid-b"), None).is_none(),
-            "fresh accept without landing_id must not skip daemon drain"
-        );
-        let landed_b =
-            accept_file_inner_with_id("B.txt", dir_str, |_| Ok(()), false, Some("rid-b")).expect(
-                "queued accept for collateral B must resolve its collision-renamed landing",
-            );
+        // 2. Queued accept for B.txt carrying `id_b` resolves `B (1).txt` ("new B")
+        //    — NOT preexisting `B.txt` — and binds `rid-b`.
+        let landed_b = acknowledge_already_received("B.txt", dir_str, Some("rid-b"), Some(&id_b))
+            .expect("queued accept carrying B's arrival id must resolve collision-renamed landing");
         assert_eq!(std::path::PathBuf::from(&landed_b), dir.join("B (1).txt"));
         assert_eq!(std::fs::read_to_string(&landed_b).unwrap(), "new B");
 
@@ -4023,35 +4099,127 @@ mod tests {
 
         // 4. Subsequent uncorrelated empty drain MUST be rejected even though
         //    preexisting `B.txt` and `B (1).txt` exist in save_dir.
-        let err = accept_file_inner_with_id("B.txt", dir_str, |_| Ok(()), false, Some("rid-c"))
-            .expect_err(
-                "empty uncorrelated drain must not manufacture success from preexisting B.txt",
-            );
-        assert!(err.contains("B.txt"), "{err}");
-
-        // 5. Fresh same-name daemon arrival while a collateral B is unclaimed
-        //    still drains and lands the fresh bytes first (no filename-only bypass).
-        let _ = accept_file_inner_with_id(
-            "C.txt",
-            dir_str,
-            fake_cli_delivering(vec![("C.txt", "new C"), ("B.txt", "collateral B2")]),
-            false,
-            Some("rid-c2"),
-        )
-        .unwrap();
-        let fresh_b = accept_file_inner_with_id(
+        let err = accept_file_inner_cancellable_with_landing(
             "B.txt",
             dir_str,
-            fake_cli_delivering(vec![("B.txt", "fresh daemon B3")]),
+            |_| Ok(()),
             false,
-            Some("rid-b3"),
+            Some("rid-c"),
+            None,
+            None,
+        )
+        .expect_err("empty uncorrelated drain must not manufacture success from preexisting B.txt");
+        assert!(err.message.contains("B.txt"), "{err:?}");
+
+        // 5. Oracle R2 successive collateral batches:
+        //    Batch A1+B1 (same 6-byte size as later B2) leaves B1 unacknowledged;
+        //    empty listing clears active inbox; Batch C+B2 lands fresh B2; queued
+        //    accept for B2 MUST return fresh B2 and NEVER stale B1.
+        let dir2 = temp_test_dir("oracle_r2_successive_collateral");
+        let dir2_str = dir2.to_str().unwrap();
+        let poll_1 = parse_and_correlate_incoming_files(
+            br#"[{"Name":"A.txt","Size":5},{"Name":"B.txt","Size":6}]"#,
+        )
+        .unwrap();
+        let id_a1 = poll_1[0].landing_id.clone().unwrap();
+        let id_b1 = poll_1[1].landing_id.clone().unwrap();
+        let _ = accept_file_inner_cancellable_with_landing(
+            "A.txt",
+            dir2_str,
+            fake_cli_delivering(vec![("A.txt", "new A"), ("B.txt", "old B1")]),
+            false,
+            Some("rid-a1"),
+            Some(&id_a1),
+            None,
         )
         .unwrap();
         assert_eq!(
-            std::fs::read_to_string(&fresh_b).unwrap(),
-            "fresh daemon B3"
+            std::fs::read_to_string(dir2.join("B.txt")).unwrap(),
+            "old B1"
         );
+
+        // Empty inbox listing clears old arrival identity.
+        assert!(parse_and_correlate_incoming_files(b"null")
+            .unwrap()
+            .is_empty());
+
+        // New batch C + B2 (identical filename `B.txt` and identical 6-byte size!).
+        let poll_2 = parse_and_correlate_incoming_files(
+            br#"[{"Name":"C.txt","Size":5},{"Name":"B.txt","Size":6}]"#,
+        )
+        .unwrap();
+        let id_c = poll_2[0].landing_id.clone().unwrap();
+        let id_b2 = poll_2[1].landing_id.clone().unwrap();
+        assert_ne!(
+            id_b1, id_b2,
+            "fresh arrival after empty listing must get a new id"
+        );
+
+        // Before C drains B2, an empty drain for B2 fails closed (never claims old B1!).
+        let premature = accept_file_inner_cancellable_with_landing(
+            "B.txt",
+            dir2_str,
+            |_| Ok(()),
+            false,
+            Some("rid-b2-premature"),
+            Some(&id_b2),
+            None,
+        )
+        .expect_err("unlanded B2 must fail closed rather than claiming unacknowledged old B1");
+        assert!(premature.message.contains("B.txt"), "{premature:?}");
+
+        // Accept C drains C + B2 while a concurrent empty poll fires mid-drain;
+        // pre-drain snapshot still binds B2 to `id_b2` (never stale `id_b1`).
+        let _ = accept_file_inner_cancellable_with_landing(
+            "C.txt",
+            dir2_str,
+            |staging| {
+                std::fs::write(staging.join("C.txt"), "new C").unwrap();
+                std::fs::write(staging.join("B.txt"), "new B2").unwrap();
+                // Simulate concurrent poll seeing the now-empty daemon inbox mid-drain!
+                assert!(parse_and_correlate_incoming_files(b"[]")
+                    .unwrap()
+                    .is_empty());
+                Ok(())
+            },
+            false,
+            Some("rid-c"),
+            Some(&id_c),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir2.join("B (1).txt")).unwrap(),
+            "new B2"
+        );
+
+        // Queued accept of B2 resolves `B (1).txt` ("new B2") — NEVER `B.txt` ("old B1")!
+        let resolved_b2 =
+            match acknowledge_already_received("B.txt", dir2_str, Some("rid-b2"), Some(&id_b2)) {
+                Some(path) => path,
+                None => accept_file_inner_cancellable_with_landing(
+                    "B.txt",
+                    dir2_str,
+                    |_| Ok(()),
+                    false,
+                    Some("rid-b2"),
+                    Some(&id_b2),
+                    None,
+                )
+                .unwrap(),
+            };
+        assert_eq!(
+            std::path::PathBuf::from(&resolved_b2),
+            dir2.join("B (1).txt")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&resolved_b2).unwrap(),
+            "new B2",
+            "queued B2 must resolve current collateral bytes, never old B1"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]
