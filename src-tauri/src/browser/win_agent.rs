@@ -19,7 +19,15 @@ pub const AGENT_CS: &str = include_str!("../../agents/agent.cs");
 /// Pin of the ACTIVE successor payload (reviewed vendor divergence; the
 /// upstream c95f1b7 bytes are preserved and pinned separately in
 /// agents/agent.upstream-c95f1b7.cs). See agents/THIRD_PARTY.md.
-pub const SOURCE_HASH: &str = "2860afda3011fdf8";
+pub const SOURCE_HASH: &str = "587e0d4d07435643";
+/// Maximum Unix timestamp (seconds) representable in signed Win32 FILETIME
+/// (`mtime * 10_000_000 + 116_444_736_000_000_000 <= i64::MAX`, also ≤ 15 digits
+/// for `agent.cs:Number()`). Audit Bug #62.
+const MAX_WINDOWS_MTIME: i64 = 910_692_730_085;
+
+fn clamp_windows_mtime(mtime: i64) -> i64 {
+    mtime.clamp(0, MAX_WINDOWS_MTIME)
+}
 const INSTALL_WAIT: Duration = Duration::from_secs(180);
 const IO_WAIT: Duration = Duration::from_secs(30);
 const CACHE_TTL: Duration = Duration::from_secs(600);
@@ -513,10 +521,17 @@ pub struct WinAgentSink {
     ch: Box<dyn ExecChannel>,
     agent: WinAgent,
     placed: bool,
+    /// Set once `wait_exit` has returned `Some(_)` so `remove()` does not
+    /// re-wait unnecessarily without conflating early exit with `placed`.
+    exited: bool,
     /// Finding #8: `agent.cs` commits completed files/dirs incrementally
     /// during streaming, so once any `D` or `F` record is transmitted, the
     /// destination may have changed even if a later item fails or cancels.
     mutated: bool,
+    /// Audit Bug #4: true while `write_all` is in flight so mid-frame
+    /// cancellation closes stdin for EOF cleanup instead of injecting `'X'`
+    /// into an incomplete `D`/`F` record or 1-byte file payload.
+    mid_frame: bool,
     stdin_closed: bool,
     paths: HashMap<String, String>,
     records: HashSet<String>,
@@ -583,7 +598,9 @@ impl WinAgentSink {
             ch,
             agent,
             placed: false,
+            exited: false,
             mutated: false,
+            mid_frame: false,
             stdin_closed: false,
             paths: HashMap::new(),
             records: HashSet::new(),
@@ -598,33 +615,44 @@ impl WinAgentSink {
                 if replace { "replace" } else { "keep" },
             ],
         )?;
-        if let Err(e) = sink.write(&input).await {
-            let _ = sink.remove().await;
+        if let Err(mut e) = sink.write(&input).await {
+            // Audit Bug #39: mirror transfer/mod.rs cleanup failure handling —
+            // propagate destination_changed(true) and cleanup detail if remove()
+            // fails or times out.
+            if let Err(cleanup) = sink.remove().await {
+                e.destination_changed = Some(true);
+                if !e.message.contains("cleanup") && !e.message.contains("retained") {
+                    e.message = format!("{} (staging cleanup incomplete: {})", e.message, cleanup);
+                }
+            }
             return Err(e);
         }
         Ok(sink)
     }
-    /// Holistic Finding #6 (Option A): cancel cooperatively on a record
-    /// boundary by sending `X` + closing stdin (or EOF if mid-payload), then
-    /// await bounded helper settlement so `agent.cs` cleans all `temps` before
-    /// returning.
+    /// Holistic Finding #6 (Option A) & Audit Bug #4: cancel cooperatively on
+    /// a clean record boundary (`!mid_frame && remaining.is_none()`) by sending
+    /// `X` + closing stdin; otherwise only close stdin for EOF cleanup so `'X'`
+    /// can never be injected into an in-flight `D`/`F` record or payload.
     async fn cancel_and_settle(&mut self) -> BrowserError {
-        if !self.stdin_closed && self.remaining.is_none() {
+        if !self.stdin_closed && !self.mid_frame && self.remaining.is_none() {
             let _ = tokio::time::timeout(Duration::from_secs(2), self.ch.write_all(b"X")).await;
         }
         let _ = self.eof().await;
         let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
         if rc.is_some() {
-            self.placed = true;
+            self.exited = true;
         }
         let changed = self.may_have_changed_destination();
         match rc {
             Some(3) | Some(0) => BrowserError::other("Cancelled").with_destination_changed(changed),
             Some(code) => {
                 let stderr = self.ch.stderr_tail();
-                // EOF mid-payload surfaces rc 2 ("short input") after `catch`
-                // cleaned all open temp handles cleanly.
-                if self.remaining.is_some() && code == 2 && stderr.trim() == "short input" {
+                // EOF mid-frame or mid-payload surfaces rc 2 ("short input")
+                // after `catch` cleaned all open temp handles cleanly.
+                if (self.mid_frame || self.remaining.is_some())
+                    && code == 2
+                    && stderr.trim() == "short input"
+                {
                     BrowserError::other("Cancelled").with_destination_changed(changed)
                 } else {
                     let fail = self.agent.failure(Some(code), &stderr);
@@ -643,16 +671,46 @@ impl WinAgentSink {
         }
     }
     async fn write(&mut self, bytes: &[u8]) -> Result<(), BrowserError> {
+        if self.cancel.is_cancelled() {
+            return Err(self.cancel_and_settle().await);
+        }
         let cancel = self.cancel.clone();
+        self.mid_frame = true;
         let res = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
             r = tokio::time::timeout(IO_WAIT, self.ch.write_all(bytes)) => {
-                Some(r.map_err(|_| timeout_error())?)
+                Some(r)
             }
         };
         match res {
-            Some(inner) => inner,
+            Some(Ok(Ok(()))) => {
+                self.mid_frame = false;
+                Ok(())
+            }
+            Some(Ok(Err(orig))) => {
+                // Audit Bug #34: close stdin and collect bounded helper exit
+                // status + stderr so early bails (Denied / Unsupported / case
+                // clash / disk full) are not lost behind generic write/EPIPE.
+                let _ = self.eof().await;
+                let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
+                if rc.is_some() {
+                    self.exited = true;
+                }
+                let stderr = self.ch.stderr_tail();
+                let mut err = if rc.is_some_and(|c| c != 0) || !stderr.trim().is_empty() {
+                    self.agent.failure(rc, &stderr)
+                } else {
+                    orig
+                };
+                if self.may_have_changed_destination() {
+                    err = err.with_destination_changed(true);
+                }
+                Err(err)
+            }
+            Some(Err(_)) => {
+                Err(timeout_error().with_destination_changed(self.may_have_changed_destination()))
+            }
             None => Err(self.cancel_and_settle().await),
         }
     }
@@ -704,12 +762,10 @@ impl CopySink for WinAgentSink {
             return Err(self.cancel_and_settle().await);
         }
         self.admit(rel)?;
-        if mtime < 0 {
-            return Err(BrowserError::other("negative Windows mtime"));
-        }
+        let mtime = clamp_windows_mtime(mtime);
+        let rec = agent::d_record(rel, mode & 0o777, mtime)?;
         self.mutated = true;
-        self.write(&agent::d_record(rel, mode & 0o777, mtime)?)
-            .await
+        self.write(&rec).await
     }
     async fn dir_end(&mut self) -> Result<(), BrowserError> {
         Ok(())
@@ -719,16 +775,18 @@ impl CopySink for WinAgentSink {
             return Err(self.cancel_and_settle().await);
         }
         self.admit(rel)?;
-        if meta.mtime < 0 || meta.size > 999_999_999_999_999 {
+        if meta.size > 999_999_999_999_999 {
             return Err(BrowserError::other(
                 "Windows numeric field exceeds protocol limits",
             ));
         }
+        let mtime = clamp_windows_mtime(meta.mtime);
+        let rec = agent::f_record(rel, meta.mode, mtime, meta.size)?;
         self.mutated = true;
-        self.write(&agent::f_record(rel, meta.mode, meta.mtime, meta.size)?)
-            .await?;
+        // Audit Bug #4: set `remaining` BEFORE transmitting the `F` header so
+        // mid-write cancellation never injects `'X'` as a 1-byte file payload.
         self.remaining = Some(meta.size);
-        Ok(())
+        self.write(&rec).await
     }
     async fn file_chunk(&mut self, data: &[u8]) -> Result<(), BrowserError> {
         if self.cancel.is_cancelled() {
@@ -839,7 +897,7 @@ impl CopySink for WinAgentSink {
         // EOF cleanup ONLY. Never delete a temporary path by client-known name.
         tokio::time::timeout(CLEANUP_WAIT, async {
             let eof = self.eof().await;
-            if !self.placed || eof.is_err() {
+            if !(self.placed || self.exited) || eof.is_err() {
                 let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
                 if helper_missing(&self.ch.stderr_tail()) {
                     self.agent.revoke();
@@ -847,6 +905,7 @@ impl CopySink for WinAgentSink {
                 if rc.is_none() {
                     return Err(timeout_error());
                 }
+                self.exited = true;
             }
             eof
         })

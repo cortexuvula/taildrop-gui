@@ -339,7 +339,7 @@ const UPSTREAM_AGENT_SHA256: &str =
     "cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133";
 /// Pin of the ACTIVE successor bytes (owner-approved busy-file replacement
 /// divergence; see agents/THIRD_PARTY.md for the reviewed delta).
-const AGENT_CS_SHA256: &str = "2860afda3011fdf8b3ac22739df17e6216fff4c132f9ebf00a7065eed6ed0a37";
+const AGENT_CS_SHA256: &str = "587e0d4d074356435d56b5bff22e2b2eb3ed3688b96e531c281e0722a0d13a2f";
 
 #[test]
 fn vendored_csharp_upstream_reference_is_immutable() {
@@ -377,6 +377,13 @@ fn vendored_csharp_active_successor_is_pinned_divergence() {
     assert!(!AGENT_CS.contains("Path.GetFullPath("));
     assert!(!AGENT_CS.contains("Path.GetDirectoryName("));
     assert!(!AGENT_CS.contains("Path.GetFileName("));
+    // Audit Bug #14: CmdDelete resolves USERPROFILE via Top() + GetFinalPathNameByHandleW
+    // and enforces both resolved path and FileId (Same) checks.
+    assert!(AGENT_CS.contains("FinalPath(homeHandle"));
+    assert!(AGENT_CS.contains("ProtectsHome("));
+    assert!(AGENT_CS.contains("Same(targetInfo, homeInfo)"));
+    // Audit Bug #62: SetTime clamps mtime into valid Win32 FILETIME range.
+    assert!(AGENT_CS.contains("910692730085L"));
     // Never disguise the active divergence as upstream byte equivalence.
     assert_ne!(AGENT_CS.as_bytes(), UPSTREAM_AGENT_CS.as_bytes());
 }
@@ -1434,6 +1441,303 @@ async fn cancelled_windows_placement_preserves_reported_errors() {
     assert!(err.message.contains("failed.txt"), "{err:?}");
     assert!(err.message.contains("placement failed"), "{err:?}");
     sink.remove().await.unwrap();
+}
+
+/// Audit Bug #4 (P0): mid-write cancellation during `file_begin` (including a
+/// 1-byte file) or `dir_begin` MUST NOT inject `'X'` into the channel (which
+/// `agent.cs` would consume as the 1-byte file payload and commit), must close
+/// stdin for EOF cleanup, and must classify `rc=2` + `"short input"` cleanly as
+/// `Cancelled`.
+#[tokio::test]
+async fn audit_bug4_mid_write_cancel_never_injects_x_into_inflight_record() {
+    struct CancelMidWriteChannel {
+        written: Arc<Mutex<Vec<u8>>>,
+        closed: Arc<AtomicBool>,
+        cancel: CancellationToken,
+        trigger_on_write: usize,
+        writes: usize,
+    }
+    #[async_trait]
+    impl ExecChannel for CancelMidWriteChannel {
+        async fn write_all(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+            self.writes += 1;
+            self.written.lock().unwrap().extend_from_slice(data);
+            if self.writes == self.trigger_on_write {
+                // Simulate bytes already hitting the channel while write_all is
+                // still pending flush/window, then cancellation fires.
+                self.cancel.cancel();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+        async fn read(&mut self, _: &mut [u8]) -> Result<usize, BrowserError> {
+            Ok(0)
+        }
+        async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+            Some(2)
+        }
+        fn stderr_tail(&self) -> String {
+            "short input\n".to_string()
+        }
+    }
+
+    // 1. Mid-write cancel during `file_begin` for a 1-byte file: must NOT append `'X'`.
+    {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let ch = Box::new(CancelMidWriteChannel {
+            written: Arc::clone(&written),
+            closed: Arc::clone(&closed),
+            cancel: cancel.clone(),
+            trigger_on_write: 2, // 1 = recv prefix, 2 = F header
+            writes: 0,
+        });
+        let mut sink = WinAgentSink::start_with_cancel(
+            ch,
+            proven(),
+            "C:/data",
+            "0123456789abcdef",
+            false,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let err = sink
+            .file_begin(
+                "flag.txt",
+                &FileMeta {
+                    size: 1,
+                    mode: 0o644,
+                    mtime: 1_700_000_000,
+                },
+            )
+            .await
+            .expect_err("mid-write cancel must fail with Cancelled");
+        assert_eq!(err.message, "Cancelled", "{err:?}");
+        assert!(closed.load(Ordering::SeqCst));
+        let wire = written.lock().unwrap();
+        assert!(
+            !wire.ends_with(b"X"),
+            "mid-write cancel in file_begin MUST NOT inject 'X' as 1-byte payload (wire tail={:?})",
+            &wire[wire.len().saturating_sub(8)..]
+        );
+        assert!(
+            wire.ends_with(b"1\0"),
+            "wire must end at the F record without appended X"
+        );
+    }
+
+    // 2. Mid-write cancel during `dir_begin`: must NOT append `'X'`, and rc=2
+    //    "short input" must classify as clean `"Cancelled"`.
+    {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let ch = Box::new(CancelMidWriteChannel {
+            written: Arc::clone(&written),
+            closed: Arc::clone(&closed),
+            cancel: cancel.clone(),
+            trigger_on_write: 2, // 1 = recv prefix, 2 = D header
+            writes: 0,
+        });
+        let mut sink = WinAgentSink::start_with_cancel(
+            ch,
+            proven(),
+            "C:/data",
+            "0123456789abcdef",
+            false,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let err = sink
+            .dir_begin("sub", 0o755, 1_700_000_000)
+            .await
+            .expect_err("mid-write dir cancel must fail with Cancelled");
+        assert_eq!(err.message, "Cancelled", "{err:?}");
+        assert!(closed.load(Ordering::SeqCst));
+        let wire = written.lock().unwrap();
+        assert!(
+            !wire.ends_with(b"X"),
+            "mid-write cancel in dir_begin MUST NOT inject 'X'"
+        );
+    }
+}
+
+/// Audit Bug #34: `WinAgentSink::write` collects bounded `wait_exit` + stderr
+/// on `write_all` failure so early bails surface typed `Denied` / `Unsupported`
+/// and real stderr instead of generic `ErrorKind::Other("agent stream write: ...")`.
+#[tokio::test]
+async fn audit_bug34_win_agent_sink_write_preserves_exit_code_and_stderr() {
+    struct EarlyBailChannel {
+        fail_on_write: usize,
+        writes: usize,
+        rc: Option<u32>,
+        stderr: &'static str,
+    }
+    #[async_trait]
+    impl ExecChannel for EarlyBailChannel {
+        async fn write_all(&mut self, _: &[u8]) -> Result<(), BrowserError> {
+            self.writes += 1;
+            if self.writes == self.fail_on_write {
+                return Err(BrowserError::other("agent stream write: channel closed"));
+            }
+            Ok(())
+        }
+        async fn read(&mut self, _: &mut [u8]) -> Result<usize, BrowserError> {
+            Ok(0)
+        }
+        async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+            Ok(())
+        }
+        async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+            self.rc
+        }
+        fn stderr_tail(&self) -> String {
+            self.stderr.to_string()
+        }
+    }
+
+    // Streaming write EPIPE with rc=3 Access is denied -> ErrorKind::Denied + stderr
+    let mut sink = WinAgentSink::start(
+        Box::new(EarlyBailChannel {
+            fail_on_write: 2,
+            writes: 0,
+            rc: Some(3),
+            stderr: "Can't open C:\\data: Access is denied.\n",
+        }),
+        proven(),
+        "C:/data",
+        "0123456789abcdef",
+        false,
+    )
+    .await
+    .unwrap();
+    let err = sink
+        .dir_begin("sub", 0o755, 1_700_000_000)
+        .await
+        .expect_err("early bail must fail");
+    assert_eq!(err.kind, ErrorKind::Denied, "{err:?}");
+    assert!(err.message.contains("Access is denied"), "{err:?}");
+    assert_eq!(err.agent_rc, Some(3), "{err:?}");
+    sink.remove().await.unwrap();
+
+    // Startup write failure with helper missing -> ErrorKind::Unsupported + revokes agent
+    let a = proven();
+    let err_missing = WinAgentSink::start(
+        Box::new(EarlyBailChannel {
+            fail_on_write: 1,
+            writes: 0,
+            rc: Some(9009),
+            stderr: "'agent.exe' is not recognized as an internal or external command\n",
+        }),
+        a.clone(),
+        "C:/data",
+        "0123456789abcdef",
+        false,
+    )
+    .await
+    .err()
+    .expect("missing helper must fail");
+    assert_eq!(err_missing.kind, ErrorKind::Unsupported, "{err_missing:?}");
+    assert!(!a.proven(), "missing helper must revoke WinAgent proof");
+}
+
+/// Audit Bug #39 (WinAgentSink): when startup write fails and `sink.remove()`
+/// fails/times out, `start_with_cancel` MUST preserve `destination_changed(true)`
+/// and append cleanup failure detail.
+#[tokio::test]
+async fn audit_bug39_win_agent_start_propagates_cleanup_failure() {
+    struct StartupFailCleanupTimeoutChannel;
+    #[async_trait]
+    impl ExecChannel for StartupFailCleanupTimeoutChannel {
+        async fn write_all(&mut self, _: &[u8]) -> Result<(), BrowserError> {
+            Err(BrowserError::other("agent stream write: channel closed"))
+        }
+        async fn read(&mut self, _: &mut [u8]) -> Result<usize, BrowserError> {
+            Ok(0)
+        }
+        async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+            Err(BrowserError::other("agent stdin close: broken pipe"))
+        }
+        async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+            None
+        }
+        fn stderr_tail(&self) -> String {
+            String::new()
+        }
+    }
+
+    let err = WinAgentSink::start(
+        Box::new(StartupFailCleanupTimeoutChannel),
+        proven(),
+        "C:/data",
+        "0123456789abcdef",
+        false,
+    )
+    .await
+    .err()
+    .expect("startup write failure must fail");
+    assert_eq!(
+        err.destination_changed,
+        Some(true),
+        "cleanup failure in start_with_cancel must set destination_changed=true: {err:?}"
+    );
+    assert!(
+        err.message.contains("cleanup"),
+        "cleanup failure detail must be surfaced: {err:?}"
+    );
+}
+
+/// Audit Bug #62: pre-1970 (`mtime < 0`) and far-future (`mtime > 910_692_730_085`)
+/// timestamps clamp to `[0, 910_692_730_085]` instead of hard-failing Windows copies.
+#[tokio::test]
+async fn audit_bug62_win_agent_sink_clamps_pre_1970_and_far_future_mtimes() {
+    let (ch, w) = MockChannel::boxed(b"Z", Some(0));
+    let mut sink = WinAgentSink::start(ch, proven(), "C:/data", "0123456789abcdef", false)
+        .await
+        .unwrap();
+    sink.dir_begin("old_dir", 0o755, -86_400).await.unwrap();
+    sink.file_begin(
+        "old_dir/ancient.txt",
+        &FileMeta {
+            size: 1,
+            mode: 0o644,
+            mtime: -1,
+        },
+    )
+    .await
+    .unwrap();
+    sink.file_chunk(b"a").await.unwrap();
+    sink.file_end(0o644, -1).await.unwrap();
+    sink.file_begin(
+        "old_dir/future.txt",
+        &FileMeta {
+            size: 1,
+            mode: 0o644,
+            mtime: i64::MAX,
+        },
+    )
+    .await
+    .unwrap();
+    sink.file_chunk(b"b").await.unwrap();
+    sink.file_end(0o644, i64::MAX).await.unwrap();
+    sink.dir_end().await.unwrap();
+    sink.place(&[], false).await.unwrap();
+    sink.remove().await.unwrap();
+
+    let wire = w.lock().unwrap().input.clone();
+    let expected_d = agent::d_record("old_dir", 0o755, 0).unwrap();
+    let expected_f1 = agent::f_record("old_dir/ancient.txt", 0o644, 0, 1).unwrap();
+    let expected_f2 = agent::f_record("old_dir/future.txt", 0o644, MAX_WINDOWS_MTIME, 1).unwrap();
+    assert!(wire.windows(expected_d.len()).any(|s| s == expected_d));
+    assert!(wire.windows(expected_f1.len()).any(|s| s == expected_f1));
+    assert!(wire.windows(expected_f2.len()).any(|s| s == expected_f2));
 }
 
 #[cfg(windows)]

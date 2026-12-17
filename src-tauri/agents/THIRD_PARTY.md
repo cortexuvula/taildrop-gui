@@ -12,7 +12,7 @@
 
 | File here | Source in `bin/tailfiles` | Fidelity |
 |---|---|---|
-| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Patched under Decision 1A (2026-12-15), Holistic Finding #6 (2026-12-16), and Audit Bugs #2/#3/#16/#17/#18/#19 (2026-12-17): looped `syswrite` with `EINTR` retry + staged length check (Finding #2), `END` stage-cleanup guard (Finding #21), non-blocking post-`Z` buffered `STDIN` `read` cancellation emitting `K` + `drop_stage` (Holistic Finding #6), handle-pinned `cmd_delete` with kernel `(dev, ino)` home/ancestor guard (Audit Bugs #2/#3), list-context `check_stage` (#16), cleanup-failure tracking + stage disclosure + exit `7` (#17), `$SIG{XFSZ} = 'IGNORE'` (#18), and provisional `$UNDO_RAW` mkdir guard with retained-stage disclosure when identity, mode, or inspection prevents cleanup (#19). Upstream unmodified sha256: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes); active patched body sha256: `0fa8da4af322a2f3b980c8e3c029c438f2375e124c5226b680058f61e3286b39` (19753 bytes). |
+| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Patched under Decision 1A (2026-12-15), Holistic Finding #6 (2026-12-16), and Full-Project Audit Fixes (2026-12-17, Audit Bugs #2/#3/#12/#16/#17/#18/#19/#63/#64): looped `syswrite` with `EINTR` retry + staged length check (Finding #2), `END` stage-cleanup guard (Finding #21), non-blocking post-`Z` buffered `STDIN` `read` cancellation emitting `K` + `drop_stage` (Holistic Finding #6), handle-pinned `cmd_delete` with kernel `(dev, ino)` home/ancestor guard (Audit Bugs #2/#3), list-context `check_stage` (#16), cleanup-failure tracking + stage disclosure + exit `7` (#17), `$SIG{XFSZ} = 'IGNORE'` (#18), provisional `$UNDO_RAW` mkdir guard with retained-stage disclosure when identity, mode, or inspection prevents cleanup (#19), `05777` setgid-safe mode mask in `check_stage`/`drop_raw_stage` (#12), parent dirfd deduplication + scan-handle closure in `cmd_delete` to prevent `EMFILE` (#63), and `EOPNOTSUPP`/`ENOTSUP` recognition in `unsafe_fs()` (#64). Upstream unmodified sha256: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes); active patched body sha256: `2303a537c637e0ab00a3b7e77809d88f5c8cbedb014b57779f3e1e5fd70fa40c` (20821 bytes). |
 | `posix_delete.sh` | runtime value of `POSIX_DELETE_SCRIPT`, lines ~2558–2573 (`POSIX_DELETE_CMD = "xargs -0 sh -c '%s' sh"`) | Byte-identical (633 bytes, single line, no single quotes); sha256 `b00c22f6f55502cac13983a040bfb6bd82b5851e63cf500b397ab9b5f50798ff`. A trailing newline is appended for file hygiene and trimmed at Rust embed time. |
 
 The fixed bootstrap command (`AGENT_CMD`, bin/tailfiles:1264–1265) is
@@ -59,10 +59,10 @@ Two payloads now exist:
 | File | Role | Bytes | SHA-256 |
 |---|---|---|---|
 | `agent.upstream-c95f1b7.cs` | Immutable upstream reference; never uploaded, compiled only inside the native Windows test fixture as the RED witness | 35158 | `cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133` |
-| `agent.cs` | ACTIVE payload (uploaded, installed, executed) — reviewed successor | 39069 | `2860afda3011fdf8b3ac22739df17e6216fff4c132f9ebf00a7065eed6ed0a37` |
+| `agent.cs` | ACTIVE payload (uploaded, installed, executed) — reviewed successor | 40424 | `587e0d4d074356435d56b5bff22e2b2eb3ed3688b96e531c281e0722a0d13a2f` |
 
 The active executable name uses the successor hash's first 16 hex
-characters: `agent-2860afda3011fdf8.exe`. The Rust vendoring tests pin both
+characters: `agent-587e0d4d07435643.exe`. The Rust vendoring tests pin both
 files (upstream immutability + active hash/divergence), and `win_agent.rs`
 pins `SOURCE_HASH` to the active payload's first 16 hex characters. A host
 that already installed the upstream-named `agent-cfa1c1af6b161718.exe` keeps
@@ -96,6 +96,12 @@ handle-relative change that requests the documented newer semantic:
   absolute drive paths without calling .NET Framework 4.x `System.IO.Path`
   260-char APIs and pass extended-length DOS paths (`\\?\C:\...`) to
   `CreateFileW` so long paths (>260 chars) succeed on Windows hosts.
+- Full-Project Audit Bugs #14 & #62 (2026-12-17): `CmdDelete` now resolves
+  `USERPROFILE` through `Top(rawHome)` + `GetFinalPathNameByHandleW` (failing
+  closed with exit 3 on error) and enforces home/ancestor protection against
+  both lexical and resolved home paths as well as `(Volume, IdHigh, IdLow)`
+  identity (#14); `SetTime` clamps `mtime` into `[0, 910692730085]` to prevent
+  signed 64-bit FILETIME overflow (#62).
 - Everything else — `Pipe`, TOCTOU keep, RealName casing (the destination's
   real spelling is passed explicitly, so exact-name POSIX renames land on
   it), consent timing, per-item temp ownership, mtime/bytes, directory

@@ -392,7 +392,8 @@ namespace TailFiles
 
         static void SetTime(IntPtr h, long mtime)
         {
-            long ft = mtime * 10000000L + EPOCH;
+            long clamped = mtime < 0 ? 0 : (mtime > 910692730085L ? 910692730085L : mtime);
+            long ft = clamped * 10000000L + EPOCH;
             SetFileTime(h, IntPtr.Zero, IntPtr.Zero, ref ft);
         }
 
@@ -718,12 +719,46 @@ namespace TailFiles
         // the opened item really is (junctions in its parents resolved).
         static string Norm(string p) { return p.TrimEnd('\\').ToLowerInvariant(); }
 
+        static string FinalPath(IntPtr h, string label, int errCode)
+        {
+            StringBuilder sb = new StringBuilder(32768);
+            uint n = GetFinalPathNameByHandleW(h, sb, 32768, 0);
+            if (n == 0 || n >= 32768) throw new Stop("Can't resolve " + label, errCode);
+            string real = sb.ToString();
+            if (real.StartsWith("\\\\?\\UNC\\", StringComparison.Ordinal)) real = "\\\\" + real.Substring(8);
+            else if (real.StartsWith("\\\\?\\", StringComparison.Ordinal)) real = real.Substring(4);
+            return real;
+        }
+
+        static bool ProtectsHome(string candidate, string home, string realHome)
+        {
+            string c = Norm(candidate);
+            if (c.Length < 4) return true;
+            string prefix = c + "\\";
+            return (home + "\\").StartsWith(prefix, StringComparison.Ordinal)
+                || (realHome + "\\").StartsWith(prefix, StringComparison.Ordinal);
+        }
+
         static int CmdDelete()
         {
             string rawHome = Environment.GetEnvironmentVariable("USERPROFILE") ?? "";
             if (rawHome.Length < 4) throw new Stop("cannot resolve the home folder", 3);
-            string home = Norm(NormalizeDrivePath(rawHome));
+            string home;
+            try { home = Norm(NormalizeDrivePath(rawHome)); }
+            catch (Stop) { throw new Stop("cannot resolve the home folder", 3); }
             if (home.Length < 4) throw new Stop("cannot resolve the home folder", 3);
+            string realHome = "";
+            Info homeInfo = null;
+            IntPtr homeHandle = IntPtr.Zero;
+            try
+            {
+                homeHandle = Top(rawHome);
+                homeInfo = Examine(homeHandle);
+                realHome = Norm(FinalPath(homeHandle, "the home folder", 3));
+            }
+            catch (Stop) { throw new Stop("cannot resolve the home folder", 3); }
+            finally { if (homeHandle != IntPtr.Zero) NtClose(homeHandle); }
+            if (realHome.Length < 4) throw new Stop("cannot resolve the home folder", 3);
             long count = Number();
             List<IntPtr[]> items = new List<IntPtr[]>();
             try
@@ -731,7 +766,7 @@ namespace TailFiles
                 for (long k = 0; k < count; k++)
                 {
                     string full = NormalizeDrivePath(Field()).TrimEnd('\\');
-                    if (full.Length < 4 || (home + "\\").StartsWith(Norm(full) + "\\", StringComparison.Ordinal))
+                    if (ProtectsHome(full, home, realHome))
                         throw new Stop("Refusing to delete " + full, 5);
                     string parent, leaf;
                     SplitDriveParentLeaf(full, out parent, out leaf);
@@ -739,12 +774,9 @@ namespace TailFiles
                     int st = Open(P, leaf, DELETE | GENERIC_READ, OPEN, 0, true, out h);
                     if (st < 0) { NtClose(P); throw new Stop("Can't delete " + full + ": " + Why(st), 1); }
                     items.Add(new IntPtr[] { P, h });
-                    StringBuilder sb = new StringBuilder(32768);
-                    if (GetFinalPathNameByHandleW(h, sb, 32768, 0) == 0) throw new Stop("Can't resolve " + full, 1);
-                    string real = sb.ToString();
-                    if (real.StartsWith("\\\\?\\UNC\\")) real = "\\\\" + real.Substring(8);
-                    else if (real.StartsWith("\\\\?\\")) real = real.Substring(4);
-                    if (Norm(real).Length < 4 || (home + "\\").StartsWith(Norm(real) + "\\", StringComparison.Ordinal))
+                    string real = FinalPath(h, full, 1);
+                    Info targetInfo = Examine(h);
+                    if (Same(targetInfo, homeInfo) || ProtectsHome(real, home, realHome))
                         throw new Stop("Refusing to delete " + full + " (it is " + real + ")", 5);
                 }
                 foreach (IntPtr[] it in items)

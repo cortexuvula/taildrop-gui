@@ -1015,3 +1015,82 @@ async fn u3_audit_bug21_csharp_long_paths_over_260_chars_in_top_and_cmd_delete()
     );
     f.assert_zero_sftp();
 }
+
+/// Audit Bug #14: `agent.cs:CmdDelete` resolves `USERPROFILE` through
+/// junctions/symlinks/8.3 names via `Top(rawHome)` + `GetFinalPathNameByHandleW`
+/// and refuses deleting either the real home directory or any ancestor of it.
+#[tokio::test]
+async fn audit_bug14_csharp_delete_refuses_real_home_when_userprofile_is_junction() {
+    let f = Fixture::new("u3-win-bug14-home-junc").await;
+    let real_parent = f.dst.join("real_users");
+    let real_home = real_parent.join("alice");
+    std::fs::create_dir_all(&real_home).unwrap();
+    std::fs::write(real_home.join("secret.txt"), b"keep-home").unwrap();
+
+    let alias_home = f.dst.join("userprofile_junction");
+    let mk = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&alias_home)
+        .arg(&real_home)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        mk.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&mk.stderr)
+    );
+
+    let exe = f.t.local_exe.as_ref().unwrap();
+    for target in [&real_home, &real_parent] {
+        let mut cmd = Command::new(exe);
+        cmd.env("USERPROFILE", &alias_home);
+        let mut ch = ChildChannel::spawn_command(cmd).await.unwrap();
+        let target_s = target.to_string_lossy().into_owned();
+        let payload = fields("delete", &["1", &target_s]).unwrap();
+        ch.write_all(&payload).await.unwrap();
+        ch.close_stdin().await.unwrap();
+        let rc = ch.wait_exit(IO_WAIT).await;
+        let stderr = ch.stderr_tail();
+        assert_eq!(
+            rc,
+            Some(5),
+            "CmdDelete MUST refuse deleting {} when USERPROFILE is junction {}: stderr={stderr}",
+            target.display(),
+            alias_home.display()
+        );
+        assert!(
+            stderr.contains("Refusing to delete"),
+            "expected refusal stderr, got: {stderr}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(real_home.join("secret.txt")).unwrap(),
+        b"keep-home"
+    );
+    let _ = std::fs::remove_dir(&alias_home);
+    f.assert_zero_sftp();
+}
+
+/// Audit Bug #62: pre-1970 (`mtime < 0`) and far-future timestamps clamp
+/// cleanly and commit through the real compiled C# helper without failing.
+#[tokio::test]
+async fn audit_bug62_csharp_clamps_pre_1970_and_far_future_mtimes() {
+    let f = Fixture::new("u3-win-bug62-mtime").await;
+    let mut s = f.sink("000000000000062a", false).await;
+    s.dir_begin("dated", 0o755, -86_400).await.unwrap();
+    put(&mut s, "dated/pre1970.txt", b"old", 0o644, -1).await;
+    put(&mut s, "dated/future.txt", b"new", 0o644, i64::MAX).await;
+    s.dir_end().await.unwrap();
+    placed(&mut s).await;
+    assert_eq!(
+        std::fs::read(f.dst.join("dated/pre1970.txt")).unwrap(),
+        b"old"
+    );
+    assert_eq!(
+        std::fs::read(f.dst.join("dated/future.txt")).unwrap(),
+        b"new"
+    );
+    f.assert_zero_sftp();
+}

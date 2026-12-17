@@ -92,6 +92,14 @@ pub async fn build_plan_cancellable(
     Ok(b.finish())
 }
 
+/// Audit Bug #38: transport/disconnect/timeout failures on `read_link`
+/// (as opposed to SFTP-level status replies like `SSH_FX_FAILURE` or
+/// `SSH_FX_PERMISSION_DENIED`) must propagate as `Err` instead of turning
+/// a dropped connection into a silent skipped-item success.
+fn is_transport_failure(e: &BrowserError) -> bool {
+    e.kind == ErrorKind::Unreachable || e.sftp_status.is_none()
+}
+
 /// Boxed return: recursive async walk (E0733) + provably Send for the
 /// spawned copy task. base/name/rel are owned so each recursion level can
 /// pass freshly built child paths.
@@ -159,7 +167,9 @@ fn walk_node<'a>(
             };
             match link_res {
                 Ok(target) if !target.contains('\u{FFFD}') => b.push(link_item(&rel, &target))?,
-                _ => b.push_skipped(),
+                Ok(_) => b.push_skipped(),
+                Err(e) if is_transport_failure(&e) => return Err(e),
+                Err(_) => b.push_skipped(),
             }
             return Ok(());
         }
@@ -176,6 +186,7 @@ fn walk_node<'a>(
                 };
                 match probe_res {
                     Err(e) if e.sftp_status == Some(SSH_FX_FAILURE) => {}
+                    Err(e) if is_transport_failure(&e) => return Err(e),
                     _ => {
                         b.push_skipped();
                         return Ok(());
@@ -613,6 +624,37 @@ impl<'a> RemoteSink<'a> {
                 name: name.to_string(),
                 kind,
             });
+        }
+    }
+
+    /// Audit Bug #37: does the staged manifest subtree rooted at `top_name`
+    /// contain any regular file? Checked before any destination mutation when
+    /// keep-mode targets an SFTP server lacking `hardlink@openssh.com`.
+    fn manifest_subtree_has_file(&self, top_name: &str) -> bool {
+        let Some(top_children) = self.manifest.get("") else {
+            return false;
+        };
+        let Some(entry) = top_children.iter().find(|c| c.name == top_name) else {
+            return false;
+        };
+        match entry.kind {
+            StagedKind::File => true,
+            StagedKind::Symlink => false,
+            StagedKind::Dir => {
+                let mut queue = vec![top_name.to_string()];
+                while let Some(dir_rel) = queue.pop() {
+                    if let Some(children) = self.manifest.get(&dir_rel) {
+                        for c in children {
+                            match c.kind {
+                                StagedKind::File => return true,
+                                StagedKind::Dir => queue.push(format!("{dir_rel}/{}", c.name)),
+                                StagedKind::Symlink => {}
+                            }
+                        }
+                    }
+                }
+                false
+            }
         }
     }
 
@@ -1311,6 +1353,23 @@ impl CopySink for RemoteSink<'_> {
         // Close any open staged dir levels first (records deferred dir attrs).
         while self.stack.len() > 1 {
             self.pop().await?;
+        }
+        // Audit Bug #37: fail closed BEFORE any destination mutation if this
+        // server lacks `hardlink@openssh.com` and any non-replace-allowed item
+        // in the batch stages a regular file.
+        if remote_tier(self.t.has_hardlink()) != RemoteTier::HardlinkNoReplace {
+            let needs_keep_file = top_names.iter().any(|name| {
+                let item_replace =
+                    replace && replace_allow.is_none_or(|allow| allow.iter().any(|a| a == name));
+                !item_replace && self.manifest_subtree_has_file(name)
+            });
+            if needs_keep_file {
+                return Err(BrowserError::unsupported(
+                    "the remote server lacks atomic no-replace placement (no Perl agent and no \
+                     hardlink@openssh.com support); refusing unsafe keep-mode copy",
+                )
+                .with_destination_changed(false));
+            }
         }
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
@@ -2762,5 +2821,214 @@ mod tests {
             plan.items.iter().any(|i| i.rel == "dir/good.txt"),
             "valid child must be planned"
         );
+    }
+
+    /// Audit Bug #37: keep-mode copy of a folder containing a file (or a
+    /// symlink followed by a file) onto an SFTP server lacking
+    /// `hardlink@openssh.com` MUST fail closed BEFORE creating any `0700`
+    /// directory or symlink in `dst_dir`, with `destination_changed == Some(false)`.
+    #[tokio::test]
+    async fn audit_bug37_keep_mode_without_hardlink_fails_closed_before_mutating_dst() {
+        let mut cfg = FakeConfig::tailscale(temp_root("bug37-nohl"));
+        cfg.advertise_hardlink = false;
+        let srv = FakeServer::start(cfg).await;
+        std::fs::create_dir_all(srv.root.join("dst")).unwrap();
+        let t = srv.connect(&temp_root("trust-bug37")).await;
+
+        let tag = crate::browser::transfer::new_stage_tag();
+        let mut sink = RemoteSink::open(&t, "/dst", &tag).await.unwrap();
+        // Stage a symlink AND a directory containing a regular file.
+        sink.symlink("link1", "target.txt").await.unwrap();
+        sink.dir_begin("dir1", 0o755, 1_700_000_000).await.unwrap();
+        sink.file_begin(
+            "dir1/a.txt",
+            &FileMeta {
+                size: 4,
+                mode: 0o644,
+                mtime: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        sink.file_chunk(b"data").await.unwrap();
+        sink.file_end(0o644, 1_700_000_000).await.unwrap();
+        sink.dir_end().await.unwrap();
+
+        let err = sink
+            .place(&["link1".into(), "dir1".into()], false)
+            .await
+            .expect_err("keep-mode with file on server lacking hardlink must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(
+            err.destination_changed,
+            Some(false),
+            "must fail before mutating dst_dir: {err:?}"
+        );
+        assert!(
+            !srv.root.join("dst/dir1").exists(),
+            "orphaned 0700 dir1 must NOT be created in dst_dir"
+        );
+        assert!(
+            std::fs::symlink_metadata(srv.root.join("dst/link1")).is_err(),
+            "orphaned link1 must NOT be created in dst_dir"
+        );
+        sink.remove().await.unwrap();
+        Box::new(t).close().await.unwrap();
+    }
+
+    /// Audit Bug #38: `remote_side::walk_node` propagates network/timeout
+    /// errors (`ErrorKind::Unreachable` or `sftp_status: None`) from
+    /// `read_link` during BOTH Windows junction probes and POSIX symlink reads
+    /// instead of silently skipping the entry and reporting copy success.
+    #[tokio::test]
+    async fn audit_bug38_walk_node_propagates_read_link_transport_errors() {
+        use crate::browser::transport::RemoteNode;
+        struct DropOnReadLinkTransport {
+            exts: std::collections::BTreeMap<String, String>,
+            node_is_dir: bool,
+            read_link_err: BrowserError,
+        }
+        #[async_trait]
+        impl SftpTransport for DropOnReadLinkTransport {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                Ok(p.into())
+            }
+            async fn read_dir(&self, _: &str) -> Result<Vec<RemoteNode>, BrowserError> {
+                Ok(vec![])
+            }
+            async fn stat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                self.lstat(p).await
+            }
+            async fn lstat(&self, path: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                if path == "/src/item" {
+                    return Ok(Some(RemoteNode {
+                        name: "item".into(),
+                        is_dir: self.node_is_dir,
+                        is_symlink: !self.node_is_dir,
+                        is_regular: false,
+                        is_unknown: false,
+                        size: 0,
+                        mtime: 1_700_000_000,
+                        perm: 0o755,
+                    }));
+                }
+                Ok(None)
+            }
+            async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+                Err(self.read_link_err.clone())
+            }
+            async fn open_read(
+                &self,
+                _: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                Err(BrowserError::other("unused"))
+            }
+            async fn create_exclusive(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                Err(BrowserError::other("unused"))
+            }
+            async fn set_attrs(
+                &self,
+                _: &str,
+                _: Option<u32>,
+                _: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            fn has_hardlink(&self) -> bool {
+                false
+            }
+            fn has_posix_rename(&self) -> bool {
+                false
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                &self.exts
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        // 1. Windows dir junction probe: SSH disconnect (Unreachable, sftp_status: None) -> Err
+        let t_win = DropOnReadLinkTransport {
+            exts: Default::default(),
+            node_is_dir: true,
+            read_link_err: BrowserError::new(ErrorKind::Unreachable, "connection reset"),
+        };
+        let err_win = build_plan_cancellable(
+            &t_win,
+            "/src",
+            &["item".into()],
+            true,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect_err("Windows read_link disconnect MUST fail instead of silently skipping");
+        assert_eq!(err_win.kind, ErrorKind::Unreachable, "{err_win:?}");
+
+        // 2. POSIX symlink read: SSH timeout (Unreachable, sftp_status: None) -> Err
+        let t_posix = DropOnReadLinkTransport {
+            exts: Default::default(),
+            node_is_dir: false,
+            read_link_err: BrowserError::new(ErrorKind::Unreachable, "read_link timed out"),
+        };
+        let err_posix = build_plan_cancellable(
+            &t_posix,
+            "/src",
+            &["item".into()],
+            false,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect_err("POSIX read_link timeout MUST fail instead of silently skipping");
+        assert_eq!(err_posix.kind, ErrorKind::Unreachable, "{err_posix:?}");
+
+        // 3. SFTP-level permission denied on POSIX symlink (sftp_status: Some(3)) still skips cleanly.
+        let mut perm_err = BrowserError::new(ErrorKind::Denied, "permission denied");
+        perm_err.sftp_status = Some(3);
+        let t_perm = DropOnReadLinkTransport {
+            exts: Default::default(),
+            node_is_dir: false,
+            read_link_err: perm_err,
+        };
+        let plan_perm = build_plan_cancellable(
+            &t_perm,
+            "/src",
+            &["item".into()],
+            false,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("SFTP-level permission denied on symlink should skip");
+        assert_eq!(plan_perm.skipped, 1);
     }
 }

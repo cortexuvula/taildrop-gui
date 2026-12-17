@@ -604,7 +604,7 @@ async fn precompute_batch_total(
                 let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let flag_worker = Arc::clone(&cancel_flag);
                 let mut handle = tokio::task::spawn_blocking(move || {
-                    local_side::total_size_cancellable(&src_dir, &names, &flag_worker)
+                    local_side::total_size_cancellable(&src_dir, &names, &flag_worker, &[])
                 });
                 tokio::select! {
                     biased;
@@ -862,19 +862,23 @@ async fn run_copy_single(
         preflight_with_cap(req, true, proven)?;
     }
 
-    // Finding #30: resolved-identity local copy-into-itself check before any
-    // planning or staging dir creation.
+    // Finding #30 & Audit Bug #13: resolved-identity local copy-into-itself
+    // check before any planning or staging dir creation, plus tracking `dst_id`
+    // (and later `stage_id`) for mid-tree firmlink/bind-mount checks.
+    #[allow(unused_mut)]
+    let mut local_forbidden_ids: Vec<(u64, u64)> = Vec::new();
     if matches!((src, dst), (Side::Local, Side::Local)) {
         #[cfg(unix)]
         {
             let src_dir = req.src_dir.clone();
             let dst_dir = req.dst_dir.clone();
             let names = req.names.clone();
-            tokio::task::spawn_blocking(move || {
+            let dst_id = tokio::task::spawn_blocking(move || {
                 local_side::check_local_copy_into_self(&src_dir, &dst_dir, &names)
             })
             .await
             .map_err(|e| BrowserError::other(format!("local guard task failed: {e}")))??;
+            local_forbidden_ids.push(dst_id);
         }
     }
 
@@ -885,10 +889,11 @@ async fn run_copy_single(
             {
                 let src_dir = req.src_dir.clone();
                 let names = req.names.clone();
+                let forbidden = local_forbidden_ids.clone();
                 let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let flag_worker = Arc::clone(&cancel_flag);
                 let mut handle = tokio::task::spawn_blocking(move || {
-                    local_side::total_size_cancellable(&src_dir, &names, &flag_worker)
+                    local_side::total_size_cancellable(&src_dir, &names, &flag_worker, &forbidden)
                 });
                 let total = tokio::select! {
                     biased;
@@ -954,7 +959,11 @@ async fn run_copy_single(
         Side::Local => {
             #[cfg(unix)]
             {
-                Box::new(local_side::LocalSink::open(&req.dst_dir, &stage_tag)?)
+                let local_sink = local_side::LocalSink::open(&req.dst_dir, &stage_tag)?;
+                if let Some(stage_id) = local_sink.stage_id() {
+                    local_forbidden_ids.push(stage_id);
+                }
+                Box::new(local_sink)
             }
             #[cfg(not(unix))]
             return Err(local_unsupported());
@@ -1003,6 +1012,7 @@ async fn run_copy_single(
         &cancel,
         emit,
         batch,
+        &local_forbidden_ids,
     )
     .await;
     if let Err(ref mut err) = result {
@@ -1058,6 +1068,7 @@ async fn stream_place_aggregate(
     cancel: &CancellationToken,
     emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
     batch: Option<BatchProgress>,
+    #[cfg_attr(not(unix), allow(unused_variables))] local_forbidden_ids: &[(u64, u64)],
 ) -> Result<CopyOutcome, BrowserError> {
     let mut prog = ProgressReporter::new_with_batch(total, emit, batch);
 
@@ -1066,7 +1077,15 @@ async fn stream_place_aggregate(
         Side::Local => {
             #[cfg(unix)]
             {
-                local_side::stream_names(&req.src_dir, &req.names, sink, &mut prog, cancel).await?
+                local_side::stream_names(
+                    &req.src_dir,
+                    &req.names,
+                    sink,
+                    &mut prog,
+                    cancel,
+                    local_forbidden_ids,
+                )
+                .await?
             }
             #[cfg(not(unix))]
             return Err(local_unsupported());
@@ -1098,7 +1117,21 @@ async fn stream_place_aggregate(
         })?;
     prog.flush();
 
-    let placed_any = conflicts.len() + errors.len() < req.names.len();
+    // Audit Bug #36: compute `placed_any` strictly from whether any top-level
+    // item succeeded (or a nested merge occurred), never from
+    // `unallowed_conflicts.len() < req.names.len()`, so a batch where every
+    // item failed (e.g. kind mismatch + unallowed conflict) never claims
+    // "everything else was copied".
+    let failed_tops: std::collections::HashSet<&str> = conflicts
+        .iter()
+        .map(String::as_str)
+        .chain(errors.iter().map(|(n, _)| n.as_str()))
+        .filter(|p| !p.contains('/'))
+        .collect();
+    let has_nested_merge =
+        conflicts.iter().any(|p| p.contains('/')) || errors.iter().any(|(n, _)| n.contains('/'));
+    let placed_any =
+        has_nested_merge || req.names.iter().any(|n| !failed_tops.contains(n.as_str()));
     // Conflicts/errors can name nested children, and a replacing SFTP sink
     // can remove a destination before reporting a placement failure. Counts
     // cannot prove that nothing changed once placement has begun. Only the
@@ -1145,11 +1178,17 @@ async fn stream_place_aggregate(
             .into_iter()
             .partition(|c| req.replace_allowed_for(c, dst_windows));
         if !unallowed_conflicts.is_empty() {
-            let partial = placed_any || unallowed_conflicts.len() < req.names.len();
-            return Err(
-                BrowserError::exists(unallowed_conflicts, &req.dst_dir, partial)
-                    .with_destination_changed(true),
-            );
+            let mut err = BrowserError::exists(unallowed_conflicts, &req.dst_dir, placed_any)
+                .with_destination_changed(true);
+            if !replace_mismatches.is_empty() {
+                err.message = format!(
+                    "{}; also couldn't replace {}: a folder can only replace a folder, and a \
+                     file a file or link",
+                    err.message,
+                    replace_mismatches[..replace_mismatches.len().min(3)].join(", ")
+                );
+            }
+            return Err(err);
         }
         return Err(BrowserError::new(
             ErrorKind::Other,
@@ -1418,6 +1457,85 @@ mod tests {
                 "progress percentage must never regress across passes: {recorded:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Audit Bug #36: when a selective-replace batch hits BOTH a kind mismatch
+    /// (`replace_mismatches`) and an unallowed conflict (`unallowed_conflicts`)
+    /// with 0 items placed, `stream_place_aggregate` MUST NOT claim `"everything
+    /// else was copied"` and MUST surface the `replace_mismatches` failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_bug36_selective_replace_surfaces_mismatches_and_accurate_partial() {
+        let base = std::env::temp_dir().join(format!("taildrop-bug36-{}", new_stage_tag()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(src.join("dirA")).unwrap();
+        std::fs::write(src.join("dirA/child.txt"), b"x").unwrap();
+        std::fs::write(src.join("fileB"), b"from-src").unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        // dirA is a FILE at dst (kind mismatch even though replace_names allows dirA),
+        // fileB already exists at dst (unallowed conflict since not in replace_names).
+        std::fs::write(dst.join("dirA"), b"file-at-dst").unwrap();
+        std::fs::write(dst.join("fileB"), b"existing-at-dst").unwrap();
+
+        let req = CopyRequest {
+            src_target: "local".into(),
+            src_user: None,
+            src_dir: src.to_str().unwrap().into(),
+            dst_target: "local".into(),
+            dst_user: None,
+            dst_dir: dst.to_str().unwrap().into(),
+            names: vec!["dirA".into(), "fileB".into()],
+            replace: true,
+            replace_names: Some(vec!["dirA".into()]),
+        };
+        let err = run_copy(
+            &req,
+            &Side::Local,
+            &Side::Local,
+            CancellationToken::new(),
+            Arc::new(|_, _, _| {}),
+        )
+        .await
+        .expect_err("both items failed");
+        assert_eq!(err.kind, ErrorKind::Exists, "{err:?}");
+        assert_eq!(err.names.as_deref(), Some(&["fileB".to_string()][..]));
+        assert!(
+            !err.message.contains("everything else was copied"),
+            "0 items placed must NOT claim 'everything else was copied': {err:?}"
+        );
+        assert!(
+            err.message.contains("dirA") && err.message.contains("couldn't replace"),
+            "replace mismatch 'dirA' must be surfaced in error message: {err:?}"
+        );
+
+        // Now add a third item `fileC` that DOES get copied -> partial IS true,
+        // and `dirA` mismatch is still surfaced.
+        std::fs::write(src.join("fileC"), b"copied-ok").unwrap();
+        let req2 = CopyRequest {
+            names: vec!["dirA".into(), "fileB".into(), "fileC".into()],
+            ..req
+        };
+        let err2 = run_copy(
+            &req2,
+            &Side::Local,
+            &Side::Local,
+            CancellationToken::new(),
+            Arc::new(|_, _, _| {}),
+        )
+        .await
+        .expect_err("dirA and fileB still failed");
+        assert_eq!(err2.kind, ErrorKind::Exists, "{err2:?}");
+        assert!(
+            err2.message.contains("everything else was copied"),
+            "when fileC was placed, partial wording applies: {err2:?}"
+        );
+        assert!(
+            err2.message.contains("dirA"),
+            "replace mismatch 'dirA' must still be surfaced: {err2:?}"
+        );
+        assert_eq!(std::fs::read(dst.join("fileC")).unwrap(), b"copied-ok");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

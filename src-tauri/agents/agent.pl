@@ -41,6 +41,15 @@
 #        disclosing retained stage path on stderr and exiting with status `7`
 #        across normal, error, and cancel paths (#17).
 #      - Guarded the `mkdir($stage)` -> `$UNDO` window with `$UNDO_RAW` (#19).
+#   6. Full-project audit fixes (2026-12-17, Audit Bugs #12, #63, #64):
+#      - Allowed inherited `S_ISGID` (`02000`) on stage dirs in `check_stage`
+#        and `drop_raw_stage` via `($mode & 05777) == 0700` while still
+#        rejecting `S_ISUID`, `S_ISVTX`, and group/other bits (#12).
+#      - Deduplicated open parent dirfds and closed target dirfds after
+#        `scan_protected` in `cmd_delete`, re-verifying `(dev, ino)` on reopen
+#        to avoid `EMFILE` on multi-item deletes (#63).
+#      - Included `EOPNOTSUPP` / `ENOTSUP` in `unsafe_fs()` so non-atomic
+#        filesystems report rc 22 in `cmd_rename` (#64).
 #   The patched body is sha256-pinned in THIRD_PARTY.md and browser/agent.rs.
 #
 # Invocation framing (plugin-exact, AGENT_CMD; see browser/agent.rs):
@@ -119,7 +128,15 @@ sub rename_at {
     else { $! = ENOSYS; return 0 }
     return $r == 0;
 }
-sub unsafe_fs { my $e = $! + 0; $e == EINVAL || $e == ENOSYS }
+my $EOPNOTSUPP = eval { Errno::EOPNOTSUPP() };
+my $ENOTSUP    = eval { Errno::ENOTSUP() };
+sub unsafe_fs {
+    my $e = $! + 0;
+    $e == EINVAL
+        || $e == ENOSYS
+        || (defined $EOPNOTSUPP && $e == $EOPNOTSUPP)
+        || (defined $ENOTSUP && $e == $ENOTSUP)
+}
 
 sub fd_of { my $fd = fileno($_[0]); defined $fd or bail("perl here is too old (needs 5.22 or newer)", 9); $fd }
 
@@ -205,7 +222,7 @@ sub drop_raw_stage {
     }
     my @l = lstat($name);
     return 1 if !@l && $! + 0 == ENOENT;
-    if (!@l || !S_ISDIR($l[2]) || $l[4] != $> || ($l[2] & 07777) != 0700) {
+    if (!@l || !S_ISDIR($l[2]) || $l[4] != $> || ($l[2] & 05777) != 0700) {
         $CLEANUP_FAILED = 1;
         my $loc = defined($dst_path) ? "$dst_path/$name" : $name;
         print STDERR "staging cleanup refused after stage changed; retained stage: $loc\n";
@@ -224,7 +241,7 @@ sub check_stage {
     my $S = shift;
     my @s = stat($S) or return 0;
     my @e = names_in($S);
-    return $s[4] == $> && ($s[2] & 07777) == 0700 && @e == 0;
+    return $s[4] == $> && ($s[2] & 05777) == 0700 && @e == 0;
 }
 sub open_top { my $p = shift; opendir(my $h, $p) or bail("Can't open $p: $!", 3); fd_of($h); $h }
 
@@ -491,6 +508,7 @@ sub cmd_delete {
     $count =~ /^\d+$/ or bail("bad delete count", 2);
     my @paths = map { field() } 1 .. $count;
     my %prot = protected_home_ids();
+    my %parents;
     my @targets;
     for my $raw (@paths) {
         $raw =~ m{^/} or bail("path is not absolute: $raw", 4);
@@ -501,39 +519,59 @@ sub cmd_delete {
         my ($parent, $name) = $p =~ m{^(.*)/([^/]+)$} or bail("bad path: $raw", 4);
         $parent = "/" if $parent eq "";
         ($name ne '.' && $name ne '..') or bail("Refusing to delete $raw", 5);
-        my $ph = open_top($parent);
+        my $ph = $parents{$parent};
+        if (!$ph) {
+            $ph = open_top($parent);
+            $parents{$parent} = $ph;
+        }
         chdir($ph) or bail("Can't enter $parent: $!", 3);
         my @l = lstat($name);
         if (!@l) {
-            if ($! + 0 == ENOENT) { closedir($ph); next }
+            next if $! + 0 == ENOENT;
             bail("Can't inspect $p: $!", 1);
         }
         if ($prot{"$l[0]:$l[1]"}) {
-            closedir($ph);
             bail("Refusing to delete $p (matches home folder)", 5);
         }
         if (S_ISDIR($l[2])) {
-            my $dh = open_dir_at($ph, $name) or do { closedir($ph); bail("$p changed while checking", 6) };
-            my @ds = stat($dh) or do { closedir($dh); closedir($ph); bail("Can't stat $p", 6) };
+            my $dh = open_dir_at($ph, $name) or bail("$p changed while checking", 6);
+            my @ds = stat($dh) or do { closedir($dh); bail("Can't stat $p", 6) };
             if ($prot{"$ds[0]:$ds[1]"}) {
-                closedir($dh); closedir($ph);
+                closedir($dh);
                 bail("Refusing to delete $p (matches home folder)", 5);
             }
             scan_protected($dh, \%prot, $p, 0);
-            push @targets, [$ph, $name, $ds[0], $ds[1], $dh, $p];
+            closedir($dh);
+            push @targets, [$ph, $name, $ds[0], $ds[1], 1, $p];
         } else {
-            push @targets, [$ph, $name, $l[0], $l[1], undef, $p];
+            push @targets, [$ph, $name, $l[0], $l[1], 0, $p];
         }
     }
     for my $t (@targets) {
-        my ($ph, $name, $dev, $ino, $dh, $p) = @$t;
-        if (defined $dh) {
+        my ($ph, $name, $dev, $ino, $is_dir, $p) = @$t;
+        if ($is_dir) {
+            chdir($ph) or bail("lost parent folder for $p", 6);
+            my @l = lstat($name);
+            if (!@l) {
+                next if $! + 0 == ENOENT;
+                bail("Can't inspect $p: $!", 1);
+            }
+            ($l[0] == $dev && $l[1] == $ino && S_ISDIR($l[2]))
+                or bail("$p changed during delete", 6);
+            my $dh = open_dir_at($ph, $name) or bail("$p changed during delete", 6);
+            my @ds = stat($dh) or do { closedir($dh); bail("Can't stat $p", 6) };
+            ($ds[0] == $dev && $ds[1] == $ino)
+                or do { closedir($dh); bail("$p changed during delete", 6) };
+            if ($prot{"$ds[0]:$ds[1]"}) {
+                closedir($dh);
+                bail("Refusing to delete $p (matches home folder)", 5);
+            }
             remove_at_checked($dh, \%prot, 0);
             closedir($dh);
             chdir($ph) or bail("lost parent folder for $p", 6);
-            my @l = lstat($name);
-            if (@l) {
-                ($l[0] == $dev && $l[1] == $ino && S_ISDIR($l[2]))
+            my @l2 = lstat($name);
+            if (@l2) {
+                ($l2[0] == $dev && $l2[1] == $ino && S_ISDIR($l2[2]))
                     or bail("$p changed during delete", 6);
                 rmdir($name) or bail("Can't delete $p: $!", 1);
             }
@@ -546,8 +584,8 @@ sub cmd_delete {
                 unlink($name) or bail("Can't delete $p: $!", 1);
             }
         }
-        closedir($ph);
     }
+    closedir($_) for values %parents;
 }
 
 my $cmd = field();

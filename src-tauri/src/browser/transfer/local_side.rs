@@ -253,7 +253,7 @@ pub fn check_local_copy_into_self(
     src_dir: &str,
     dst_dir: &str,
     names: &[String],
-) -> Result<(), BrowserError> {
+) -> Result<(u64, u64), BrowserError> {
     use std::collections::HashSet;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
@@ -314,7 +314,7 @@ pub fn check_local_copy_into_self(
             }
         }
     }
-    Ok(())
+    Ok(dst_id)
 }
 
 /// Pre-walked byte total for the progress denominator (the plugin's `T`
@@ -322,15 +322,18 @@ pub fn check_local_copy_into_self(
 #[allow(dead_code)]
 pub fn total_size(dir: &str, names: &[String]) -> Result<u64, BrowserError> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    total_size_cancellable(dir, names, &cancel)
+    total_size_cancellable(dir, names, &cancel, &[])
 }
 
-/// Finding #19: cooperative-cancellation local inventory designed to run on
-/// `tokio::task::spawn_blocking` instead of blocking async executor workers.
+/// Finding #19 & Audit Bug #13: cooperative-cancellation local inventory
+/// designed to run on `tokio::task::spawn_blocking`, aborting if any descended
+/// directory matches `forbidden_ids` (e.g. `dst_id` reached mid-tree via APFS
+/// firmlink or Linux bind mount).
 pub fn total_size_cancellable(
     dir: &str,
     names: &[String],
     cancel: &std::sync::atomic::AtomicBool,
+    forbidden_ids: &[(u64, u64)],
 ) -> Result<u64, BrowserError> {
     use std::sync::atomic::Ordering;
     if cancel.load(Ordering::Acquire) {
@@ -347,7 +350,7 @@ pub fn total_size_cancellable(
             );
         }
         let c = cstr(n)?;
-        total += size_at(pfd.as_raw_fd(), &c, 0, cancel)?;
+        total += size_at(pfd.as_raw_fd(), &c, 0, cancel, forbidden_ids)?;
     }
     Ok(total)
 }
@@ -357,6 +360,7 @@ fn size_at(
     name: &CStr,
     depth: usize,
     cancel: &std::sync::atomic::AtomicBool,
+    forbidden_ids: &[(u64, u64)],
 ) -> Result<u64, BrowserError> {
     use std::sync::atomic::Ordering;
     if cancel.load(Ordering::Acquire) {
@@ -379,14 +383,33 @@ fn size_at(
         return Ok(st.st_size.max(0) as u64);
     }
     if fmt == libc::S_IFDIR {
+        #[allow(clippy::unnecessary_cast)]
+        let st_id = (st.st_dev as u64, st.st_ino as u64);
+        if forbidden_ids.contains(&st_id) {
+            return Err(
+                BrowserError::new(ErrorKind::Other, "Can't copy a folder into itself")
+                    .with_destination_changed(false),
+            );
+        }
         if let Some(fd) = open_dir_at(pfd, name).map_err(|e| map_io(e, "folder changed"))? {
+            if let Ok(fst) = fstat_fd(fd.as_raw_fd()) {
+                #[allow(clippy::unnecessary_cast)]
+                let fd_id = (fst.st_dev as u64, fst.st_ino as u64);
+                if forbidden_ids.contains(&fd_id) {
+                    return Err(BrowserError::new(
+                        ErrorKind::Other,
+                        "Can't copy a folder into itself",
+                    )
+                    .with_destination_changed(false));
+                }
+            }
             let mut total = 0u64;
             for entry in names_at(fd.as_raw_fd()).map_err(|e| map_io(e, "listing"))? {
                 if cancel.load(Ordering::Acquire) {
                     return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
                         .with_destination_changed(false));
                 }
-                total += size_at(fd.as_raw_fd(), &entry.raw, depth + 1, cancel)?;
+                total += size_at(fd.as_raw_fd(), &entry.raw, depth + 1, cancel, forbidden_ids)?;
             }
             return Ok(total);
         }
@@ -400,12 +423,15 @@ fn size_at(
 
 /// Walk the selected names under `dir`, driving `sink` in depth-first order.
 /// Returns the skipped count (specials, control-char names, non-UTF-8 names).
+/// Audit Bug #13: aborts with `"Can't copy a folder into itself"` if any
+/// descended directory matches `forbidden_ids` (`dst_id` or `stage_id`).
 pub async fn stream_names(
     dir: &str,
     names: &[String],
     sink: &mut dyn CopySink,
     prog: &mut ProgressReporter,
     cancel: &CancellationToken,
+    forbidden_ids: &[(u64, u64)],
 ) -> Result<u32, BrowserError> {
     let pfd = open_top(dir)?;
     let mut skipped = 0u32;
@@ -414,7 +440,7 @@ pub async fn stream_names(
             return Err(BrowserError::new(ErrorKind::Other, format!("{n:?} {why}")));
         }
         let c = cstr(n)?;
-        skipped += walk_at(pfd.as_raw_fd(), &c, n, sink, prog, cancel, 0).await?;
+        skipped += walk_at(pfd.as_raw_fd(), &c, n, sink, prog, cancel, 0, forbidden_ids).await?;
     }
     Ok(skipped)
 }
@@ -430,6 +456,7 @@ fn walk_at<'a>(
     prog: &'a mut ProgressReporter,
     cancel: &'a CancellationToken,
     depth: usize,
+    forbidden_ids: &'a [(u64, u64)],
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u32, BrowserError>> + Send + 'a>> {
     Box::pin(async move {
         if cancel.is_cancelled() {
@@ -462,6 +489,14 @@ fn walk_at<'a>(
                 skipped += 1;
             }
         } else if fmt == libc::S_IFDIR {
+            #[allow(clippy::unnecessary_cast)]
+            let st_id = (st.st_dev as u64, st.st_ino as u64);
+            if forbidden_ids.contains(&st_id) {
+                return Err(BrowserError::new(
+                    ErrorKind::Other,
+                    "Can't copy a folder into itself",
+                ));
+            }
             let fd = open_dir_at(pfd, name)
                 .map_err(|e| map_io(e, &format!("{rel} changed")))?
                 .ok_or_else(|| {
@@ -470,6 +505,16 @@ fn walk_at<'a>(
                         format!("{rel} changed while it was being copied"),
                     )
                 })?;
+            if let Ok(fst) = fstat_fd(fd.as_raw_fd()) {
+                #[allow(clippy::unnecessary_cast)]
+                let fd_id = (fst.st_dev as u64, fst.st_ino as u64);
+                if forbidden_ids.contains(&fd_id) {
+                    return Err(BrowserError::new(
+                        ErrorKind::Other,
+                        "Can't copy a folder into itself",
+                    ));
+                }
+            }
             sink.dir_begin(rel, st.st_mode as u32 & 0o7777, st.st_mtime as i64)
                 .await?;
             let entries = names_at(fd.as_raw_fd()).map_err(|e| map_io(e, "listing"))?;
@@ -492,6 +537,7 @@ fn walk_at<'a>(
                     &mut *prog,
                     cancel,
                     depth + 1,
+                    forbidden_ids,
                 )
                 .await?;
             }
@@ -753,6 +799,15 @@ impl std::fmt::Debug for LocalSink {
 impl LocalSink {
     pub fn open(dst_dir: &str, tag: &str) -> Result<Self, BrowserError> {
         Self::open_with(dst_dir, tag, Box::new(RealRename))
+    }
+
+    /// `(st_dev, st_ino)` of the held staging directory handle, used by
+    /// `walk_at` to abort mid-tree self-copies (Audit Bug #13).
+    pub fn stage_id(&self) -> Option<(u64, u64)> {
+        fstat_fd(self.sfd.as_raw_fd()).ok().map(|st| {
+            #[allow(clippy::unnecessary_cast)]
+            (st.st_dev as u64, st.st_ino as u64)
+        })
     }
 
     /// Test seam: inject the rename behavior (non-atomic FS, EXDEV, ...).
@@ -2184,5 +2239,82 @@ mod tests {
             err2.message.contains(&stage2),
             "error must disclose retained stage path: {err2:?}"
         );
+    }
+
+    /// Audit Bug #13: `total_size_cancellable` and `stream_names`/`walk_at`
+    /// check EVERY descended directory against `dst_id` and `stage_id` so a
+    /// mid-tree APFS firmlink or Linux bind mount pointing at `dst_dir` (or
+    /// the staging folder) aborts immediately with `"Can't copy a folder into
+    /// itself"` instead of recursing to `MAX_DEPTH`.
+    #[tokio::test]
+    async fn audit_bug13_local_walk_and_size_abort_on_mid_tree_dst_or_stage_id() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = TmpDir::new("bug13-selfcopy");
+        let src_tree = root.0.join("top/mid/target");
+        std::fs::create_dir_all(&src_tree).unwrap();
+        std::fs::write(src_tree.join("inside.txt"), b"payload").unwrap();
+        let target_meta = std::fs::metadata(&src_tree).unwrap();
+        let target_id = (target_meta.dev(), target_meta.ino());
+
+        // 1. `total_size_cancellable` aborts when a mid-tree directory matches dst_id.
+        let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+        let err_size = total_size_cancellable(
+            root.0.to_str().unwrap(),
+            &["top".to_string()],
+            &cancel_flag,
+            &[target_id],
+        )
+        .expect_err("total_size_cancellable must abort on mid-tree dst_id match");
+        assert!(
+            err_size.message.contains("into itself"),
+            "unexpected error: {err_size:?}"
+        );
+        assert_eq!(err_size.destination_changed, Some(false));
+
+        // 2. `stream_names` / `walk_at` aborts when a mid-tree directory matches
+        //    `dst_id` OR the created `LocalSink::stage_id()`.
+        let dst = TmpDir::new("bug13-dst");
+        let tag = crate::browser::transfer::new_stage_tag();
+        let mut sink = LocalSink::open(dst.0.to_str().unwrap(), &tag).unwrap();
+        let stage_id = sink.stage_id().expect("stage_id available");
+        let mut prog = ProgressReporter::new(0, Arc::new(|_, _, _| {}));
+        let err_walk = stream_names(
+            root.0.to_str().unwrap(),
+            &["top".to_string()],
+            &mut sink,
+            &mut prog,
+            &CancellationToken::new(),
+            &[target_id, stage_id],
+        )
+        .await
+        .expect_err("walk_at must abort on mid-tree forbidden dir id");
+        assert!(
+            err_walk.message.contains("into itself"),
+            "unexpected walk error: {err_walk:?}"
+        );
+        sink.remove().await.unwrap();
+
+        // 3. Also test stage_id match directly (simulating the newly created
+        //    stage directory appearing inside a walked source tree).
+        let tag2 = crate::browser::transfer::new_stage_tag();
+        let mut sink2 = LocalSink::open(dst.0.to_str().unwrap(), &tag2).unwrap();
+        let stage_id2 = sink2.stage_id().expect("stage_id2 available");
+        let mut prog2 = ProgressReporter::new(0, Arc::new(|_, _, _| {}));
+        let err_stage = stream_names(
+            dst.0.parent().unwrap().to_str().unwrap(),
+            &[dst.0.file_name().unwrap().to_string_lossy().into_owned()],
+            &mut sink2,
+            &mut prog2,
+            &CancellationToken::new(),
+            &[stage_id2],
+        )
+        .await
+        .expect_err("walk_at must abort when encountering stage_id");
+        assert!(
+            err_stage.message.contains("into itself"),
+            "unexpected stage_id error: {err_stage:?}"
+        );
+        sink2.remove().await.unwrap();
     }
 }
