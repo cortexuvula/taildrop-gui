@@ -94,8 +94,19 @@ pub struct StagingFile {
     pub size: u64,
 }
 
+#[derive(Debug, Clone)]
+struct PendingCollateralLanding {
+    landing_id: String,
+    filename: String,
+    save_dir: std::path::PathBuf,
+    saved_path: std::path::PathBuf,
+}
+
+const MAX_PENDING_COLLATERAL: usize = 256;
+
 struct Inner {
     receipts: VecDeque<TransferReceipt>,
+    pending_collateral: VecDeque<PendingCollateralLanding>,
     next_seq: u64,
     id_counter: u64,
     /// Highest seq ever assigned, surviving pruning — used to detect that a
@@ -113,6 +124,7 @@ pub struct ReceiptStore {
 static STORE: LazyLock<ReceiptStore> = LazyLock::new(|| ReceiptStore {
     inner: Mutex::new(Inner {
         receipts: VecDeque::new(),
+        pending_collateral: VecDeque::new(),
         next_seq: 1,
         id_counter: 0,
         highest_seq_ever: 0,
@@ -202,6 +214,7 @@ impl ReceiptStore {
 
     /// Record a successful receive. `saved_path` must be the actual
     /// collision-resolved landing path (never reconstructed from the name).
+    #[cfg(test)]
     pub fn record_saved(
         filename: &str,
         saved_path: &str,
@@ -430,12 +443,79 @@ impl ReceiptStore {
     ///   remaining suppression is the existing-file FALLBACK in
     ///   `accept_file_inner`, which fires when the inbox delivered nothing
     ///   and must not re-record a landing that was already recorded.
+    #[cfg(test)]
     pub fn saved_landing_recorded(filename: &str, saved_path: &str) -> bool {
         let inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner
             .receipts
             .iter()
             .any(|r| r.status == "saved" && r.filename == filename && r.saved_path == saved_path)
+    }
+
+    /// Record a collateral file drained during another file's CLI accept with
+    /// an explicit unique `landing_id` and register it as a one-shot pending
+    /// collateral landing so a queued accept for that file resolves its actual
+    /// collision-renamed path instead of probing `save_dir/name` (Oracle P1).
+    pub fn record_collateral_landing(
+        filename: &str,
+        saved_path: &str,
+        size: u64,
+    ) -> TransferReceipt {
+        static COLLATERAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = COLLATERAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let landing_id = format!("col-{}-{}-{}", std::process::id(), now_ms(), seq);
+        let receipt = Self::record_saved_with_landing(
+            filename,
+            saved_path,
+            size,
+            None,
+            None,
+            Some(landing_id.clone()),
+        );
+        if let Some(save_dir) = std::path::Path::new(saved_path).parent() {
+            let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.pending_collateral.len() >= MAX_PENDING_COLLATERAL {
+                inner.pending_collateral.pop_front();
+            }
+            inner
+                .pending_collateral
+                .push_back(PendingCollateralLanding {
+                    landing_id,
+                    filename: filename.to_string(),
+                    save_dir: save_dir.to_path_buf(),
+                    saved_path: std::path::PathBuf::from(saved_path),
+                });
+        }
+        receipt
+    }
+
+    /// Claim the oldest unacknowledged collateral landing for `(filename, save_dir)`
+    /// after a CLI accept drain returned an empty inbox (Oracle P1). Consumes
+    /// the pending entry one-shot, resolves its recorded landing through its
+    /// explicit `landing_id`, and binds `receive_id` for idempotent retries.
+    pub fn claim_pending_collateral(
+        filename: &str,
+        save_dir: &std::path::Path,
+        receive_id: Option<&str>,
+    ) -> Option<String> {
+        let claimed = {
+            let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let idx = inner.pending_collateral.iter().position(|c| {
+                c.filename == filename && c.save_dir == save_dir && c.saved_path.is_file()
+            })?;
+            inner.pending_collateral.remove(idx)?
+        };
+        let resolved =
+            Self::saved_landing_to_ack(filename, save_dir, receive_id, Some(&claimed.landing_id))?;
+        if let Some(rid) = receive_id {
+            Self::attach_receive_id_to_saved_landing(
+                filename,
+                &resolved,
+                rid,
+                Some(&claimed.landing_id),
+            );
+        }
+        Some(resolved)
     }
 
     /// Resolve an acknowledgement through its recorded landing path.
@@ -477,15 +557,19 @@ impl ReceiptStore {
                     } else {
                         return None;
                     };
-                    Some((priority, r.saved_path.clone()))
+                    Some((priority, r.saved_path.clone(), r.landing_id.clone()))
                 })
                 .collect()
         };
-        candidates.sort_by_key(|(priority, _)| *priority);
-        candidates
+        candidates.sort_by_key(|(priority, _, _)| *priority);
+        let (_, path, matched_lid) = candidates
             .into_iter()
-            .find(|(_, path)| std::path::Path::new(path).is_file())
-            .map(|(_, path)| path)
+            .find(|(_, path, _)| std::path::Path::new(path).is_file())?;
+        if let Some(lid) = matched_lid {
+            let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.pending_collateral.retain(|c| c.landing_id != lid);
+        }
+        Some(path)
     }
 
     /// Classify a failed accept into its recovery kind from a structured
@@ -524,6 +608,7 @@ impl ReceiptStore {
     pub fn reset_for_tests() {
         let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.receipts.clear();
+        inner.pending_collateral.clear();
         inner.next_seq = 1;
         inner.id_counter = 0;
         inner.highest_seq_ever = 0;
