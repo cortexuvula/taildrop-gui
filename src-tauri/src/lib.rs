@@ -84,7 +84,7 @@ impl UpdateDrainGate {
     /// Close admission for new work and wait until all active permits drop to 0.
     /// Returns `true` when drained cleanly (`draining` remains `true` so no new
     /// work starts before `update.install()` / `relaunch()`), or `false` if
-    /// cancelled/superseded by [`Self::cancel_drain`].
+    /// cancelled/superseded by [`Self::cancel_drain`] or a newer `begin_drain`.
     pub async fn begin_drain(&self, mut on_progress: impl FnMut(UpdateDrainStatus)) -> bool {
         let (my_gen, mut last_active) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -94,12 +94,22 @@ impl UpdateDrainGate {
             let active = st.active;
             (gen, active)
         };
+        // Wake any superseded `begin_drain` waiter so it observes the bumped
+        // `drain_gen` and exits promptly instead of remaining parked.
+        self.notify.notify_waiters();
         on_progress(UpdateDrainStatus {
             draining: true,
             active_count: last_active,
         });
         loop {
+            // Pin and register the waiter BEFORE locking `self.state` so any
+            // `DrainPermit::drop`, `cancel_drain`, or superseding `begin_drain`
+            // occurring after releasing the mutex (including during synchronous
+            // `on_progress` IPC) cannot lose its wakeup.
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let active = {
                 let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 if !st.draining || st.drain_gen != my_gen {
@@ -229,6 +239,18 @@ type SharedReceiveSettings = RwLock<ReceiveSettings>;
 /// IPC. Set once, never cleared.
 static RECEIVE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Shared flag tracking whether an `incoming-files-error` event has been
+/// emitted by either `set_receive_settings` or `receive_loop`. Ensures that
+/// fixing an invalid `save_dir` always causes the next healthy poll to emit
+/// `incoming-files-changed` (even when the inbox list is unchanged/empty) so
+/// the frontend clears `pollError` cleanly.
+static INCOMING_ERROR_EMITTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Wakes `receive_loop` immediately from its idle sleep when settings recover
+/// from an error state so `pollError` clears promptly without waiting 8s.
+static RECEIVE_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
 /// Idle interval for the background receive loop when nothing changed.
 const RECEIVE_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
 /// Interval used for a few iterations after the incoming list changed, so an
@@ -321,6 +343,51 @@ async fn require_valid_save_dir(
     _cached_error: Option<&str>,
 ) -> Result<String, String> {
     validate_save_dir_path(save_dir).await
+}
+
+/// Revalidate the current shared receive save directory for the background
+/// poll loop without creating/deleting `.taildrop-write-probe-*` files on every
+/// tick: when the stored save directory is already validated healthy
+/// (`validation_error.is_none()`), performs a read-only `is_dir()` +
+/// canonicalization check; only runs the write-probe when recovering from a
+/// prior `validation_error` (e.g. a remounted drive or restored permissions).
+async fn revalidate_shared_save_dir_for_poll(
+    state: &SharedReceiveSettings,
+) -> Result<String, String> {
+    const MAX_RETRIES: usize = 8;
+    for _ in 0..MAX_RETRIES {
+        let (raw_save_dir, had_error, snapshot_gen) = {
+            let settings = state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                settings.save_dir.clone(),
+                settings.validation_error.is_some(),
+                settings.committed_generation,
+            )
+        };
+        let result = if had_error {
+            validate_save_dir_path(&raw_save_dir).await
+        } else {
+            validate_save_dir_path_readonly(&raw_save_dir).await
+        };
+        let mut settings = state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if settings.committed_generation == snapshot_gen {
+            match &result {
+                Ok(canonical) => {
+                    settings.save_dir = canonical.clone();
+                    settings.validation_error = None;
+                }
+                Err(err) => {
+                    settings.validation_error = Some(err.clone());
+                }
+            }
+            return result;
+        }
+    }
+    Err("Receive settings changed concurrently during validation; please retry".to_string())
 }
 
 /// Revalidate the current shared receive save directory and update
@@ -440,8 +507,53 @@ async fn validate_save_dir(save_dir: String) -> Result<String, String> {
     validate_save_dir_path(&save_dir).await
 }
 
-/// Body of [`validate_save_dir`], shared with `set_receive_settings`.
-async fn validate_save_dir_path(save_dir: &str) -> Result<String, String> {
+/// Strip Windows `\\?\` (and `\\?\UNC\`) verbatim prefixes returned by
+/// `canonicalize` when the simplified path fits within legacy Win32 `MAX_PATH`
+/// and has no trailing space/dot path components (matching `dunce::simplified`
+/// without extra crate dependencies).
+pub(crate) fn simplify_windows_verbatim_str(s: &str) -> String {
+    let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            rest.to_string()
+        } else {
+            return s.to_string();
+        }
+    } else {
+        return s.to_string();
+    };
+    if stripped.encode_utf16().count() >= 248 {
+        return s.to_string();
+    }
+    for comp in stripped.split(['\\', '/']).filter(|c| !c.is_empty()) {
+        if comp.ends_with(' ') || comp.ends_with('.') {
+            return s.to_string();
+        }
+    }
+    stripped
+}
+
+/// Normalize a canonicalized path so Windows `\\?\` verbatim prefixes do not
+/// leak into settings, receipts, parent comparisons, or Win32 dialogs.
+pub(crate) fn simplify_canonical_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            return std::path::PathBuf::from(simplify_windows_verbatim_str(s));
+        }
+    }
+    path
+}
+
+/// Read-only save directory validation (no filesystem writes): must be
+/// absolute, must already exist as a directory, and must canonicalize cleanly.
+async fn validate_save_dir_path_readonly(save_dir: &str) -> Result<String, String> {
     let path = effective_save_dir(save_dir);
     if !path.is_absolute() {
         return Err(format!(
@@ -459,6 +571,16 @@ async fn validate_save_dir_path(save_dir: &str) -> Result<String, String> {
     let canonical = tokio::fs::canonicalize(&path)
         .await
         .map_err(|e| format!("Cannot resolve '{}': {}", path.display(), e))?;
+    let simplified = simplify_canonical_path(canonical);
+    Ok(simplified.to_string_lossy().to_string())
+}
+
+/// Body of [`validate_save_dir`], shared with `set_receive_settings` and
+/// write-performing entry points. Performs read-only checks plus a one-shot
+/// writability probe.
+async fn validate_save_dir_path(save_dir: &str) -> Result<String, String> {
+    let canonical_str = validate_save_dir_path_readonly(save_dir).await?;
+    let canonical = std::path::PathBuf::from(&canonical_str);
     // Writability probe: create and remove a uniquely-named temp file.
     let probe = canonical.join(format!(".taildrop-write-probe-{}", timestamp_probe_tag()));
     match tokio::fs::File::create(&probe).await {
@@ -473,7 +595,7 @@ async fn validate_save_dir_path(save_dir: &str) -> Result<String, String> {
             ));
         }
     }
-    Ok(canonical.to_string_lossy().to_string())
+    Ok(canonical_str)
 }
 
 /// Short unique tag for the writability probe filename (ms clock + counter).
@@ -715,20 +837,35 @@ async fn set_receive_settings(
             if !still_current {
                 return Ok(());
             }
-            if let Err(msg) = &validation {
-                // The loop's threshold-gated emit may never fire if the
-                // (created) dir polls as an empty inbox, so surface the
-                // error immediately.
-                let app = APP_HANDLE
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone()
-                    .expect("set_receive_settings called before app setup");
-                if let Err(e) = app.emit("incoming-files-error", msg.to_string()) {
-                    log::debug!(
-                        "set_receive_settings: emit incoming-files-error failed: {}",
-                        e
-                    );
+            match &validation {
+                Err(msg) => {
+                    // Record shared error state so `receive_loop` knows an error
+                    // was surfaced even if the user fixes `save_dir` before the
+                    // loop's current sleep finishes.
+                    INCOMING_ERROR_EMITTED.store(true, std::sync::atomic::Ordering::Release);
+                    // The loop's threshold-gated emit may never fire if the
+                    // (created) dir polls as an empty inbox, so surface the
+                    // error immediately.
+                    let app = APP_HANDLE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                        .expect("set_receive_settings called before app setup");
+                    if let Err(e) = app.emit("incoming-files-error", msg.to_string()) {
+                        log::debug!(
+                            "set_receive_settings: emit incoming-files-error failed: {}",
+                            e
+                        );
+                    }
+                }
+                Ok(_) => {
+                    // If an error was previously emitted (either by a prior
+                    // invalid `set_receive_settings` or by `receive_loop`),
+                    // wake `receive_loop` immediately so it polls and emits
+                    // `incoming-files-changed` to clear `pollError`.
+                    if INCOMING_ERROR_EMITTED.load(std::sync::atomic::Ordering::Acquire) {
+                        RECEIVE_WAKE.notify_one();
+                    }
                 }
             }
             // TD-03: the receive gate opens on the LATEST request's commit,
@@ -767,11 +904,53 @@ fn recover_staging_files_blocking(
     staging: &std::path::Path,
     save_dir: &std::path::Path,
 ) -> Result<Vec<String>, String> {
+    if tailscale::is_active_staging(staging) {
+        return Err(format!(
+            "'{}' is currently active and cannot be recovered while in use",
+            staging.display()
+        ));
+    }
+    match std::fs::symlink_metadata(staging) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "'{}' is a symlink, not a staging directory",
+                    staging.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "'{}' is not a staging directory",
+                    staging.display()
+                ));
+            }
+            if !receipts::is_trusted_staging_dir_meta(&meta) {
+                return Err(format!(
+                    "'{}' is not owned by the current user",
+                    staging.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Preserve the exact `Cannot read staging dir` error below.
+        }
+        Err(e) => {
+            return Err(format!(
+                "Cannot read staging dir '{}': {}",
+                staging.display(),
+                e
+            ));
+        }
+    }
     let mut landed = Vec::new();
     let entries: Vec<_> = std::fs::read_dir(staging)
         .map_err(|e| format!("Cannot read staging dir '{}': {}", staging.display(), e))?
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .filter(|e| {
+            e.file_type()
+                .map(|t| t.is_file() && !t.is_symlink())
+                .unwrap_or(false)
+        })
         .map(|e| e.path())
         .collect();
     for file_path in entries {
@@ -936,28 +1115,50 @@ async fn receive_loop(app: tauri::AppHandle) {
             continue;
         };
 
-        let validated_dir =
-            match revalidate_shared_save_dir(&app.state::<SharedReceiveSettings>()).await {
-                Ok(dir) => dir,
-                Err(msg) => {
-                    // Finding #17: block destructive background polls when the
-                    // configured save directory is invalid; surface the error
-                    // immediately without creating directories or draining the inbox.
-                    if !error_emitted {
-                        error_emitted = true;
-                        if let Err(e) = app.emit("incoming-files-error", msg) {
-                            log::debug!("receive loop: emit incoming-files-error failed: {}", e);
-                        }
+        let validated_dir = match revalidate_shared_save_dir_for_poll(
+            &app.state::<SharedReceiveSettings>(),
+        )
+        .await
+        {
+            Ok(dir) => dir,
+            Err(msg) => {
+                // Finding #17: block destructive background polls when the
+                // configured save directory is invalid; surface the error
+                // immediately without creating directories or draining the inbox.
+                if !error_emitted {
+                    error_emitted = true;
+                    INCOMING_ERROR_EMITTED.store(true, std::sync::atomic::Ordering::Release);
+                    if let Err(e) = app.emit("incoming-files-error", msg) {
+                        log::debug!("receive loop: emit incoming-files-error failed: {}", e);
                     }
-                    tokio::time::sleep(RECEIVE_IDLE_INTERVAL).await;
-                    continue;
                 }
-            };
+                drop(_drain_permit);
+                tokio::select! {
+                    _ = tokio::time::sleep(RECEIVE_IDLE_INTERVAL) => {}
+                    _ = RECEIVE_WAKE.notified() => {}
+                }
+                continue;
+            }
+        };
 
         match tailscale::fetch_incoming_files(&validated_dir).await {
-            Ok(files) => {
+            Ok(mut files) => {
+                // Retry any pending daemon inbox DELETE acknowledgements
+                // (DELETE-only, never re-downloading) for files already saved
+                // locally, and drop cleared items from the emitted list.
+                let cleared = tailscale::retry_pending_inbox_acks(&files).await;
+                if !cleared.is_empty() {
+                    files.retain(|item| {
+                        !cleared.iter().any(|(name, aid)| {
+                            item.name == *name
+                                && (aid.is_none() || item.landing_id.as_deref() == aid.as_deref())
+                        })
+                    });
+                }
                 let changed = incoming_lists_differ(&prev_files, &files);
-                if changed || error_emitted {
+                let had_error = error_emitted
+                    || INCOMING_ERROR_EMITTED.swap(false, std::sync::atomic::Ordering::AcqRel);
+                if changed || had_error {
                     if let Err(e) = app.emit("incoming-files-changed", &files) {
                         log::debug!("receive loop: emit incoming-files-changed failed: {}", e);
                     }
@@ -1000,6 +1201,7 @@ async fn receive_loop(app: tauri::AppHandle) {
                 );
                 if consecutive_failures >= RECEIVE_FAILURE_THRESHOLD {
                     error_emitted = true;
+                    INCOMING_ERROR_EMITTED.store(true, std::sync::atomic::Ordering::Release);
                     if let Err(e) = app.emit("incoming-files-error", msg) {
                         log::debug!("receive loop: emit incoming-files-error failed: {}", e);
                     }
@@ -1007,13 +1209,21 @@ async fn receive_loop(app: tauri::AppHandle) {
             }
         }
 
+        // Release the drain permit BEFORE sleeping so `get_update_drain_status`
+        // reports `activeCount: 0` while idle and `begin_update_drain` does not
+        // stall up to 8s waiting on a sleeping poll loop.
+        drop(_drain_permit);
+
         let interval = if fast_iterations > 0 {
             fast_iterations -= 1;
             RECEIVE_ACTIVE_INTERVAL
         } else {
             RECEIVE_IDLE_INTERVAL
         };
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = RECEIVE_WAKE.notified() => {}
+        }
     }
 }
 
@@ -3086,8 +3296,8 @@ mod tests {
 
         // Non-existent valid-shaped staging dir under the real staging root
         // fails with the exact remove_dir_all error message without creating
-        // anything in the shared temp dir.
-        let missing = std::env::temp_dir().join(format!(
+        // anything in the staging root.
+        let missing = tailscale::staging_root().join(format!(
             "taildrop-accept-nonexistent-{}",
             timestamp_probe_tag()
         ));
@@ -3581,5 +3791,224 @@ mod tests {
             "revalidation must have retried once after committed_generation changed"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Bug #5 (P0): `UpdateDrainGate::begin_drain` must pin and enable its
+    /// `Notify::notified()` future BEFORE inspecting state so dropping the last
+    /// `DrainPermit` (or calling `cancel_drain`) inside the synchronous
+    /// `on_progress` callback between lock release and `notified.await` can
+    /// never lose the wakeup and deadlock.
+    #[tokio::test]
+    async fn audit_bug5_update_drain_no_lost_wakeup_during_progress_callback() {
+        let gate = UpdateDrainGate::new();
+        let permit1 = gate.try_admit().unwrap();
+        let permit2 = gate.try_admit().unwrap();
+
+        // Trigger the exact lost-wakeup window: drop `permit1` before entering
+        // loop so `active` changes from 2 -> 1 inside the loop (firing
+        // `on_progress` right between unlocking `self.state` and `notified.await`),
+        // and drop the FINAL `permit2` INSIDE `on_progress`.
+        let mut p1 = Some(permit1);
+        let mut p2 = Some(permit2);
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            gate.begin_drain(|st| {
+                if st.active_count == 2 {
+                    drop(p1.take());
+                } else if st.active_count == 1 {
+                    drop(p2.take());
+                }
+            }),
+        )
+        .await
+        .expect("begin_drain must not deadlock when last permit drops during on_progress");
+        assert!(drained, "drain must complete cleanly");
+    }
+
+    /// Bug #5 (P0): a concurrent superseding `begin_drain` bumps `drain_gen`
+    /// and notifies waiters so the superseded drain exits promptly with `false`.
+    #[tokio::test]
+    async fn audit_bug5_concurrent_begin_drain_wakes_superseded_waiter() {
+        let gate = UpdateDrainGate::new();
+        let _held = gate.try_admit().unwrap();
+
+        let gate1 = Arc::clone(&gate);
+        let first = tokio::spawn(async move { gate1.begin_drain(|_| {}).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !gate.status().draining {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let gate2 = Arc::clone(&gate);
+        let second = tokio::spawn(async move { gate2.begin_drain(|_| {}).await });
+
+        let first_res = tokio::time::timeout(std::time::Duration::from_secs(2), first)
+            .await
+            .expect("superseded begin_drain must wake promptly without waiting for permits")
+            .unwrap();
+        assert!(!first_res, "superseded begin_drain must return false");
+
+        gate.cancel_drain();
+        let second_res = tokio::time::timeout(std::time::Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!second_res);
+    }
+
+    /// Bug #6 (P1): `recover_staging_files_blocking` and
+    /// `discard_staging_dir_blocking` reject active staging dirs and symlinks
+    /// without touching symlink targets.
+    #[cfg(unix)]
+    #[test]
+    fn audit_bug6_recover_and_discard_reject_active_and_symlink_staging() {
+        let _store_guard = receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _iso = tailscale::staging_guard::StagingRootGuard::new("bug6_lib_guards");
+        let root = tailscale::staging_root();
+
+        let save_dir =
+            std::env::temp_dir().join(format!("taildrop_bug6_save_{}", timestamp_probe_tag()));
+        let victim =
+            std::env::temp_dir().join(format!("taildrop_bug6_victim_{}", timestamp_probe_tag()));
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.key"), b"secret").unwrap();
+
+        // Symlinked staging dir must be rejected by both recover and discard.
+        let link = root.join("taildrop-accept-link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(recover_staging_files_blocking(&link, &save_dir)
+            .unwrap_err()
+            .contains("symlink"));
+        assert!(discard_staging_dir_blocking(&link.to_string_lossy())
+            .unwrap_err()
+            .contains("symlink"));
+        assert!(
+            victim.join("keep.key").exists(),
+            "victim file must never be moved or deleted"
+        );
+
+        // Active staging dir must be rejected by both recover and discard.
+        let active = root.join("taildrop-accept-active");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::write(active.join("inflight.bin"), b"partial").unwrap();
+        let guard = tailscale::ActiveStagingGuard::new(&active);
+        assert!(recover_staging_files_blocking(&active, &save_dir)
+            .unwrap_err()
+            .contains("currently active"));
+        assert!(discard_staging_dir_blocking(&active.to_string_lossy())
+            .unwrap_err()
+            .contains("currently active"));
+        assert!(active.join("inflight.bin").exists());
+        drop(guard);
+
+        let _ = std::fs::remove_dir_all(&save_dir);
+        let _ = std::fs::remove_dir_all(&victim);
+    }
+
+    /// Bug #24 (P2): `revalidate_shared_save_dir_for_poll` uses a read-only
+    /// check when the stored `save_dir` is healthy (zero `.taildrop-write-probe-*`
+    /// mutations), while still running the write probe when recovering from a
+    /// prior `validation_error`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_bug24_poll_revalidation_skips_write_probe_when_healthy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("taildrop_bug24_poll_{}", timestamp_probe_tag()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+
+        // Make directory read-only (0o500): a write-probe would fail EACCES,
+        // whereas a read-only poll check succeeds without creating any file.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let healthy = RwLock::new(ReceiveSettings::new(dir_str.clone(), false, None));
+        let poll_res = revalidate_shared_save_dir_for_poll(&healthy).await;
+        assert!(
+            poll_res.is_ok(),
+            "healthy poll revalidation must stay read-only and not write-probe: {:?}",
+            poll_res
+        );
+
+        // With an existing validation_error, poll revalidation must run the full
+        // write-probe before clearing the error.
+        let errored = RwLock::new(ReceiveSettings::new(
+            dir_str,
+            false,
+            Some("not writable".to_string()),
+        ));
+        let err_res = revalidate_shared_save_dir_for_poll(&errored).await;
+        assert!(
+            err_res.is_err(),
+            "errored save_dir must still verify writability before recovering"
+        );
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let recovered = revalidate_shared_save_dir_for_poll(&errored).await;
+        assert!(
+            recovered.is_ok(),
+            "restored writable dir must recover cleanly: {:?}",
+            recovered
+        );
+        assert_eq!(errored.read().unwrap().validation_error, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bug #27 (P2): `simplify_windows_verbatim_str` strips `\\?\` and
+    /// `\\?\UNC\` prefixes for normal short paths while preserving them for
+    /// long paths (`>= 248` UTF-16 units), volume GUIDs, and trailing dot/space
+    /// components.
+    #[test]
+    fn audit_bug27_simplify_windows_verbatim_str_strips_short_paths_only() {
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\C:\Users\Alice\Downloads"),
+            r"C:\Users\Alice\Downloads"
+        );
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\UNC\fileserver\share\drop"),
+            r"\\fileserver\share\drop"
+        );
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\Volume{1234}\foo"),
+            r"\\?\Volume{1234}\foo"
+        );
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\C:\Users\trailing.\dir"),
+            r"\\?\C:\Users\trailing.\dir"
+        );
+        let long = format!(r"\\?\C:\{}", "a".repeat(250));
+        assert_eq!(simplify_windows_verbatim_str(&long), long);
+        assert_eq!(
+            simplify_windows_verbatim_str("/Users/alice/Downloads"),
+            "/Users/alice/Downloads"
+        );
+    }
+
+    /// Bug #40 (backend side): setting `INCOMING_ERROR_EMITTED` (as
+    /// `set_receive_settings` does on validation error) and calling
+    /// `RECEIVE_WAKE.notify_one()` on subsequent valid settings wakes the loop
+    /// and ensures the next healthy poll sees `had_error == true` and clears it.
+    #[tokio::test]
+    async fn audit_bug40_incoming_error_flag_wakes_and_clears_on_recovery() {
+        INCOMING_ERROR_EMITTED.store(true, std::sync::atomic::Ordering::Release);
+        RECEIVE_WAKE.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), RECEIVE_WAKE.notified())
+            .await
+            .expect("RECEIVE_WAKE permit must wake sleeping receive_loop immediately");
+        assert!(
+            INCOMING_ERROR_EMITTED.swap(false, std::sync::atomic::Ordering::AcqRel),
+            "first healthy poll after settings fix must observe prior error and emit recovery"
+        );
+        assert!(
+            !INCOMING_ERROR_EMITTED.load(std::sync::atomic::Ordering::Acquire),
+            "error flag must be cleared after emitting recovery"
+        );
     }
 }

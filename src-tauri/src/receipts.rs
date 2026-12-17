@@ -17,6 +17,9 @@ use tokio::sync::broadcast;
 
 /// Receipts older than this are pruned (contract: 24h, session-scoped v1).
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+/// Hard cap on retained receipts in memory so error/retry storms cannot grow
+/// the store unboundedly within the 24h retention window.
+const MAX_RETAINED_RECEIPTS: usize = 5_000;
 
 /// Recovery discriminator for failed receipts (contract: RecoveryInfo).
 /// `None` is part of the wire contract but not yet constructed by the
@@ -120,9 +123,11 @@ struct Inner {
     pending_inbox_acks: Vec<PendingInboxAck>,
     next_seq: u64,
     id_counter: u64,
-    /// Highest seq ever assigned, surviving pruning — used to detect that a
-    /// client's cursor predates pruned history even when the deque is empty.
-    highest_seq_ever: u64,
+    /// Highest seq actually pruned (by TTL or capacity cap) — used to detect
+    /// that a client's cursor predates pruned history without false `reset`
+    /// triggers when an existing receipt is updated and moved to the back with
+    /// a newer `seq`.
+    highest_pruned_seq: u64,
 }
 
 pub struct ReceiptStore {
@@ -139,7 +144,7 @@ static STORE: LazyLock<ReceiptStore> = LazyLock::new(|| ReceiptStore {
         pending_inbox_acks: Vec::new(),
         next_seq: 1,
         id_counter: 0,
-        highest_seq_ever: 0,
+        highest_pruned_seq: 0,
     }),
     events: broadcast::channel(128).0,
 });
@@ -172,13 +177,28 @@ impl ReceiptStore {
 
     fn prune_locked(inner: &mut Inner) {
         let cutoff = now_ms().saturating_sub(RETENTION_MS);
-        while let Some(front) = inner.receipts.front() {
-            if front.timestamp < cutoff {
-                inner.receipts.pop_front();
+        let mut highest_pruned = inner.highest_pruned_seq;
+        // Use `retain` rather than front-only popping because updating an older
+        // receipt moves it to the back with a fresh `seq` while preserving its
+        // original `timestamp`.
+        inner.receipts.retain(|r| {
+            if r.timestamp < cutoff {
+                if r.seq > highest_pruned {
+                    highest_pruned = r.seq;
+                }
+                false
             } else {
-                break;
+                true
+            }
+        });
+        while inner.receipts.len() > MAX_RETAINED_RECEIPTS {
+            if let Some(evicted) = inner.receipts.pop_front() {
+                if evicted.seq > highest_pruned {
+                    highest_pruned = evicted.seq;
+                }
             }
         }
+        inner.highest_pruned_seq = highest_pruned;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -199,9 +219,6 @@ impl ReceiptStore {
         let seq = inner.next_seq;
         inner.next_seq += 1;
         inner.id_counter += 1;
-        if seq > inner.highest_seq_ever {
-            inner.highest_seq_ever = seq;
-        }
         let id = format!("recv-{}-{:04x}", timestamp, inner.id_counter);
         let receipt = TransferReceipt {
             seq,
@@ -403,14 +420,70 @@ impl ReceiptStore {
         if let Some(idx) = found_idx {
             let seq = inner.next_seq;
             inner.next_seq += 1;
-            if seq > inner.highest_seq_ever {
-                inner.highest_seq_ever = seq;
-            }
             let mut cloned = inner.receipts[idx].clone();
             cloned.seq = seq;
             cloned.receive_id = Some(receive_id.to_string());
             inner.receipts.remove(idx);
             inner.receipts.push_back(cloned.clone());
+            Self::prune_locked(&mut inner);
+            let _ = STORE.events.send(cloned);
+        }
+    }
+
+    /// Clear any pending inbox-cleanup warning on the most recent `"saved"`
+    /// receipt for `(filename, saved_path)` (optionally scoped to `landing_id`)
+    /// and optionally update its `receive_id` so a retry attempt reconciles 1:1
+    /// even when the original saved receipt already carried an earlier
+    /// `receive_id`.
+    pub fn resolve_saved_pending_ack(
+        filename: &str,
+        saved_path: &str,
+        receive_id: Option<&str>,
+        landing_id: Option<&str>,
+    ) {
+        let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::resolve_saved_pending_ack_locked(
+            &mut inner, filename, saved_path, receive_id, landing_id,
+        );
+    }
+
+    fn resolve_saved_pending_ack_locked(
+        inner: &mut Inner,
+        filename: &str,
+        saved_path: &str,
+        receive_id: Option<&str>,
+        landing_id: Option<&str>,
+    ) {
+        let mut found_idx = None;
+        for (idx, r) in inner.receipts.iter().enumerate().rev() {
+            if r.status == "saved"
+                && r.filename == filename
+                && r.saved_path == saved_path
+                && (landing_id.is_none() || r.landing_id.as_deref() == landing_id)
+            {
+                found_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = found_idx {
+            let existing = &inner.receipts[idx];
+            let needs_warning_clear = existing.error.is_some();
+            let needs_receive_id =
+                receive_id.is_some() && existing.receive_id.as_deref() != receive_id;
+            if !needs_warning_clear && !needs_receive_id {
+                return;
+            }
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
+            let mut cloned = existing.clone();
+            cloned.seq = seq;
+            cloned.error = None;
+            if let Some(rid) = receive_id {
+                cloned.receive_id = Some(rid.to_string());
+            }
+            inner.receipts.remove(idx);
+            inner.receipts.push_back(cloned.clone());
+            Self::prune_locked(inner);
             let _ = STORE.events.send(cloned);
         }
     }
@@ -423,14 +496,11 @@ impl ReceiptStore {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Self::prune_locked(&mut inner);
 
-        let oldest = inner.receipts.front().map(|r| r.seq);
-        let reset = since_seq > 0
-            && match oldest {
-                // Non-empty: records between since_seq and oldest were pruned.
-                Some(oldest) => oldest > since_seq + 1,
-                // Empty: anything ever assigned past since_seq was pruned.
-                None => inner.highest_seq_ever > since_seq,
-            };
+        // Only signal `reset` when records at or after `since_seq + 1` were
+        // genuinely pruned (by TTL or capacity cap). Re-sequencing an existing
+        // receipt to the back creates a seq gap at the front without losing any
+        // history and must not trigger a false reset.
+        let reset = since_seq > 0 && inner.highest_pruned_seq > since_seq;
 
         let matching: Vec<TransferReceipt> = inner
             .receipts
@@ -619,12 +689,17 @@ impl ReceiptStore {
             .map(|a| a.arrival_id.clone())
     }
 
-    /// Snapshot all pending inbox acknowledgements (for tests and background
-    /// retry logic).
-    #[cfg(test)]
-    pub(crate) fn pending_inbox_acks_for_tests() -> Vec<PendingInboxAck> {
+    /// Snapshot all pending inbox acknowledgements for background retry logic
+    /// and tests.
+    pub(crate) fn snapshot_pending_inbox_acks() -> Vec<PendingInboxAck> {
         let inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.pending_inbox_acks.clone()
+    }
+
+    /// Snapshot all pending inbox acknowledgements (for tests).
+    #[cfg(test)]
+    pub(crate) fn pending_inbox_acks_for_tests() -> Vec<PendingInboxAck> {
+        Self::snapshot_pending_inbox_acks()
     }
 
     /// Assign stable per-arrival `landing_id`s to live daemon-discovered
@@ -643,16 +718,31 @@ impl ReceiptStore {
         let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
         // A lost DELETE response can leave pending state after the daemon
         // removed the file. Once an authoritative poll observes its absence
-        // (or replacement), retire the DELETE permission along with its ID.
+        // (or replacement), retire the DELETE permission along with its ID and
+        // clear the pending-cleanup warning on the corresponding saved receipt.
         // Otherwise a later same-name/same-size arrival inherits the old ID
         // and can be deleted without ever downloading its new contents.
+        let mut retired_acks = Vec::new();
         inner.pending_inbox_acks.retain(|pending| {
-            items.iter().any(|item| {
+            let still_present = items.iter().any(|item| {
                 item.name == pending.filename
                     && item.size == pending.size
                     && (item.landing_id.is_none() || item.landing_id == pending.arrival_id)
-            })
+            });
+            if !still_present {
+                retired_acks.push(pending.clone());
+            }
+            still_present
         });
+        for retired in retired_acks {
+            Self::resolve_saved_pending_ack_locked(
+                &mut inner,
+                &retired.filename,
+                &retired.saved_path,
+                None,
+                retired.arrival_id.as_deref(),
+            );
+        }
         let mut prev = std::mem::take(&mut inner.active_inbox_arrivals);
         let mut next = Vec::new();
         for item in items.iter_mut() {
@@ -731,11 +821,13 @@ impl ReceiptStore {
     /// Resolve an acknowledgement through its recorded landing path.
     /// Holistic Finding #4 + Oracle R2 P1: permit acknowledgement ONLY when:
     /// - priority 0: `receive_id` matches a previously saved receipt (idempotent retry), OR
-    /// - priority 1: `landing_id` matches a saved receipt (that is either
-    ///   uncorrelated or bound to the same `receive_id`).
+    /// - priority 1: `landing_id` matches a saved receipt (each `landing_id`
+    ///   uniquely identifies one arrival/CLI landing, so a concurrent or retry
+    ///   accept for that exact `landing_id` resolves cleanly without duplicate
+    ///   downloads).
     ///
     /// Uncorrelated receipts are NEVER matched by filename heuristics alone.
-    #[allow(dead_code)] // CLI acknowledgement on macOS/Windows
+    #[allow(dead_code)] // CLI & serialized LocalAPI acknowledgement
     pub fn saved_landing_to_ack(
         filename: &str,
         save_dir: &std::path::Path,
@@ -751,16 +843,13 @@ impl ReceiptStore {
                 .filter(|r| {
                     r.status == "saved"
                         && r.filename == filename
-                        && std::path::Path::new(&r.saved_path).parent() == Some(save_dir)
+                        && saved_parent_matches_dir(&r.saved_path, save_dir)
                 })
                 .filter_map(|r| {
                     let priority = if receive_id.is_some() && r.receive_id.as_deref() == receive_id
                     {
                         0
-                    } else if landing_id.is_some()
-                        && r.landing_id.as_deref() == landing_id
-                        && (r.receive_id.is_none() || r.receive_id.as_deref() == receive_id)
-                    {
+                    } else if landing_id.is_some() && r.landing_id.as_deref() == landing_id {
                         1
                     } else {
                         return None;
@@ -817,7 +906,7 @@ impl ReceiptStore {
         inner.pending_inbox_acks.clear();
         inner.next_seq = 1;
         inner.id_counter = 0;
-        inner.highest_seq_ever = 0;
+        inner.highest_pruned_seq = 0;
     }
 
     /// Test-only snapshot of recorded receipts in seq order.
@@ -916,6 +1005,46 @@ fn empty_dir_is_stale(modified: Option<std::time::SystemTime>, now: std::time::S
 /// sweep is non-destructive even when the age gate misjudges a live
 /// drain. A FRESH empty dir is left untouched so a concurrent in-flight
 /// drain that has not landed its first file yet is never disturbed.
+/// Compare the parent directory of `saved_path` against `save_dir`, stripping
+/// Windows `\\?\` verbatim prefixes so canonical and non-canonical Windows
+/// paths still match cleanly.
+fn saved_parent_matches_dir(saved_path: &str, save_dir: &std::path::Path) -> bool {
+    if std::path::Path::new(saved_path).parent() == Some(save_dir) {
+        return true;
+    }
+    let Some(dir_str) = save_dir.to_str() else {
+        return false;
+    };
+    let simplified_saved = crate::simplify_windows_verbatim_str(saved_path);
+    let simplified_dir = crate::simplify_windows_verbatim_str(dir_str);
+    if !cfg!(windows) && simplified_saved == saved_path && simplified_dir == dir_str {
+        return false;
+    }
+    let parent_trimmed = simplified_saved
+        .rsplit_once(['/', '\\'])
+        .map(|(p, _)| p.trim_end_matches(['/', '\\']))
+        .unwrap_or("");
+    let dir_trimmed = simplified_dir.trim_end_matches(['/', '\\']);
+    !parent_trimmed.is_empty() && parent_trimmed == dir_trimmed
+}
+
+/// Verify that `meta` (from `symlink_metadata`) represents a real, non-symlink
+/// directory owned by the current effective UID on Unix.
+pub(crate) fn is_trusted_staging_dir_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn scan_staging_dirs() -> Vec<StagingDir> {
     let mut dirs = Vec::new();
     let entries = match std::fs::read_dir(crate::tailscale::staging_root()) {
@@ -928,6 +1057,11 @@ pub fn scan_staging_dirs() -> Vec<StagingDir> {
             continue;
         }
         let path = entry.path();
+        // Never follow symlinks or touch directories owned by other users.
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) if is_trusted_staging_dir_meta(&m) => m,
+            _ => continue,
+        };
         // A3: never offer a group the active writer still owns.
         if crate::tailscale::is_active_staging(&path) {
             continue;
@@ -943,10 +1077,15 @@ pub fn scan_staging_dirs() -> Vec<StagingDir> {
                     match f {
                         Ok(e) => {
                             any_entry = true;
-                            if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                            if e.file_type()
+                                .map(|t| t.is_file() && !t.is_symlink())
+                                .unwrap_or(false)
+                            {
                                 files.push(StagingFile {
                                     name: e.file_name().to_string_lossy().to_string(),
-                                    size: e.metadata().map(|m| m.len()).unwrap_or(0),
+                                    size: std::fs::symlink_metadata(e.path())
+                                        .map(|m| m.len())
+                                        .unwrap_or(0),
                                 });
                             }
                         }
@@ -960,10 +1099,7 @@ pub fn scan_staging_dirs() -> Vec<StagingDir> {
             Err(_) => any_entry = true,
         }
         if !any_entry {
-            if empty_dir_is_stale(
-                entry.metadata().ok().and_then(|m| m.modified().ok()),
-                std::time::SystemTime::now(),
-            ) {
+            if empty_dir_is_stale(meta.modified().ok(), std::time::SystemTime::now()) {
                 match std::fs::remove_dir(&path) {
                     Ok(()) => log::debug!(
                         "scan_staging_dirs: swept empty staging dir left by interrupted run: '{}'",
@@ -988,8 +1124,10 @@ pub fn scan_staging_dirs() -> Vec<StagingDir> {
     dirs
 }
 
-/// Validate that `path` is a `taildrop-accept-*` directory directly under the
-/// staging root — recovery/discard commands must never touch arbitrary paths.
+/// Validate that `path` is a real, non-symlink, user-owned, non-active
+/// `taildrop-accept-*` directory directly under the staging root — recovery
+/// and discard commands must never touch arbitrary paths, symlinks, other
+/// users' directories, or active in-flight staging groups.
 pub fn validate_staging_path(path: &str) -> Result<std::path::PathBuf, String> {
     let p = std::path::Path::new(path);
     let name = p
@@ -1000,11 +1138,48 @@ pub fn validate_staging_path(path: &str) -> Result<std::path::PathBuf, String> {
         return Err(format!("'{}' is not a preserved staging directory", path));
     }
     let root = crate::tailscale::staging_root();
-    if p.parent() != Some(root.as_path()) && p.parent() != root.canonicalize().ok().as_deref() {
+    let parent_matches = p.parent() == Some(root.as_path())
+        || p.parent() == root.canonicalize().ok().as_deref()
+        || p.parent()
+            .and_then(|par| par.to_str())
+            .zip(root.to_str())
+            .is_some_and(|(par, r)| {
+                crate::simplify_windows_verbatim_str(par) == crate::simplify_windows_verbatim_str(r)
+            });
+    if !parent_matches {
         return Err(format!(
             "'{}' is not directly under the staging root directory",
             path
         ));
+    }
+    if crate::tailscale::is_active_staging(p) {
+        return Err(format!(
+            "'{}' is currently active and cannot be recovered or discarded while in use",
+            path
+        ));
+    }
+    match std::fs::symlink_metadata(p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("'{}' is a symlink, not a staging directory", path));
+            }
+            if !meta.is_dir() {
+                return Err(format!("'{}' is not a staging directory", path));
+            }
+            if !is_trusted_staging_dir_meta(&meta) {
+                return Err(format!("'{}' is not owned by the current user", path));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Non-existent path under staging root is safe to pass through to
+            // callers, which report their specific missing-dir error.
+        }
+        Err(e) => {
+            return Err(format!(
+                "Cannot inspect staging directory '{}': {}",
+                path, e
+            ));
+        }
     }
     Ok(p.to_path_buf())
 }
@@ -1166,7 +1341,7 @@ mod tests {
         let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         assert!(validate_staging_path("/etc").is_err());
         assert!(validate_staging_path("/tmp/whatever").is_err());
-        let inside = std::env::temp_dir().join("taildrop-accept-deadbeef");
+        let inside = crate::tailscale::staging_root().join("taildrop-accept-deadbeef");
         let s = inside.to_string_lossy().to_string();
         // Path construction is valid even if the dir doesn't exist.
         assert!(validate_staging_path(&s).is_ok());
@@ -1585,6 +1760,206 @@ mod tests {
         assert_eq!(
             received, 80,
             "all 40 saves + 40 attaches must be observed in order"
+        );
+    }
+
+    /// Bug #6: `scan_staging_dirs` and `validate_staging_path` must reject
+    /// symlinks under the staging root so a planted symlink can never escape
+    /// into arbitrary user directories.
+    #[cfg(unix)]
+    #[test]
+    fn audit_bug6_scan_and_validate_reject_staging_symlinks() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _iso = crate::tailscale::staging_guard::StagingRootGuard::new("bug6_symlink");
+        let base = crate::tailscale::staging_root();
+
+        let victim = std::env::temp_dir().join(format!("taildrop_victim_{}", now_ms()));
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("secret.key"), b"private").unwrap();
+
+        let evil_link = base.join("taildrop-accept-evil");
+        std::os::unix::fs::symlink(&victim, &evil_link).unwrap();
+
+        let dirs = scan_staging_dirs();
+        assert!(
+            !dirs.iter().any(|d| d.path == evil_link.to_string_lossy()),
+            "symlinked staging dir must never be offered by scan_staging_dirs"
+        );
+        let err = validate_staging_path(&evil_link.to_string_lossy())
+            .expect_err("validate_staging_path must reject symlink");
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&victim);
+    }
+
+    /// Bug #6: `validate_staging_path` must reject currently active staging
+    /// directories so recover/discard cannot race an in-flight transfer.
+    #[test]
+    fn audit_bug6_validate_rejects_active_staging_dir() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _iso = crate::tailscale::staging_guard::StagingRootGuard::new("bug6_active");
+        let base = crate::tailscale::staging_root();
+        let active = base.join("taildrop-accept-inuse");
+        std::fs::create_dir_all(&active).unwrap();
+
+        let guard = crate::tailscale::ActiveStagingGuard::new(&active);
+        let err = validate_staging_path(&active.to_string_lossy())
+            .expect_err("active staging dir must be rejected");
+        assert!(err.contains("currently active"), "unexpected error: {err}");
+
+        drop(guard);
+        assert!(
+            validate_staging_path(&active.to_string_lossy()).is_ok(),
+            "released staging dir must validate cleanly"
+        );
+    }
+
+    /// Bug #25: `resolve_saved_pending_ack` clears the cleanup warning and
+    /// attaches the retry `receive_id` even when the original saved receipt
+    /// already carried an earlier `receive_id`; `reconcile_inbox_arrivals` also
+    /// clears warnings when a pending ack's inbox item disappears.
+    #[test]
+    fn audit_bug25_resolve_saved_pending_ack_clears_warning_and_updates_receive_id() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        ReceiptStore::reset_for_tests();
+
+        let saved = ReceiptStore::record_saved_with_landing_and_warning(
+            "doc.pdf",
+            "/save/doc.pdf",
+            100,
+            None,
+            Some("recv-initial".into()),
+            Some("inbox-1".into()),
+            Some("Saved locally, but Tailscale inbox cleanup failed (will retry): err".into()),
+        );
+        assert!(saved.error.is_some());
+
+        ReceiptStore::resolve_saved_pending_ack(
+            "doc.pdf",
+            "/save/doc.pdf",
+            Some("recv-retry"),
+            Some("inbox-1"),
+        );
+        let snap = ReceiptStore::snapshot_for_tests();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].error, None, "warning must be cleared on retry");
+        assert_eq!(
+            snap[0].receive_id.as_deref(),
+            Some("recv-retry"),
+            "retry receive_id must be reconciled"
+        );
+        assert!(snap[0].seq > saved.seq, "seq must advance");
+
+        // Also test auto-clearing warning when an authoritative empty poll
+        // retires a PendingInboxAck whose DELETE response was lost.
+        ReceiptStore::reset_for_tests();
+        let mut items = vec![crate::tailscale::IncomingFile {
+            name: "gone.bin".into(),
+            size: 42,
+            peer_name: None,
+            landing_id: None,
+        }];
+        ReceiptStore::reconcile_inbox_arrivals(&mut items);
+        let lid = items[0].landing_id.clone().unwrap();
+        ReceiptStore::record_pending_inbox_ack(
+            "gone.bin",
+            42,
+            "/save/gone.bin",
+            Some("r1".into()),
+            Some(lid.clone()),
+        );
+        ReceiptStore::record_saved_with_landing_and_warning(
+            "gone.bin",
+            "/save/gone.bin",
+            42,
+            None,
+            Some("r1".into()),
+            Some(lid),
+            Some("Saved locally, but Tailscale inbox cleanup failed (will retry): lost".into()),
+        );
+        ReceiptStore::reconcile_inbox_arrivals(&mut []);
+        let snap2 = ReceiptStore::snapshot_for_tests();
+        assert_eq!(
+            snap2[0].error, None,
+            "disappeared inbox item must clear stale pending-ack warning"
+        );
+    }
+
+    /// Bug #27: parent matching strips Windows `\\?\` verbatim prefixes so
+    /// canonical and non-canonical Windows save paths still match.
+    #[test]
+    fn audit_bug27_saved_parent_matches_across_windows_verbatim_prefix() {
+        assert!(saved_parent_matches_dir(
+            r"\\?\C:\Users\Alice\Downloads\file.txt",
+            std::path::Path::new(r"C:\Users\Alice\Downloads"),
+        ));
+        assert!(saved_parent_matches_dir(
+            r"C:\Users\Alice\Downloads\file.txt",
+            std::path::Path::new(r"\\?\C:\Users\Alice\Downloads"),
+        ));
+    }
+
+    /// Bug #28: updating receipts via `attach_receive_id_to_saved_landing` must
+    /// never trigger a false `reset: true`, must still prune expired receipts
+    /// that were moved behind fresher ones, and must enforce `MAX_RETAINED_RECEIPTS`.
+    #[test]
+    fn audit_bug28_no_false_reset_prunes_moved_expired_and_caps_memory() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        ReceiptStore::reset_for_tests();
+
+        let r1 = ReceiptStore::record_saved("a.txt", "/tmp/a.txt", 1, None);
+        let r2 = ReceiptStore::record_saved("b.txt", "/tmp/b.txt", 1, None);
+        let r3 = ReceiptStore::record_saved("c.txt", "/tmp/c.txt", 1, None);
+        assert_eq!((r1.seq, r2.seq, r3.seq), (1, 2, 3));
+
+        // Update front receipts r1 and r2 -> moved to back with seq 4, 5.
+        ReceiptStore::attach_receive_id_to_saved("a.txt", "/tmp/a.txt", "rid-1");
+        ReceiptStore::attach_receive_id_to_saved("b.txt", "/tmp/b.txt", "rid-2");
+
+        // Nothing was pruned; client at since_seq=1 must NOT get reset=true!
+        let page = page_public(1, 10);
+        assert!(
+            !page.reset,
+            "re-sequencing existing receipts must not trigger false reset"
+        );
+        let seqs: Vec<u64> = page.receipts.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![3, 4, 5]);
+
+        // Expired receipt moved behind a fresh receipt must still be pruned.
+        ReceiptStore::reset_for_tests();
+        let now = now_ms();
+        ReceiptStore::record_saved_at("almost.txt", "/tmp/almost.txt", now - RETENTION_MS + 100);
+        ReceiptStore::record_saved("fresh.txt", "/tmp/fresh.txt", 1, None);
+        ReceiptStore::attach_receive_id_to_saved("almost.txt", "/tmp/almost.txt", "rid-old");
+        // Manually backdate the moved entry past RETENTION_MS and verify retain prunes it.
+        {
+            let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.receipts.back_mut().unwrap().timestamp = now - RETENTION_MS - 10_000;
+        }
+        let page = page_public(0, 10);
+        assert_eq!(page.receipts.len(), 1);
+        assert_eq!(
+            page.receipts[0].filename, "fresh.txt",
+            "expired receipt moved behind fresh entry must be pruned"
+        );
+
+        // Hard capacity cap prevents unbounded memory growth.
+        ReceiptStore::reset_for_tests();
+        for i in 0..(MAX_RETAINED_RECEIPTS + 50) {
+            ReceiptStore::record_saved(&format!("f-{i}.txt"), "/tmp/f.txt", 1, None);
+        }
+        let snap = ReceiptStore::snapshot_for_tests();
+        assert_eq!(
+            snap.len(),
+            MAX_RETAINED_RECEIPTS,
+            "store must enforce MAX_RETAINED_RECEIPTS cap"
+        );
+        let stale_page = page_public(10, 10);
+        assert!(
+            stale_page.reset,
+            "cursor predating capacity-evicted receipts must signal reset"
         );
     }
 }
