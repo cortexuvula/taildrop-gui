@@ -588,7 +588,8 @@ test.describe('browser peer behaviors', () => {
     await expect(err).toContainText('timed out waiting for the server');
 
     // 1. No false write-capability banner or read-only badge on remote error.
-    await expect(rightPane.locator('.pane-capability-banner')).toHaveCount(0);
+    await expect(rightPane.locator('.pane-notice')).toHaveCount(0);
+    await expect(rightPane.getByText(/Remote writes unavailable/i)).toHaveCount(0);
     await expect(rightPane.locator('.footer-ro')).toHaveCount(0);
 
     // 2. Retry button uses the dark theme primary accent styling (never default browser white/gray).
