@@ -239,11 +239,13 @@ pub enum AgentReply {
 #[derive(Default)]
 pub struct ReplyReader {
     total: usize,
+    pending_tag: Option<u8>,
+    field: Vec<u8>,
 }
 
 impl ReplyReader {
     pub fn new() -> Self {
-        Self { total: 0 }
+        Self::default()
     }
 
     /// Next reply record; `Ok(None)` on a clean EOF before `Z` (the agent
@@ -252,15 +254,22 @@ impl ReplyReader {
         &mut self,
         ch: &mut dyn ExecChannel,
     ) -> Result<Option<AgentReply>, BrowserError> {
-        let tag = match self.read_byte(ch).await? {
-            Some(b) => b,
-            None => return Ok(None),
+        // Cancellation may interrupt a field between bytes. Keep its tag and
+        // bytes on the reader so settlement resumes the same record.
+        let tag = match self.pending_tag {
+            Some(tag) => tag,
+            None => match self.read_byte(ch).await? {
+                Some(b) => b,
+                None => return Ok(None),
+            },
         };
         match tag {
             b'Z' => Ok(Some(AgentReply::Done)),
             b'K' => Ok(Some(AgentReply::Cancelled)),
             b'C' | b'E' => {
+                self.pending_tag = Some(tag);
                 let rel = self.read_field(ch).await?;
+                self.pending_tag = None;
                 Ok(Some(if tag == b'C' {
                     AgentReply::Conflict(rel)
                 } else {
@@ -274,17 +283,16 @@ impl ReplyReader {
     }
 
     async fn read_byte(&mut self, ch: &mut dyn ExecChannel) -> Result<Option<u8>, BrowserError> {
-        self.bump(1)?;
         let mut b = [0u8; 1];
         let n = ch.read(&mut b).await?;
         if n == 0 {
             return Ok(None);
         }
+        self.bump(1)?;
         Ok(Some(b[0]))
     }
 
     async fn read_field(&mut self, ch: &mut dyn ExecChannel) -> Result<String, BrowserError> {
-        let mut v: Vec<u8> = Vec::new();
         loop {
             match self.read_byte(ch).await? {
                 None => {
@@ -294,8 +302,8 @@ impl ReplyReader {
                 }
                 Some(0) => break,
                 Some(b) => {
-                    v.push(b);
-                    if v.len() > MAX_FIELD_BYTES {
+                    self.field.push(b);
+                    if self.field.len() > MAX_FIELD_BYTES {
                         return Err(BrowserError::other(
                             "the remote helper sent a name longer than the protocol cap",
                         ));
@@ -303,7 +311,7 @@ impl ReplyReader {
                 }
             }
         }
-        Ok(String::from_utf8_lossy(&v).into_owned())
+        Ok(String::from_utf8_lossy(&std::mem::take(&mut self.field)).into_owned())
     }
 
     fn bump(&mut self, n: usize) -> Result<(), BrowserError> {
@@ -634,145 +642,154 @@ impl CopySink for AgentSink {
         // Keep stdin open during placement so `agent.pl`'s `check_cancel` can
         // receive `X` (or EOF) cooperatively before every mutation.
 
-        let mut conflicts = Vec::new();
         let mut errors = Vec::new();
-        let mut reader = ReplyReader::new();
-        let mut done = false;
-        let mut agent_cancelled = false;
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= place_deadline {
-                let _ = self.close_stdin().await;
-                return Err(BrowserError::new(
-                    ErrorKind::Unreachable,
-                    "timed out waiting for the remote copy helper to finish placing files",
-                )
-                .with_destination_changed(true));
-            }
-            let step_wait = std::cmp::min(io_wait, place_deadline - now);
-            let next_reply = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                _ = sink_cancel.cancelled() => None,
-                res = tokio::time::timeout(step_wait, reader.next(self.ch.as_mut())) => {
-                    match res {
-                        Ok(inner) => Some(inner.map_err(|e| e.with_destination_changed(true))?),
-                        Err(_) => {
-                            let _ = self.close_stdin().await;
-                            return Err(BrowserError::new(
-                                ErrorKind::Unreachable,
-                                "timed out reading placement status from the remote copy helper",
+        let result = async {
+            let mut conflicts = Vec::new();
+            let mut reader = ReplyReader::new();
+            let mut done = false;
+            let mut agent_cancelled = false;
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= place_deadline {
+                    let _ = self.close_stdin().await;
+                    return Err(BrowserError::new(
+                        ErrorKind::Unreachable,
+                        "timed out waiting for the remote copy helper to finish placing files",
+                    )
+                    .with_destination_changed(true));
+                }
+                let step_wait = std::cmp::min(io_wait, place_deadline - now);
+                let next_reply = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    _ = sink_cancel.cancelled() => None,
+                    res = tokio::time::timeout(step_wait, reader.next(self.ch.as_mut())) => {
+                        match res {
+                            Ok(inner) => Some(inner.map_err(|e| e.with_destination_changed(true))?),
+                            Err(_) => {
+                                let _ = self.close_stdin().await;
+                                return Err(BrowserError::new(
+                                    ErrorKind::Unreachable,
+                                    "timed out reading placement status from the remote copy helper",
+                                )
+                                .with_destination_changed(true));
+                            }
+                        }
+                    }
+                };
+                let Some(reply) = next_reply else {
+                    // Cooperative cross-process cancellation (Holistic Finding #6):
+                    // send `X` + EOF, await agent's `K`/settlement and clean exit.
+                    if !self.stdin_closed {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(2), self.ch.write_all(b"X")).await;
+                    }
+                    let _ = self.close_stdin().await;
+                    let settle_deadline = tokio::time::Instant::now() + CLEANUP_WAIT;
+                    let mut settled_reply = false;
+                    while tokio::time::Instant::now() < settle_deadline {
+                        let rem =
+                            settle_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        match tokio::time::timeout(rem, reader.next(self.ch.as_mut())).await {
+                            Ok(Ok(Some(AgentReply::Cancelled))) | Ok(Ok(Some(AgentReply::Done))) => {
+                                settled_reply = true;
+                                break;
+                            }
+                            Ok(Ok(Some(AgentReply::Conflict(_)))) => continue,
+                            Ok(Ok(Some(AgentReply::Error(rel)))) => errors.push((
+                                rel,
+                                "the other machine couldn't move it into place".to_string(),
+                            )),
+                            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                        }
+                    }
+                    let rem = settle_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let rc = self.ch.wait_exit(rem.max(Duration::from_millis(500))).await;
+                    if rc.is_some() {
+                        self.placed = true;
+                    }
+                    return match rc {
+                        Some(0) if settled_reply => {
+                            Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                                .with_destination_changed(true))
+                        }
+                        Some(0) => Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                            .with_destination_changed(true)),
+                        Some(code) => {
+                            let fail = self.agent_failure(Some(code));
+                            Err(BrowserError::new(
+                                fail.kind,
+                                format!("Cancelled ({})", fail.message),
                             )
-                            .with_destination_changed(true));
+                            .with_destination_changed(true))
                         }
+                        None => Err(BrowserError::new(
+                            ErrorKind::Unreachable,
+                            format!(
+                                "Cancelled (remote copy helper did not exit within {}s of cancellation; stage '{}' may remain)",
+                                CLEANUP_WAIT.as_secs(),
+                                self.stage_name
+                            ),
+                        )
+                        .with_destination_changed(true)),
+                    };
+                };
+                match reply {
+                    Some(AgentReply::Conflict(rel)) => conflicts.push(rel),
+                    Some(AgentReply::Error(rel)) => errors.push((
+                        rel,
+                        "the other machine couldn't move it into place".to_string(),
+                    )),
+                    Some(AgentReply::Cancelled) => {
+                        agent_cancelled = true;
+                        break;
                     }
-                }
-            };
-            let Some(reply) = next_reply else {
-                // Cooperative cross-process cancellation (Holistic Finding #6):
-                // send `X` + EOF, await agent's `K`/settlement and clean exit.
-                if !self.stdin_closed {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(2), self.ch.write_all(b"X")).await;
-                }
-                let _ = self.close_stdin().await;
-                let settle_deadline = tokio::time::Instant::now() + CLEANUP_WAIT;
-                let mut settled_reply = false;
-                while tokio::time::Instant::now() < settle_deadline {
-                    let rem =
-                        settle_deadline.saturating_duration_since(tokio::time::Instant::now());
-                    match tokio::time::timeout(rem, reader.next(self.ch.as_mut())).await {
-                        Ok(Ok(Some(AgentReply::Cancelled))) | Ok(Ok(Some(AgentReply::Done))) => {
-                            settled_reply = true;
-                            break;
-                        }
-                        Ok(Ok(Some(AgentReply::Conflict(_))))
-                        | Ok(Ok(Some(AgentReply::Error(_)))) => continue,
-                        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                    Some(AgentReply::Done) => {
+                        done = true;
+                        break;
                     }
+                    None => break,
                 }
-                let rem = settle_deadline.saturating_duration_since(tokio::time::Instant::now());
-                let rc = self.ch.wait_exit(rem.max(Duration::from_millis(500))).await;
+            }
+            let _ = self.close_stdin().await;
+            let remaining = place_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let rc = self
+                .ch
+                .wait_exit(remaining.max(Duration::from_secs(1)))
+                .await;
+            if agent_cancelled {
                 if rc.is_some() {
                     self.placed = true;
                 }
                 return match rc {
-                    Some(0) if settled_reply => {
+                    Some(0) => {
                         Err(BrowserError::new(ErrorKind::Other, "Cancelled")
                             .with_destination_changed(true))
                     }
-                    Some(0) => Err(BrowserError::new(ErrorKind::Other, "Cancelled")
-                        .with_destination_changed(true)),
-                    Some(code) => {
-                        let fail = self.agent_failure(Some(code));
-                        Err(BrowserError::new(
-                            fail.kind,
-                            format!("Cancelled ({})", fail.message),
+                    other => {
+                        let fail = self.agent_failure(other);
+                        Err(
+                            BrowserError::new(fail.kind, format!("Cancelled ({})", fail.message))
+                                .with_destination_changed(true),
                         )
-                        .with_destination_changed(true))
                     }
-                    None => Err(BrowserError::new(
-                        ErrorKind::Unreachable,
-                        format!(
-                            "Cancelled (remote copy helper did not exit within {}s of cancellation; stage '{}' may remain)",
-                            CLEANUP_WAIT.as_secs(),
-                            self.stage_name
-                        ),
-                    )
-                    .with_destination_changed(true)),
                 };
-            };
-            match reply {
-                Some(AgentReply::Conflict(rel)) => conflicts.push(rel),
-                Some(AgentReply::Error(rel)) => errors.push((
-                    rel,
-                    "the other machine couldn't move it into place".to_string(),
-                )),
-                Some(AgentReply::Cancelled) => {
-                    agent_cancelled = true;
-                    break;
-                }
-                Some(AgentReply::Done) => {
-                    done = true;
-                    break;
-                }
-                None => break,
             }
-        }
-        let _ = self.close_stdin().await;
-        let remaining = place_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let rc = self
-            .ch
-            .wait_exit(remaining.max(Duration::from_secs(1)))
-            .await;
-        if agent_cancelled {
-            if rc.is_some() {
-                self.placed = true;
+            if !done {
+                return Err(self.agent_failure(rc).with_destination_changed(true));
             }
-            return match rc {
+            match rc {
                 Some(0) => {
-                    Err(BrowserError::new(ErrorKind::Other, "Cancelled")
-                        .with_destination_changed(true))
+                    self.placed = true;
+                    Ok(conflicts)
                 }
-                other => {
-                    let fail = self.agent_failure(other);
-                    Err(
-                        BrowserError::new(fail.kind, format!("Cancelled ({})", fail.message))
-                            .with_destination_changed(true),
-                    )
-                }
-            };
-        }
-        if !done {
-            return Err(self.agent_failure(rc).with_destination_changed(true));
-        }
-        match rc {
-            Some(0) => {
-                self.placed = true;
-                Ok((conflicts, errors))
+                other => Err(self.agent_failure(other).with_destination_changed(true)),
             }
-            other => Err(self.agent_failure(other).with_destination_changed(true)),
         }
+        .await;
+        let conflicts =
+            result.map_err(|err| crate::browser::transfer::with_placement_errors(err, &errors))?;
+        Ok((conflicts, errors))
     }
 
     async fn remove(&mut self) -> Result<(), BrowserError> {
@@ -3033,6 +3050,8 @@ mod loopback_tests {
             cancel: CancellationToken,
             reply: Vec<u8>,
             pos: usize,
+            cancel_at: usize,
+            signalled: bool,
         }
         #[async_trait]
         impl ExecChannel for CancelReplyChannel {
@@ -3041,16 +3060,17 @@ mod loopback_tests {
                 Ok(())
             }
             async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+                if !self.signalled && self.pos == self.cancel_at {
+                    self.signalled = true;
+                    self.cancel.cancel();
+                    std::future::pending::<()>().await;
+                }
                 if self.pos >= self.reply.len() {
                     return Ok(0);
                 }
                 let n = buf.len().min(self.reply.len() - self.pos);
                 buf[..n].copy_from_slice(&self.reply[self.pos..self.pos + n]);
                 self.pos += n;
-                // Cancel as soon as the first conflict record (`Citem0\0`) finishes.
-                if self.pos == b"Citem0\0".len() {
-                    self.cancel.cancel();
-                }
                 Ok(n)
             }
             async fn close_stdin(&mut self) -> Result<(), BrowserError> {
@@ -3066,40 +3086,53 @@ mod loopback_tests {
             }
         }
 
-        let written = Arc::new(Mutex::new(Vec::new()));
-        let stdin_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancel = CancellationToken::new();
-        let ch = Box::new(CancelReplyChannel {
-            written: Arc::clone(&written),
-            stdin_closed: Arc::clone(&stdin_closed),
-            cancel: cancel.clone(),
-            reply: b"Citem0\0K".to_vec(),
-            pos: 0,
-        });
-        let mut sink = AgentSink {
-            ch,
-            stage_name: stage_dir_name("0123456789abcdef"),
-            stdin_closed: false,
-            placement_started: false,
-            placed: false,
-            io_wait: Duration::from_secs(5),
-            place_wait: Duration::from_secs(5),
-            cancel: cancel.clone(),
-        };
-        let err = sink
-            .place_selective(&["item0".into(), "item1".into()], false, None, &cancel)
-            .await
-            .expect_err("mid-placement cancel must return Cancelled");
-        assert!(crate::browser::transfer::is_cancelled(&err), "{err:?}");
-        assert_eq!(err.destination_changed, Some(true));
-        assert!(stdin_closed.load(std::sync::atomic::Ordering::SeqCst));
-        {
-            let bytes = written.lock().unwrap();
+        // Exercise cancellation between records and halfway through a field.
+        for cancel_at in [3, b"Eitem0\0".len()] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let stdin_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel = CancellationToken::new();
+            let ch = Box::new(CancelReplyChannel {
+                written: Arc::clone(&written),
+                stdin_closed: Arc::clone(&stdin_closed),
+                cancel: cancel.clone(),
+                reply: b"Eitem0\0Eitem1\0K".to_vec(),
+                pos: 0,
+                cancel_at,
+                signalled: false,
+            });
+            let mut sink = AgentSink {
+                ch,
+                stage_name: stage_dir_name("0123456789abcdef"),
+                stdin_closed: false,
+                placement_started: false,
+                placed: false,
+                io_wait: Duration::from_secs(5),
+                place_wait: Duration::from_secs(5),
+                cancel: cancel.clone(),
+            };
+            let err = sink
+                .place_selective(&["item0".into(), "item1".into()], false, None, &cancel)
+                .await
+                .expect_err("mid-placement cancel must return Cancelled");
+            assert!(crate::browser::transfer::is_cancelled(&err), "{err:?}");
+            assert_eq!(err.destination_changed, Some(true));
             assert!(
-                bytes.ends_with(b"ZX"),
-                "AgentSink must send Z then X on post-Z cancel (tail={:?})",
-                &bytes[bytes.len().saturating_sub(4)..]
+                err.message.contains("item0"),
+                "must preserve earlier placement errors: {err:?}"
             );
+            assert!(
+                err.message.contains("item1"),
+                "must preserve errors read while settling: {err:?}"
+            );
+            assert!(stdin_closed.load(std::sync::atomic::Ordering::SeqCst));
+            {
+                let bytes = written.lock().unwrap();
+                assert!(
+                    bytes.ends_with(b"ZX"),
+                    "AgentSink must send Z then X on post-Z cancel (tail={:?})",
+                    &bytes[bytes.len().saturating_sub(4)..]
+                );
+            }
         }
 
         // 2. Real loopback `perl` execution of vendored `agent.pl`: stage a

@@ -1372,5 +1372,60 @@ async fn holistic_u3_f6_win_agent_cancel_before_z_sends_x_and_settles() {
     );
 }
 
+#[tokio::test]
+async fn cancelled_windows_placement_preserves_reported_errors() {
+    struct CancelOnErrorChannel {
+        cancel: CancellationToken,
+        pos: usize,
+    }
+    #[async_trait]
+    impl ExecChannel for CancelOnErrorChannel {
+        async fn write_all(&mut self, _: &[u8]) -> Result<(), BrowserError> {
+            Ok(())
+        }
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+            let reply = b"Efailed.txt\0Z";
+            let n = buf.len().min(reply.len() - self.pos);
+            buf[..n].copy_from_slice(&reply[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos == b"Efailed.txt\0".len() {
+                self.cancel.cancel();
+            }
+            Ok(n)
+        }
+        async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+            Ok(())
+        }
+        async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+            Some(0)
+        }
+        fn stderr_tail(&self) -> String {
+            String::new()
+        }
+    }
+    let cancel = CancellationToken::new();
+    let mut sink = WinAgentSink::start_with_cancel(
+        Box::new(CancelOnErrorChannel {
+            cancel: cancel.clone(),
+            pos: 0,
+        }),
+        proven(),
+        "C:/data",
+        "0123456789abcdef",
+        false,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let err = sink
+        .place_selective(&["failed.txt".into()], false, None, &cancel)
+        .await
+        .expect_err("cancelled placement must preserve the earlier helper error");
+    assert!(crate::browser::transfer::is_cancelled(&err), "{err:?}");
+    assert!(err.message.contains("failed.txt"), "{err:?}");
+    assert!(err.message.contains("placement failed"), "{err:?}");
+    sink.remove().await.unwrap();
+}
+
 #[cfg(windows)]
 mod windows;

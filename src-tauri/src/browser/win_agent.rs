@@ -781,52 +781,58 @@ impl CopySink for WinAgentSink {
         self.write(b"Z").await?;
         self.eof().await?;
         let mut reader = ReplyReader::new();
-        let mut conflicts = Vec::new();
         let mut errors = Vec::new();
-        let mut done = false;
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(timeout_error().with_destination_changed(true));
-            }
-            let rem = deadline - now;
-            let step = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                _ = sink_cancel.cancelled() => None,
-                r = tokio::time::timeout(rem, reader.next(self.ch.as_mut())) => {
-                    match r {
-                        Ok(inner) => Some(inner?),
-                        Err(_) => return Err(timeout_error().with_destination_changed(true)),
+        let result = async {
+            let mut conflicts = Vec::new();
+            let mut done = false;
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(timeout_error().with_destination_changed(true));
+                }
+                let rem = deadline - now;
+                let step = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    _ = sink_cancel.cancelled() => None,
+                    r = tokio::time::timeout(rem, reader.next(self.ch.as_mut())) => {
+                        match r {
+                            Ok(inner) => Some(inner?),
+                            Err(_) => return Err(timeout_error().with_destination_changed(true)),
+                        }
+                    }
+                };
+                let Some(reply_opt) = step else {
+                    return Err(self.cancel_and_settle().await);
+                };
+                let Some(reply) = reply_opt else {
+                    break;
+                };
+                match reply {
+                    AgentReply::Conflict(p) => conflicts.push(p),
+                    AgentReply::Error(p) => {
+                        errors.push((p, "Windows helper placement failed".to_owned()))
+                    }
+                    AgentReply::Cancelled => {
+                        return Err(self.cancel_and_settle().await);
+                    }
+                    AgentReply::Done => {
+                        done = true;
+                        break;
                     }
                 }
-            };
-            let Some(reply_opt) = step else {
-                return Err(self.cancel_and_settle().await);
-            };
-            let Some(reply) = reply_opt else {
-                break;
-            };
-            match reply {
-                AgentReply::Conflict(p) => conflicts.push(p),
-                AgentReply::Error(p) => {
-                    errors.push((p, "Windows helper placement failed".to_owned()))
-                }
-                AgentReply::Cancelled => {
-                    return Err(self.cancel_and_settle().await);
-                }
-                AgentReply::Done => {
-                    done = true;
-                    break;
-                }
             }
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let rc = self.ch.wait_exit(rem.max(Duration::from_secs(1))).await;
+            if !done || rc != Some(0) {
+                return Err(self.agent.failure(rc, &self.ch.stderr_tail()));
+            }
+            self.placed = true;
+            Ok(conflicts)
         }
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let rc = self.ch.wait_exit(rem.max(Duration::from_secs(1))).await;
-        if !done || rc != Some(0) {
-            return Err(self.agent.failure(rc, &self.ch.stderr_tail()));
-        }
-        self.placed = true;
+        .await;
+        let conflicts =
+            result.map_err(|err| crate::browser::transfer::with_placement_errors(err, &errors))?;
         Ok((conflicts, errors))
     }
     async fn remove(&mut self) -> Result<(), BrowserError> {

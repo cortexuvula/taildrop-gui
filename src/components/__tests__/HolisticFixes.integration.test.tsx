@@ -349,6 +349,35 @@ describe("Holistic U4 fixes (#21–#26)", () => {
     expect(formatSpy).not.toHaveBeenCalled();
   });
 
+  it("#23 FilePane renders entries with timestamps outside the Date range", () => {
+    const rows: PaneRow[] = [{
+      rowKind: "entry",
+      entry: {
+        name: "future.txt", type: "file", size: 1,
+        mtime: Number.MAX_SAFE_INTEGER, link: false, perm: 0o644,
+      },
+    }];
+    expect(() => render(
+      <FilePane
+        paneId="left"
+        pane={makePane(rows)}
+        machines={[]}
+        active
+        writable
+        userFor={() => null}
+        onFocusPane={vi.fn()}
+        onPickMachine={vi.fn()}
+        onChangeUser={vi.fn()}
+        onMkdir={vi.fn()}
+        onRename={vi.fn()}
+        onDelete={vi.fn()}
+        filterOpen={false}
+        onFilterClose={vi.fn()}
+      />,
+    )).not.toThrow();
+    expect(screen.getByRole("option").textContent).toContain("future.txt");
+  });
+
   it("#24 NameDialog closes on Escape pressed inside its focused input and still submits on Enter", () => {
     const onClose = vi.fn();
     const onConfirm = vi.fn();

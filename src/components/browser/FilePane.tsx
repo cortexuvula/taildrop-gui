@@ -57,6 +57,7 @@ export interface FilePaneProps {
 function formatDate(mtimeSecs: number, currentYear: number): string {
   if (!Number.isFinite(mtimeSecs) || mtimeSecs <= 0) return "";
   const d = new Date(mtimeSecs * 1000);
+  if (!Number.isFinite(d.getTime())) return "";
   return d.getFullYear() === currentYear
     ? DATE_FMT_SAME_YEAR.format(d)
     : DATE_FMT_OTHER_YEAR.format(d);

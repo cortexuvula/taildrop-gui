@@ -2806,6 +2806,16 @@ mod platform {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| "Invalid filename".to_string())?;
+            // Explicit CLI landing identities and receive retries refer to
+            // saved bytes even if the local socket has become available again.
+            if let Some(recorded) = super::acknowledge_already_received(
+                &name,
+                &save_dir,
+                receive_id.as_deref(),
+                landing_id.as_deref(),
+            ) {
+                return Ok(recorded);
+            }
             let dir_path = std::path::Path::new(&save_dir);
             std::fs::create_dir_all(dir_path).map_err(|e| {
                 format!(
@@ -2937,14 +2947,6 @@ mod platform {
                         "macOS: socket unavailable ({}), falling back to CLI",
                         socket_err
                     );
-                    if let Some(recorded) = super::acknowledge_already_received(
-                        &name,
-                        &save_dir,
-                        receive_id.as_deref(),
-                        landing_id.as_deref(),
-                    ) {
-                        return Ok(recorded);
-                    }
                     super::accept_file_inner_cancellable_structured(
                         &name,
                         &save_dir,
@@ -5596,6 +5598,49 @@ mod tests {
         assert_eq!(std::fs::read(&stdin_out).unwrap(), payload);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn macos_landing_ack_precedes_recovered_socket_access() {
+        use std::os::unix::net::UnixListener;
+        let _g = crate::receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::receipts::ReceiptStore::reset_for_tests();
+        let dir = temp_test_dir("macos-landing-recovered-socket");
+        let saved = dir.join("report.txt");
+        std::fs::write(&saved, b"already landed").unwrap();
+        crate::receipts::ReceiptStore::record_saved_with_landing(
+            "report.txt",
+            &saved.to_string_lossy(),
+            14,
+            None,
+            None,
+            Some("land-recovered".into()),
+        );
+        let socket = std::path::PathBuf::from(format!("/tmp/td-ack-{:x}.sock", timestamp_tag()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let result = platform::accept_file_with_socket_and_deadline_and_landing(
+            socket.to_str().unwrap(),
+            "report.txt",
+            dir.to_str().unwrap(),
+            Some("ack-recovered"),
+            Some("land-recovered"),
+            std::time::Duration::from_millis(60),
+        )
+        .await;
+        let socket_was_contacted = listener.accept().is_ok();
+        drop(listener);
+        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result, Ok(saved.to_string_lossy().into_owned()));
+        assert!(
+            !socket_was_contacted,
+            "an explicit landing must not fetch a new inbox item"
+        );
     }
 
     /// Holistic U1 (#9): validate BackendState before publishing peers, preserve

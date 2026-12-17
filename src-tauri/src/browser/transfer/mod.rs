@@ -148,6 +148,23 @@ pub trait CopySink: Send {
     async fn remove(&mut self) -> Result<(), BrowserError>;
 }
 
+/// Preserve per-item placement failures when a later error or cancellation
+/// interrupts the batch, including exact paths needed for recovery.
+pub(crate) fn with_placement_errors(
+    mut err: BrowserError,
+    errors: &[(String, String)],
+) -> BrowserError {
+    if !errors.is_empty() {
+        let detail = errors
+            .iter()
+            .map(|(path, why)| format!("{path}: {why}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        err.message = format!("{} (placement errors: {detail})", err.message);
+    }
+    err
+}
+
 /// Outcome of a copy attempt (before failure aggregation).
 #[derive(Debug)]
 pub struct CopyOutcome {

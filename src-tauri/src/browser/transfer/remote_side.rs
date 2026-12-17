@@ -1308,51 +1308,56 @@ impl CopySink for RemoteSink<'_> {
         }
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
-        for name in top_names {
-            if cancel.is_cancelled() {
-                return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
-                    .with_destination_changed(self.mutated));
-            }
-            let item_replace =
-                replace && replace_allow.is_none_or(|allow| allow.iter().any(|a| a == name));
-            let dst_path = join_remote(&self.dst_dir, name);
-            let staged = match self.t.lstat(&self.staged(name)).await? {
-                Some(st) => st,
-                None => continue, // nothing staged for this name
-            };
-            match self.t.lstat(&dst_path).await? {
-                None => {
-                    let is_dir = staged.is_dir && !staged.is_symlink;
-                    self.place_no_exists(
-                        name.clone(),
-                        dst_path,
-                        is_dir,
-                        staged.is_symlink,
-                        item_replace,
-                        cancel,
-                        &mut errors,
-                        &mut conflicts,
-                        0,
-                    )
-                    .await?;
+        let result: Result<(), BrowserError> = async {
+            for name in top_names {
+                if cancel.is_cancelled() {
+                    return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                        .with_destination_changed(self.mutated));
                 }
-                Some(existing) => {
-                    if !item_replace {
-                        conflicts.push(name.clone());
-                    } else {
-                        self.place_replace(
-                            name,
-                            &dst_path,
-                            &existing,
+                let item_replace =
+                    replace && replace_allow.is_none_or(|allow| allow.iter().any(|a| a == name));
+                let dst_path = join_remote(&self.dst_dir, name);
+                let staged = match self.t.lstat(&self.staged(name)).await? {
+                    Some(st) => st,
+                    None => continue, // nothing staged for this name
+                };
+                match self.t.lstat(&dst_path).await? {
+                    None => {
+                        let is_dir = staged.is_dir && !staged.is_symlink;
+                        self.place_no_exists(
+                            name.clone(),
+                            dst_path,
+                            is_dir,
+                            staged.is_symlink,
+                            item_replace,
                             cancel,
                             &mut errors,
                             &mut conflicts,
+                            0,
                         )
                         .await?;
                     }
+                    Some(existing) => {
+                        if !item_replace {
+                            conflicts.push(name.clone());
+                        } else {
+                            self.place_replace(
+                                name,
+                                &dst_path,
+                                &existing,
+                                cancel,
+                                &mut errors,
+                                &mut conflicts,
+                            )
+                            .await?;
+                        }
+                    }
                 }
             }
+            Ok(())
         }
+        .await;
+        result.map_err(|err| super::with_placement_errors(err, &errors))?;
         Ok((conflicts, errors))
     }
 
@@ -2564,6 +2569,42 @@ mod tests {
             std::fs::read(srv.root.join("dst19/doc.txt")).unwrap(),
             b"new-content"
         );
+
+        // A cancellation after a committed replacement must retain backup
+        // cleanup diagnostics even when another item remains in the batch.
+        std::fs::write(srv.root.join("src19/next.txt"), b"next").unwrap();
+        let cancel19 = CancellationToken::new();
+        let hooked19_cancel = HookedTransport {
+            inner: &t,
+            cancel_on_hardlink: Some((cancel19.clone(), AtomicUsize::new(0))),
+            fail_stage_lstat: AtomicBool::new(false),
+            fail_stage_rmdir: AtomicBool::new(false),
+            disable_posix_rename: true,
+            fail_bak_remove: AtomicBool::new(true),
+        };
+        let mut cancelled_req19 = req19.clone();
+        cancelled_req19.names.push("next.txt".into());
+        let cancelled_err19 = crate::browser::transfer::run_copy(
+            &cancelled_req19,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &hooked19_cancel,
+                windows: false,
+            },
+            cancel19,
+            noop_emit(),
+        )
+        .await
+        .expect_err("cancelled batch must report the retained backup");
+        assert!(crate::browser::transfer::is_cancelled(&cancelled_err19));
+        assert!(
+            cancelled_err19.message.contains(".tailfiles-bak-"),
+            "cancellation must preserve the retained backup path: {cancelled_err19:?}"
+        );
+        assert!(!srv.root.join("dst19/next.txt").exists());
 
         Box::new(t).close().await.unwrap();
     }
