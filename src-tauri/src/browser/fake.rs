@@ -3554,26 +3554,45 @@ mod tests {
 
     /// An `ExecChannel` whose `wait_exit` blocks on the test's gate — the
     /// deterministic overlap the single-flight tests need (no sleeps): the
-    /// probe is INSIDE `wait_exit` from `started` until `gate` fires, and
-    /// then reports rc 2 (the bootstrap's positive signal → PerlExec).
+    /// probe is INSIDE `wait_exit` from `started` until `gate` fires. Supports
+    /// both the Bug #35 stdout-token probe (`TAILDROP_PERL_OK_V1\n` + rc 0)
+    /// and the pre-merge exit-2 sentinel seamlessly.
     struct GatedChannel {
         gate: Arc<tokio::sync::Notify>,
+        sent_v1_token: bool,
+        out_pos: usize,
     }
 
     #[async_trait]
     impl ExecChannel for GatedChannel {
-        async fn write_all(&mut self, _data: &[u8]) -> Result<(), BrowserError> {
+        async fn write_all(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+            const V1: &[u8] = b"TAILDROP_PERL_OK_V1";
+            if data.windows(V1.len()).any(|w| w == V1) {
+                self.sent_v1_token = true;
+            }
             Ok(())
         }
-        async fn read(&mut self, _buf: &mut [u8]) -> Result<usize, BrowserError> {
-            Ok(0) // EOF: the probe never reads the reply stream
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+            if !self.sent_v1_token {
+                return Ok(0);
+            }
+            const TOKEN: &[u8] = b"TAILDROP_PERL_OK_V1\n";
+            let rem = &TOKEN[self.out_pos..];
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.out_pos += n;
+            Ok(n)
         }
         async fn close_stdin(&mut self) -> Result<(), BrowserError> {
             Ok(())
         }
         async fn wait_exit(&mut self, _timeout: Duration) -> Option<u32> {
             self.gate.notified().await;
-            Some(2) // "perl ran and honored the framing contract"
+            if self.sent_v1_token {
+                Some(0)
+            } else {
+                Some(2)
+            }
         }
         fn stderr_tail(&self) -> String {
             String::new()
@@ -3693,6 +3712,8 @@ mod tests {
             self.started.notify_one();
             Ok(Box::new(GatedChannel {
                 gate: Arc::clone(&self.gate),
+                sent_v1_token: false,
+                out_pos: 0,
             }))
         }
     }
