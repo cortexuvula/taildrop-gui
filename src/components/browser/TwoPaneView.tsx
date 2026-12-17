@@ -417,10 +417,28 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
       if (!requireWritable(paneById(d.dstPaneId))) return;
       const bridge = transfersBridgeRef.current;
       if (!bridge) return;
+      // Audit Bug #22: snapshot source endpoint + nav/selection revisions so
+      // Replace completion only clears marks if the pane did not move or change
+      // selection while the RPC was in flight.
+      const srcPaneId = d.srcPaneId;
+      const srcSnap = {
+        target: src.loadedTarget || src.target,
+        path: src.loadedPath || src.path,
+        navGen: src.currentNavGen(),
+        selRev: src.currentSelectionRev(),
+      };
       void bridge
         .replaceJob(d.job)
         .then(() => {
-          src.clearMarks();
+          const cur = panesRef.current[srcPaneId];
+          if (
+            cur.currentNavGen() === srcSnap.navGen &&
+            cur.currentSelectionRev() === srcSnap.selRev &&
+            (cur.loadedTarget || cur.target) === srcSnap.target &&
+            (cur.loadedPath || cur.path) === srcSnap.path
+          ) {
+            cur.clearMarks();
+          }
           notice("Replace queued");
         })
         .catch((e) => notice(toBrowserError(e).message, true));
@@ -546,10 +564,27 @@ export function TwoPaneView({ hidden = false, seedPeer, seedSelectionRevision }:
       };
       const bridge = transfersBridgeRef.current;
       if (!bridge) return;
+      // Audit Bug #22: snapshot source endpoint + nav/selection revisions so
+      // copy queuing only clears marks if the pane did not navigate or change
+      // selection while the RPC was in flight.
+      const srcSnap = {
+        target: srcTarget,
+        path: req.srcDir,
+        navGen: src.currentNavGen(),
+        selRev: src.currentSelectionRev(),
+      };
       void bridge
         .startCopy(req)
         .then(() => {
-          src.clearMarks();
+          const cur = panesRef.current[srcId];
+          if (
+            cur.currentNavGen() === srcSnap.navGen &&
+            cur.currentSelectionRev() === srcSnap.selRev &&
+            (cur.loadedTarget || cur.target) === srcSnap.target &&
+            (cur.loadedPath || cur.path) === srcSnap.path
+          ) {
+            cur.clearMarks();
+          }
           notice(
             `Queued ${req.names.length} ${req.names.length === 1 ? "item" : "items"} → ${nameFor(dstTarget)}`,
           );

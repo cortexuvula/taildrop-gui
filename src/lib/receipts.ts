@@ -73,6 +73,8 @@ export function isTransferReceipt(payload: unknown): payload is TransferReceipt 
       (payload as { status?: unknown }).status === "failed" ||
       (payload as { status?: unknown }).status === "salvaged") &&
     ((payload as { receiveId?: unknown }).receiveId === undefined ||
-      typeof (payload as { receiveId?: unknown }).receiveId === "string")
+      typeof (payload as { receiveId?: unknown }).receiveId === "string") &&
+    ((payload as { landingId?: unknown }).landingId === undefined ||
+      typeof (payload as { landingId?: unknown }).landingId === "string")
   );
 }

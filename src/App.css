@@ -2212,6 +2212,7 @@ body {
   color: var(--text-secondary);
   font-size: 0.78rem;
   min-width: 0;
+  flex-shrink: 0;
   flex-wrap: wrap;
 }
 
@@ -2258,10 +2259,12 @@ body {
 /* Error pane (FilePane.qml:732-808 port) */
 .pane-error {
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   gap: 8px;
   padding: 24px;
   text-align: center;
@@ -2308,6 +2311,26 @@ body {
   justify-content: center;
   gap: 8px;
   margin-top: 6px;
+}
+
+.pane-error-actions .btn-primary {
+  border-radius: var(--radius);
+  padding: 7px 14px;
+  font-size: 0.85rem;
+  cursor: pointer;
+  border: 1px solid var(--action-bg);
+  background: var(--action-bg);
+  color: #fff;
+}
+
+.pane-error-actions .btn-primary:hover {
+  background: var(--action-hover);
+  border-color: var(--action-hover);
+}
+
+.pane-error-actions .btn-primary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 /* Center toolbar */

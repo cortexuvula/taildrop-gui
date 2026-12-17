@@ -2,7 +2,13 @@ import { useState, useEffect, useCallback, useRef, type RefObject } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { TransferReceipt, ReceiptPage, StagingRecoveryFoundEvent, AppSettings } from "../types";
+import type {
+  TransferReceipt,
+  ReceiptPage,
+  StagingRecoveryFoundEvent,
+  AppSettings,
+  RetryInboxRequest,
+} from "../types";
 import { mergeReceipts, isTransferReceipt, isStagingRecoveryEvent } from "../lib/receipts";
 import { logger } from "../lib/logger";
 import type { IncomingBridge } from "./useIncomingFiles";
@@ -42,7 +48,7 @@ export interface UseReceiptsResult {
   discardStaging: (path: string) => Promise<void>;
   /** Clears a path's retained error (e.g. when opening the discard confirm). */
   clearStagingOpError: (path: string) => void;
-  retryInbox: (name: string) => Promise<void>;
+  retryInbox: (req: RetryInboxRequest) => Promise<void>;
   showInFolder: (path: string) => Promise<void>;
 }
 
@@ -59,6 +65,10 @@ export interface UseReceiptsResult {
  */
 export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions): UseReceiptsResult {
   const [receipts, setReceipts] = useState<TransferReceipt[]>([]);
+  const receiptsRef = useRef<TransferReceipt[]>([]);
+  useEffect(() => {
+    receiptsRef.current = receipts;
+  }, [receipts]);
   const [stagingDirs, setStagingDirs] = useState<StagingRecoveryFoundEvent | null>(null);
   const [stagingOps, setStagingOps] = useState<StagingOps>({});
   const [stagingOpErrors, setStagingOpErrors] = useState<StagingOpErrors>({});
@@ -351,21 +361,54 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
     [runStagingOp],
   );
 
-  const retryInbox = useCallback((name: string) => {
+  const retryInbox = useCallback((req: RetryInboxRequest) => {
     if (drainingRef.current) return Promise.resolve();
+    const { receiptId, filename, landingId } = req;
     const op = (async () => {
       try {
-        // Retry re-invokes accept_file which the backend handles idempotently
-        // via acknowledge_already_received (TD05-A).
-        // Use the configured save directory, not the default Downloads fallback.
+        // Audit Bug #23: reject retries for failures already resolved by a
+        // later saved receipt for the same arrival identity, and when an
+        // incoming bridge is attached require the original arrival identity to
+        // still be present and unsuperseded in the inbox.
+        const currentReceipts = receiptsRef.current;
+        const failed = currentReceipts.find((r) => r.id === receiptId);
+        const expectedLandingId = landingId ?? failed?.landingId;
+        const alreadySaved = currentReceipts.some(
+          (r) =>
+            r.status === "saved" &&
+            (expectedLandingId
+              ? r.landingId === expectedLandingId
+              : failed !== undefined && r.filename === filename && r.seq > failed.seq),
+        );
+        if (alreadySaved) {
+          throw new Error("This transfer was already saved");
+        }
         const bridge = incomingBridgeRef?.current;
-        const landingId = bridge?.landingIdFor?.(name);
+        if (bridge) {
+          const currentIncoming = bridge.incomingFor
+            ? bridge.incomingFor(filename)
+            : bridge.landingIdFor
+              ? { name: filename, size: 0, landingId: bridge.landingIdFor(filename) }
+              : undefined;
+          if (expectedLandingId) {
+            if (!currentIncoming || currentIncoming.landingId !== expectedLandingId) {
+              throw new Error(
+                "Original file arrival is no longer in the inbox or was superseded by a newer file",
+              );
+            }
+          } else if (!currentIncoming || currentIncoming.landingId !== undefined) {
+            throw new Error(
+              "Original file arrival is no longer in the inbox or was superseded by a newer file",
+            );
+          }
+        }
+        // Use the configured save directory, not the default Downloads fallback.
         const run = () => invoke<string>("accept_file", {
-          name,
+          name: filename,
           saveDir: settings.saveDirectory,
-          ...(landingId ? { landingId } : {}),
+          ...(expectedLandingId ? { landingId: expectedLandingId } : {}),
         });
-        await (bridge ? bridge.runAccept(name, run) : run());
+        await (bridge ? bridge.runAccept(filename, run) : run());
         await replayReceipts();
       } catch (e) {
         logger.error("useReceipts", "retry inbox failed:", toErrorMsg(e));

@@ -8,6 +8,23 @@
  * Pure string functions: no I/O, fully unit-testable, never throw.
  */
 
+/**
+ * Normalize a raw Windows drive path (e.g. "C:\\Users\\alice" or "C:\\") into
+ * the canonical forward-slash drive form ("/C:/Users/alice", "/C:/").
+ * Leaves POSIX paths (including literal backslashes like "/home/u/foo\\bar")
+ * completely untouched (Audit Bug #9).
+ */
+export function normalizeWindowsDrivePath(p: string): string {
+  if (!p) return "";
+  if (/^[A-Za-z]:(?:[\\/]|$)/.test(p)) {
+    const slashed = p.replace(/\\/g, "/");
+    const drive = slashed.slice(0, 2);
+    const rest = slashed.slice(2).replace(/^\/+|\/+$/g, "");
+    return rest ? `/${drive}/${rest}` : `/${drive}/`;
+  }
+  return p;
+}
+
 /** "" and "/" are both treated as root (the plugin's isRoot). */
 export function isRoot(p: string): boolean {
   return p === "" || p === "/";
@@ -15,12 +32,15 @@ export function isRoot(p: string): boolean {
 
 /**
  * Parent folder, plugin-exact:
+ *  - raw Windows drive paths ("C:\\Users\\alice") are normalized to "/C:/..."
+ *    without altering literal POSIX backslashes ("/home/u/a\\b")
  *  - trailing slashes are stripped first
  *  - anything at depth ≤ 1 goes to "/"
  *  - a bare drive root "/C:" is normalized back to "/C:/"
  */
 export function parentOf(p: string): string {
-  const s = (p || "").replace(/\/+$/, "");
+  const norm = normalizeWindowsDrivePath(p || "");
+  const s = norm.replace(/\/+$/, "");
   const i = s.lastIndexOf("/");
   if (i <= 0) return "/";
   const parent = s.substring(0, i);
@@ -29,14 +49,16 @@ export function parentOf(p: string): string {
 
 /** Last path component (trailing slashes stripped first). */
 export function baseName(p: string): string {
-  const s = (p || "").replace(/\/+$/, "");
+  const norm = normalizeWindowsDrivePath(p || "");
+  const s = norm.replace(/\/+$/, "");
   return s.substring(s.lastIndexOf("/") + 1);
 }
 
 /** Join a folder and a name with exactly one "/" between them. */
 export function join(base: string, name: string): string {
-  if (!base || base === "/") return "/" + name;
-  return base.replace(/\/+$/, "") + "/" + name;
+  const norm = normalizeWindowsDrivePath(base || "");
+  if (!norm || norm === "/") return "/" + name;
+  return norm.replace(/\/+$/, "") + "/" + name;
 }
 
 /**
@@ -45,13 +67,15 @@ export function join(base: string, name: string): string {
  * (listing failed) falls back to "/".
  */
 export function expandHome(input: string, home: string): string {
+  const normHome = normalizeWindowsDrivePath(home || "");
   const t = (input || "").trim();
-  if (t === "~") return home || "/";
-  if (t.startsWith("~/")) return join(home || "/", t.substring(2));
-  return t;
+  if (t === "~") return normHome || "/";
+  if (t.startsWith("~/")) return join(normHome || "/", t.substring(2));
+  return normalizeWindowsDrivePath(t);
 }
 
 /** True when "Up" would be a no-op (already at the top). */
 export function atRoot(p: string): boolean {
-  return isRoot(p) || parentOf(p) === p;
+  const norm = normalizeWindowsDrivePath(p || "");
+  return isRoot(norm) || parentOf(norm) === norm;
 }

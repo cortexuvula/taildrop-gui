@@ -241,13 +241,18 @@ describe("useReceipts", () => {
     const { result } = renderHook(() => useReceipts({ settings: testSettings }));
 
     await act(async () => {
-      await result.current.retryInbox("image.png");
+      await result.current.retryInbox({
+        receiptId: "rcpt-img",
+        filename: "image.png",
+        landingId: "lid-img",
+      });
     });
 
     // The critical assertion: saveDir must be the custom dir, NOT "" or Downloads
     expect(mockInvoke).toHaveBeenCalledWith("accept_file", {
       name: "image.png",
       saveDir: "/Users/me/Documents/MyCustomDir",
+      landingId: "lid-img",
     });
 
     // Also assert it's NOT the empty string that the old code sent

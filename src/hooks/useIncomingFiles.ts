@@ -40,6 +40,7 @@ export interface UseIncomingFilesOptions {
 export interface IncomingBridge {
   peerNameFor: (name: string) => string | undefined;
   landingIdFor?: (name: string) => string | undefined;
+  incomingFor?: (name: string) => IncomingFile | undefined;
   removeIncoming: (name: string) => void;
   markRecentlyAccepted: (name: string) => void;
   refreshIncoming: () => void | Promise<void>;
@@ -432,6 +433,8 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
       authoritativeFilesRef.current.find((f) => f.name === name)?.peerName ?? undefined,
     landingIdFor: (name: string) =>
       authoritativeFilesRef.current.find((f) => f.name === name)?.landingId,
+    incomingFor: (name: string) =>
+      authoritativeFilesRef.current.find((f) => f.name === name),
     removeIncoming: (name: string) => {
       autoQueueRef.current = autoQueueRef.current.filter((file) => file.name !== name);
       showIncoming(incomingFilesRef.current.filter((file) => file.name !== name));

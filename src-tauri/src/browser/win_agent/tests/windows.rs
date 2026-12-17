@@ -940,3 +940,58 @@ async fn csharp_cancel_before_z_stops_pending_finish_and_cleans_temps() {
     );
     f.assert_zero_sftp();
 }
+
+/// Audit Bug #21: real Windows `agent.cs` compilation and execution on paths
+/// exceeding 260 characters (`MAX_PATH`) for BOTH `Top` (receive/exists inside
+/// a >260-char directory) AND `CmdDelete` (deleting a >260-char target without
+/// hitting .NET 4.x `PathTooLongException`).
+#[tokio::test]
+async fn u3_audit_bug21_csharp_long_paths_over_260_chars_in_top_and_cmd_delete() {
+    let f = Fixture::new("u3-win-longpath").await;
+    // Build nested subdirectories until the directory path itself exceeds 260 chars.
+    let mut deep = f.dst.clone();
+    let seg = "long_directory_segment_1234567890_abcdef";
+    while deep.to_string_lossy().len() <= 270 {
+        deep.push(seg);
+    }
+    let ext_deep = format!("\\\\?\\{}", deep.to_string_lossy());
+    std::fs::create_dir_all(&ext_deep).expect("create >260-char dir via extended path");
+
+    let deep_unix = format!("/{}", deep.to_string_lossy().replace('\\', "/"));
+    assert!(deep.to_string_lossy().len() > 260);
+
+    // 1. Top() opens >260-char directory for recv and writes a file inside it.
+    let mut s = WinAgentSink::open_with_cancel(
+        &f.t,
+        &deep_unix,
+        "000000000000021a",
+        false,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("Top() must open >260-char directory via \\\\?\\ prefix");
+    put(
+        &mut s,
+        "deep-file.txt",
+        b"beyond-max-path",
+        0o644,
+        1_700_000_000,
+    )
+    .await;
+    placed(&mut s).await;
+
+    let deep_file = deep.join("deep-file.txt");
+    let ext_file = format!("\\\\?\\{}", deep_file.to_string_lossy());
+    assert_eq!(std::fs::read(&ext_file).unwrap(), b"beyond-max-path");
+
+    // 2. CmdDelete() deletes the >260-char file cleanly without PathTooLongException.
+    let deep_file_unix = format!("{deep_unix}/deep-file.txt");
+    delete(&f.t, &[deep_file_unix]).await.expect(
+        "CmdDelete() must delete >260-char target via NormalizeDrivePath + ExtendedWinPath",
+    );
+    assert!(
+        !std::path::Path::new(&ext_file).exists(),
+        "deleted >260-char file must be gone"
+    );
+    f.assert_zero_sftp();
+}

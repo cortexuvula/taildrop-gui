@@ -588,4 +588,111 @@ describe("useBrowserTransfers & useBrowserHosts resilience (#35, #36, #37, #48)"
     });
     expect(screen.getByTestId("user").textContent).toBe("newuser");
   });
+
+  it("u4_audit_bug22: copy and Replace completion keep newer source marks when selection or folder changed mid-flight", async () => {
+    const copyDef = deferred<number>();
+    const replaceDef = deferred<number>();
+    mockApi.browserConfig.mockResolvedValue({
+      hosts: { "studio-mac": { user: "alice" } },
+      last: "studio-mac",
+    });
+    mockApi.browserLs.mockImplementation((target: string, p: string) => {
+      if (target === "local") {
+        if (p === "/local/sub") {
+          return Promise.resolve(listing("/local/sub", ["x.txt", "y.txt"], ""));
+        }
+        return Promise.resolve(listing("/local", ["a.txt", "b.txt", "c.txt"], ""));
+      }
+      return Promise.resolve(listing("/dst", ["a.txt"], "alice"));
+    });
+    mockApi.browserCopy
+      .mockReturnValueOnce(copyDef.promise)
+      .mockReturnValueOnce(replaceDef.promise);
+
+    let jobsState: CopyJobSnapshot[] = [];
+    mockApi.browserCopyJobs.mockImplementation(() => Promise.resolve(jobsState));
+
+    render(<TwoPaneView />);
+    const leftPane = document.querySelectorAll(".file-pane")[0] as HTMLElement;
+    const rightPane = document.querySelectorAll(".file-pane")[1] as HTMLElement;
+    await waitFor(() => expect(within(leftPane).getByText("b.txt")).toBeTruthy());
+    await waitFor(() => expect(within(rightPane).getByText("a.txt")).toBeTruthy());
+
+    // 1. Mark a.txt and start Copy; while browserCopy is pending, user marks b.txt!
+    const leftList = leftPane.querySelector(".pane-list") as HTMLElement;
+    fireEvent.click(within(leftPane).getByText("a.txt"));
+    fireEvent.keyDown(leftList, { key: " " }); // marks a.txt, advances cursor to b.txt
+    expect(within(leftPane).getByText(/1 marked/i)).toBeTruthy();
+
+    fireEvent.keyDown(leftList, { key: "c" }); // starts copyDef
+    expect(mockApi.browserCopy).toHaveBeenCalledTimes(1);
+
+    // User changes selection before startCopy resolves -> marks b.txt as well (2 marked).
+    fireEvent.keyDown(leftList, { key: " " });
+    expect(within(leftPane).getByText(/2 marked/i)).toBeTruthy();
+
+    // Now startCopy resolves -> MUST NOT wipe the newer selection!
+    await act(async () => {
+      copyDef.resolve(101);
+      await copyDef.promise;
+    });
+    expect(within(leftPane).getByText(/2 marked/i)).toBeTruthy();
+
+    // 2. Same protection for Replace: failed job with conflict opens Replace dialog.
+    jobsState = [
+      {
+        id: 101,
+        state: "failed",
+        label: "a.txt → /dst @ studio-mac",
+        pct: 0,
+        rate: "",
+        file: "",
+        skipped: 0,
+        error: "exists",
+        kind: "exists",
+        names: ["a.txt"],
+        destinationChanged: false,
+        request: {
+          srcTarget: "local",
+          srcUser: null,
+          srcDir: "/local",
+          dstTarget: "studio-mac",
+          dstUser: "alice",
+          dstDir: "/dst",
+          names: ["a.txt"],
+          replace: false,
+        },
+        created: 1,
+      },
+    ];
+    // Trigger jobs refresh via browser-copy event so Replace button renders.
+    act(() => {
+      copyListener?.({
+        jobId: 101,
+        rev: 1,
+        event: "done",
+        ok: false,
+        error: "exists",
+        kind: "exists",
+        names: ["a.txt"],
+        destinationChanged: false,
+      });
+    });
+    const replaceBtn = await screen.findByRole("button", { name: /^Replace$/i });
+    fireEvent.click(replaceBtn);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Replace$/i }));
+    expect(mockApi.browserCopy).toHaveBeenCalledTimes(2);
+
+    // User marks c.txt while replaceDef is pending -> 3 marked.
+    fireEvent.keyDown(leftList, { key: " " });
+    expect(within(leftPane).getByText(/3 marked/i)).toBeTruthy();
+
+    await act(async () => {
+      replaceDef.resolve(102);
+      await replaceDef.promise;
+    });
+    // Newer marks MUST survive Replace completion!
+    expect(within(leftPane).getByText(/3 marked/i)).toBeTruthy();
+  });
 });

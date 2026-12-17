@@ -575,4 +575,50 @@ test.describe('browser peer behaviors', () => {
     await expect(err.getByRole('button', { name: 'Change user' })).toBeVisible();
     await expect(err.getByRole('button', { name: 'Retry' })).toBeVisible();
   });
+
+  test('u4_audit_error_pane_ui: remote timeout hides false read-only banner/badge, themes Retry button, and keeps footer unclipped at compact viewport', async ({ page }) => {
+    await page.setViewportSize({ width: 760, height: 420 });
+    await openFilesView(page, 'browserFailLongTimeout=1');
+    await pickMachine(page, 'right', 'studio-mac');
+
+    const rightPane = pane(page, 'right');
+    const err = rightPane.locator('.pane-error');
+    await expect(err).toBeVisible();
+    await expect(err).toHaveAttribute('data-kind', 'unreachable');
+    await expect(err).toContainText('timed out waiting for the server');
+
+    // 1. No false write-capability banner or read-only badge on remote error.
+    await expect(rightPane.locator('.pane-capability-banner')).toHaveCount(0);
+    await expect(rightPane.locator('.footer-ro')).toHaveCount(0);
+
+    // 2. Retry button uses the dark theme primary accent styling (never default browser white/gray).
+    const retryBtn = err.getByRole('button', { name: 'Retry' });
+    await expect(retryBtn).toBeVisible();
+    const retryStyle = await retryBtn.evaluate((el) => {
+      const s = getComputedStyle(el);
+      return {
+        bg: s.backgroundColor,
+        color: s.color,
+        paddingLeft: parseFloat(s.paddingLeft),
+      };
+    });
+    expect(retryStyle.bg).not.toBe('rgb(255, 255, 255)');
+    expect(retryStyle.bg).not.toBe('rgb(239, 239, 239)');
+    expect(retryStyle.bg).not.toBe('rgba(0, 0, 0, 0)');
+    expect(retryStyle.color).toBe('rgb(255, 255, 255)');
+    expect(retryStyle.paddingLeft).toBeGreaterThanOrEqual(12);
+
+    // 3. Compact viewport with long error: .pane-error scrolls internally and .pane-footer + buttons stay fully inside .file-pane.
+    const errOverflow = await err.evaluate((el) => getComputedStyle(el).overflowY);
+    expect(errOverflow).toBe('auto');
+
+    const paneBox = await rightPane.boundingBox();
+    const footerBox = await rightPane.locator('.pane-footer').boundingBox();
+    const newFolderBox = await rightPane.getByRole('button', { name: 'New folder' }).boundingBox();
+    expect(paneBox).toBeTruthy();
+    expect(footerBox).toBeTruthy();
+    expect(newFolderBox).toBeTruthy();
+    expect(footerBox!.y + footerBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height + 1);
+    expect(newFolderBox!.y + newFolderBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height + 1);
+  });
 });

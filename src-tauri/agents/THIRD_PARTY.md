@@ -12,7 +12,7 @@
 
 | File here | Source in `bin/tailfiles` | Fidelity |
 |---|---|---|
-| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Patched under Decision 1A (2026-12-15) and Holistic Finding #6 (2026-12-16): looped `syswrite` with `EINTR` retry + staged length check (Finding #2), `END` stage-cleanup guard (Finding #21), and non-blocking post-`Z` buffered `STDIN` `read` cancellation emitting `K` + `drop_stage` (Holistic Finding #6). Upstream unmodified sha256: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes); active patched body sha256: `1211879610df276a0ce83de3cea4257978502fa33b5cbba5281fe4f24d8ba9e9` (11315 bytes). |
+| `agent.pl` | `AGENT_PL` raw string, lines 1018–1263 | Patched under Decision 1A (2026-12-15), Holistic Finding #6 (2026-12-16), and Audit Bugs #2/#3/#16/#17/#18/#19 (2026-12-17): looped `syswrite` with `EINTR` retry + staged length check (Finding #2), `END` stage-cleanup guard (Finding #21), non-blocking post-`Z` buffered `STDIN` `read` cancellation emitting `K` + `drop_stage` (Holistic Finding #6), handle-pinned `cmd_delete` with kernel `(dev, ino)` home/ancestor guard (Audit Bugs #2/#3), list-context `check_stage` (#16), cleanup-failure tracking + stage disclosure + exit `7` (#17), `$SIG{XFSZ} = 'IGNORE'` (#18), and provisional `$UNDO_RAW` mkdir guard (#19). Upstream unmodified sha256: `10f732185203fca259a75b06fcaadf00f6a00ecea786cbc45a03f1840f1e1bbd` (9820 bytes); active patched body sha256: `159a6514b0abc3482d80e2776c635a1b06280482760938542e7d73c86e7921d6` (19469 bytes). |
 | `posix_delete.sh` | runtime value of `POSIX_DELETE_SCRIPT`, lines ~2558–2573 (`POSIX_DELETE_CMD = "xargs -0 sh -c '%s' sh"`) | Byte-identical (633 bytes, single line, no single quotes); sha256 `b00c22f6f55502cac13983a040bfb6bd82b5851e63cf500b397ab9b5f50798ff`. A trailing newline is appended for file hygiene and trimmed at Rust embed time. |
 
 The fixed bootstrap command (`AGENT_CMD`, bin/tailfiles:1264–1265) is
@@ -23,20 +23,21 @@ reproduced byte-identically as a Rust constant in
 perl -e 'my $n = <STDIN>; defined $n or exit 2; read(STDIN, my $c, $n) == $n or exit 2; eval $c; die $@ if $@; exit 0'
 ```
 
-### How taildrop-gui uses it (M2b)
+### How taildrop-gui uses it (M2b + Audit Fixes)
 
-- `recv` verb only: atomic no-replace placement (renameat2 RENAME_NOREPLACE /
+- `recv` verb: atomic no-replace placement (renameat2 RENAME_NOREPLACE /
   macOS renameatx_np RENAME_EXCL), handle-bound stage identity checks
   (owner/0700/empty), and creator-only stage cleanup on every exit path
-  (finished/failed/stdin EOF/SIGPIPE/HUP/TERM). `send` and `rename` are
-  vendored unmodified for protocol completeness but are NOT invoked by this
-  app (source walks stay on SFTP; rename stays on its M1 tier).
-- `posix_delete.sh` via the fixed `xargs -0 sh -c '…' sh` command with paths
-  traveling NUL-separated on stdin: physical `cd -P` re-check of every
-  delete target (and the home guard against the PHYSICALLY resolved
-  spelling) immediately before `rm -rf` — closing the
-  "path changed between confirm and delete" class on POSIX remotes that can
-  exec.
+  (finished/failed/stdin EOF/SIGPIPE/HUP/TERM).
+- `rename` verb: atomic no-replace single-directory rename (`rename_at(..., 1)`),
+  failing closed when `PerlExec` is unavailable rather than falling back to
+  replacing SFTP `rename` (Audit Bug #5).
+- `delete` verb: handle-pinned recursive delete guarded by kernel `(dev, ino)`
+  identity of `$HOME` and every ancestor up to `/`, pre-validating all targets
+  and descended directories before removing anything (Audit Bugs #2 & #3).
+- `send` is vendored unmodified for protocol completeness; `posix_delete.sh`
+  remains vendored/pinned for reference but production remote POSIX delete now
+  uses `agent.pl`'s handle-pinned `delete` verb and fails closed without it.
 - Paths are data, never shell text: both commands are fixed strings; all
   user-controlled values travel on stdin (plugin invariant §4.9).
 - Hosts without exec/perl keep the M1/M2a SFTP tiers UNCHANGED (hardlink
@@ -58,10 +59,10 @@ Two payloads now exist:
 | File | Role | Bytes | SHA-256 |
 |---|---|---|---|
 | `agent.upstream-c95f1b7.cs` | Immutable upstream reference; never uploaded, compiled only inside the native Windows test fixture as the RED witness | 35158 | `cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133` |
-| `agent.cs` | ACTIVE payload (uploaded, installed, executed) — reviewed successor | 36587 | `50273b2220ba7e4e04c143f4f6c290a11568e35cac1c79f3751a711d7061f098` |
+| `agent.cs` | ACTIVE payload (uploaded, installed, executed) — reviewed successor | 39069 | `2860afda3011fdf8b3ac22739df17e6216fff4c132f9ebf00a7065eed6ed0a37` |
 
 The active executable name uses the successor hash's first 16 hex
-characters: `agent-50273b2220ba7e4e.exe`. The Rust vendoring tests pin both
+characters: `agent-2860afda3011fdf8.exe`. The Rust vendoring tests pin both
 files (upstream immutability + active hash/divergence), and `win_agent.rs`
 pins `SOURCE_HASH` to the active payload's first 16 hex characters. A host
 that already installed the upstream-named `agent-cfa1c1af6b161718.exe` keeps
@@ -91,6 +92,10 @@ handle-relative change that requests the documented newer semantic:
   to abort before any subsequent records or remaining `Finish` directory
   placements, and its `catch` cleanup closes non-temp child handles in `stack`
   innermost-first before emptying/unlinking/closing `temps` handles innermost-first.
+- Audit Bug #21 (2026-12-17): `Top` and `CmdDelete` now normalize validated
+  absolute drive paths without calling .NET Framework 4.x `System.IO.Path`
+  260-char APIs and pass extended-length DOS paths (`\\?\C:\...`) to
+  `CreateFileW` so long paths (>260 chars) succeed on Windows hosts.
 - Everything else — `Pipe`, TOCTOU keep, RealName casing (the destination's
   real spelling is passed explicitly, so exact-name POSIX renames land on
   it), consent timing, per-item temp ownership, mtime/bytes, directory

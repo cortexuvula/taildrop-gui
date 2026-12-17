@@ -89,6 +89,14 @@ export interface TransferReceipt {
   recovery?: RecoveryInfo;
   /** Optional client correlation ID passed to accept_file (Finding #5). */
   receiveId?: string;
+  /** Arrival/landing identity tying a receipt to one exact inbox arrival (Audit Bug #23). */
+  landingId?: string;
+}
+
+export interface RetryInboxRequest {
+  receiptId: string;
+  filename: string;
+  landingId?: string;
 }
 
 /**

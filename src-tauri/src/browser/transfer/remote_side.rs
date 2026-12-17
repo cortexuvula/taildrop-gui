@@ -201,6 +201,12 @@ fn walk_node<'a>(
             };
             let mut children: Vec<_> = Vec::with_capacity(raw.len());
             for c in raw {
+                // Audit Bug #8: `.` and `..` are structural directory entries
+                // returned by standard SFTP servers — skip them silently before
+                // safety validation or skipped-item accounting.
+                if c.name == "." || c.name == ".." {
+                    continue;
+                }
                 if forbidden_probe.is_some_and(|probe| c.name == probe) {
                     // Finding #30: our exclusive destination probe appeared
                     // inside a walked source directory — dst_dir aliases inside
@@ -2607,5 +2613,154 @@ mod tests {
         assert!(!srv.root.join("dst19/next.txt").exists());
 
         Box::new(t).close().await.unwrap();
+    }
+
+    /// Audit Bug #8: remote copy planning skips structural `.` and `..`
+    /// directory entries silently without counting them in `plan.skipped`,
+    /// while still rejecting and counting genuine unsafe names (`U+FFFD`).
+    #[tokio::test]
+    async fn u2_audit_bug8_remote_copy_skips_dot_and_dotdot_without_counting_skipped() {
+        use crate::browser::transport::RemoteNode;
+        struct DotEntriesTransport {
+            exts: std::collections::BTreeMap<String, String>,
+        }
+        #[async_trait]
+        impl SftpTransport for DotEntriesTransport {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                Ok(p.into())
+            }
+            async fn read_dir(&self, path: &str) -> Result<Vec<RemoteNode>, BrowserError> {
+                if path == "/src/dir" {
+                    let mk = |name: &str, is_dir: bool| RemoteNode {
+                        name: name.into(),
+                        is_dir,
+                        is_symlink: false,
+                        is_regular: !is_dir,
+                        is_unknown: false,
+                        size: if is_dir { 0 } else { 5 },
+                        mtime: 1_700_000_000,
+                        perm: if is_dir { 0o755 } else { 0o644 },
+                    };
+                    return Ok(vec![
+                        mk(".", true),
+                        mk("..", true),
+                        mk("good.txt", false),
+                        mk("bad\u{FFFD}name", false),
+                    ]);
+                }
+                Ok(vec![])
+            }
+            async fn stat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                self.lstat(p).await
+            }
+            async fn lstat(&self, path: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                if path == "/src/dir" {
+                    return Ok(Some(RemoteNode {
+                        name: "dir".into(),
+                        is_dir: true,
+                        is_symlink: false,
+                        is_regular: false,
+                        is_unknown: false,
+                        size: 0,
+                        mtime: 1_700_000_000,
+                        perm: 0o755,
+                    }));
+                }
+                if path == "/src/dir/good.txt" {
+                    return Ok(Some(RemoteNode {
+                        name: "good.txt".into(),
+                        is_dir: false,
+                        is_symlink: false,
+                        is_regular: true,
+                        is_unknown: false,
+                        size: 5,
+                        mtime: 1_700_000_000,
+                        perm: 0o644,
+                    }));
+                }
+                Ok(None)
+            }
+            async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+                Err(BrowserError::other("not a link"))
+            }
+            async fn open_read(
+                &self,
+                _: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                Err(BrowserError::other("unused"))
+            }
+            async fn create_exclusive(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                Err(BrowserError::other("unused"))
+            }
+            async fn set_attrs(
+                &self,
+                _: &str,
+                _: Option<u32>,
+                _: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            fn has_hardlink(&self) -> bool {
+                false
+            }
+            fn has_posix_rename(&self) -> bool {
+                false
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                &self.exts
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let t = DotEntriesTransport {
+            exts: Default::default(),
+        };
+        let plan = build_plan_cancellable(
+            &t,
+            "/src",
+            &["dir".to_string()],
+            false,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("planning dir with . and .. must succeed");
+        assert_eq!(
+            plan.skipped, 1,
+            "ONLY bad\\u{{FFFD}}name may be counted as skipped, never `.` or `..`"
+        );
+        assert!(
+            plan.items.iter().any(|i| i.rel == "dir/good.txt"),
+            "valid child must be planned"
+        );
     }
 }

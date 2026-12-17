@@ -161,6 +161,14 @@ pub struct FakeConfig {
     pub refuse_sftp: bool,
     /// Keep an authenticated session-channel request pending.
     pub stall_session_open: bool,
+    /// Audit Bug #15: simulate `MaxSessions N` in sshd_config — reject any
+    /// `channel_open_session` beyond this count per SSH connection.
+    pub max_sessions: Option<usize>,
+    /// Audit Bug #14: emit repeated pages of duplicate/unsafe entries without
+    /// ever returning `StatusCode::Eof`, testing bounded `READDIR`.
+    pub infinite_dup_readdir: bool,
+    /// Audit Bug #14: inject N duplicate entries on a finite directory listing.
+    pub dup_readdir_count: usize,
 }
 
 impl FakeConfig {
@@ -187,6 +195,9 @@ impl FakeConfig {
             reject_all_auth: false,
             refuse_sftp: false,
             stall_session_open: false,
+            max_sessions: None,
+            infinite_dup_readdir: false,
+            dup_readdir_count: 0,
         }
     }
     /// macOS/Windows OpenSSH-like defaults (M0: refused replacing renames).
@@ -212,6 +223,9 @@ impl FakeConfig {
             reject_all_auth: false,
             refuse_sftp: false,
             stall_session_open: false,
+            max_sessions: None,
+            infinite_dup_readdir: false,
+            dup_readdir_count: 0,
         }
     }
 }
@@ -374,6 +388,7 @@ impl russh::server::Server for FakeFactory {
         FakeSession {
             cfg: self.0.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
+            opened_sessions: 0,
         }
     }
 }
@@ -381,6 +396,7 @@ impl russh::server::Server for FakeFactory {
 struct FakeSession {
     cfg: Arc<FakeConfig>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    opened_sessions: usize,
 }
 
 impl russh::server::Handler for FakeSession {
@@ -424,6 +440,15 @@ impl russh::server::Handler for FakeSession {
         if self.cfg.stall_session_open {
             std::future::pending::<()>().await;
         }
+        if let Some(limit) = self.cfg.max_sessions {
+            if self.opened_sessions >= limit {
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+        }
+        self.opened_sessions += 1;
         self.channels
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -898,6 +923,21 @@ impl russh_sftp::server::Handler for SftpHandler {
                 },
             ));
         }
+        if self.cfg.dup_readdir_count > 0 {
+            let dup_attrs = FileAttributes {
+                size: Some(1),
+                uid: None,
+                user: None,
+                gid: None,
+                group: None,
+                permissions: Some(0o100644),
+                atime: Some(1_700_000_000),
+                mtime: Some(1_700_000_000),
+            };
+            for _ in 0..self.cfg.dup_readdir_count {
+                files.push(File::new("dup.txt".to_string(), dup_attrs.clone()));
+            }
+        }
         // Deterministic order (the client sorts, but stability helps diffs).
         files.sort_by(|a, b| a.filename.cmp(&b.filename));
         let h = self.alloc(HEntry::Dir { files, sent: false });
@@ -905,6 +945,24 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        if self.cfg.infinite_dup_readdir && self.handles.contains_key(&handle) {
+            let attrs = FileAttributes {
+                size: Some(1),
+                uid: None,
+                user: None,
+                gid: None,
+                group: None,
+                permissions: Some(0o100644),
+                atime: Some(1_700_000_000),
+                mtime: Some(1_700_000_000),
+            };
+            let mut batch = Vec::with_capacity(200);
+            for _ in 0..100 {
+                batch.push(File::new("dup.txt".to_string(), attrs.clone()));
+                batch.push(File::new("bad\nname".to_string(), attrs.clone()));
+            }
+            return Ok(Name { id, files: batch });
+        }
         match self.handles.get_mut(&handle) {
             Some(HEntry::Dir { files, sent }) => {
                 if *sent {
@@ -3702,8 +3760,8 @@ mod tests {
         );
         assert_eq!(
             csrc.matches("downgrade_on_perl_too_old").count(),
-            2,
-            "the rc-9 self-heal is wired at BOTH agent lanes: copy (execute_copy) and delete (browser_delete) (S-1)"
+            3,
+            "the rc-9 self-heal is wired at ALL THREE agent lanes: copy (execute_copy), delete (browser_delete), and rename (browser_rename)"
         );
         assert_eq!(
             csrc.matches("agent_caps.invalidate_host").count(),
@@ -3711,8 +3769,12 @@ mod tests {
             "capability cache invalidated on account change AND forget-host"
         );
         assert!(
-            csrc.contains("agent::agent_delete(&transport, &resolved)"),
-            "remote delete goes through the physical re-check"
+            csrc.contains("agent::agent_delete("),
+            "remote delete goes through the handle-pinned Perl delete verb"
+        );
+        assert!(
+            csrc.contains("agent::agent_rename("),
+            "remote POSIX rename goes through the atomic no-replace Perl rename verb"
         );
     }
 
@@ -4492,5 +4554,177 @@ mod tests {
         assert!(probe_leftovers(&srv.root.join("other_dst")).is_empty());
 
         Box::new(t).close().await.unwrap();
+    }
+
+    /// Audit Bug #15: `RusshTransport` opens ONLY ONE SFTP session channel
+    /// (`Arc<RawSftpSession>`) and performs listing, reading, writing, mkdir,
+    /// symlink, read_link, set_attrs, remove_file, and remove_dir against a
+    /// server enforcing `MaxSessions=1`.
+    #[tokio::test]
+    async fn u2_audit_bug15_single_sftp_session_works_on_max_sessions_1() {
+        let root = temp_root("u2-bug15-max1");
+        std::fs::write(root.join("hello.txt"), b"hello single channel!").unwrap();
+        let mut cfg = FakeConfig::tailscale(root);
+        cfg.max_sessions = Some(1);
+        let srv = FakeServer::start(cfg).await;
+        let trust = temp_root("u2-bug15-trust");
+
+        let t = srv.connect(&trust).await;
+        // 1. Listing works
+        let listing = crate::browser::listing::list_remote(&t, "/", "/", "fakeuser")
+            .await
+            .expect("list_remote on MaxSessions=1 must succeed");
+        assert!(listing.entries.iter().any(|e| e.name == "hello.txt"));
+
+        // 2. Reading via RawSftpSession-backed RusshReader works (including fstat + EOF)
+        let mut reader = t.open_read("/hello.txt").await.expect("open_read");
+        let st = reader.stat().await.expect("fstat").expect("some");
+        assert_eq!(st.size, 21);
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8];
+        loop {
+            let n = reader.read(&mut chunk).await.expect("read");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        reader.close().await.expect("reader close");
+        assert_eq!(buf, b"hello single channel!");
+
+        // 3. Writing + mkdir + set_attrs + remove work on the same single channel
+        t.mkdir("/sub", 0o755).await.expect("mkdir");
+        let mut writer = t
+            .create_exclusive("/sub/out.bin", 0o644)
+            .await
+            .expect("create_exclusive");
+        writer.write_all(b"written-ok").await.expect("write");
+        writer.flush().await.expect("flush");
+        writer.close().await.expect("close");
+        t.set_attrs("/sub/out.bin", Some(0o600), Some(1_700_000_000))
+            .await
+            .expect("set_attrs");
+        assert_eq!(
+            std::fs::read(srv.root.join("sub/out.bin")).unwrap(),
+            b"written-ok"
+        );
+        t.remove_file("/sub/out.bin").await.expect("remove_file");
+        t.remove_dir("/sub").await.expect("remove_dir");
+
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust);
+    }
+
+    /// Audit Bug #14: bounded `READDIR` terminates with a resource-limit error
+    /// when a server streams infinite duplicate/unsafe entries, AND avoids
+    /// retaining duplicate/unsafe nodes in memory when capped while preserving
+    /// accurate `skipped` count in `list_remote`.
+    #[tokio::test]
+    async fn u2_audit_bug14_bounded_readdir_terminates_and_does_not_retain_duplicates() {
+        // Part A: infinite stream of duplicate/unsafe pages terminates safely.
+        let root_inf = temp_root("u2-bug14-inf");
+        let mut cfg_inf = FakeConfig::tailscale(root_inf);
+        cfg_inf.infinite_dup_readdir = true;
+        let srv_inf = FakeServer::start(cfg_inf).await;
+        let trust_inf = temp_root("u2-bug14-trust-inf");
+        let t_inf = srv_inf.connect(&trust_inf).await;
+
+        let err = t_inf
+            .read_dir_limited("/", 50)
+            .await
+            .expect_err("infinite duplicate/unsafe readdir stream must hit safety limit");
+        assert!(
+            err.message.contains("safety") || err.message.contains("limit"),
+            "expected resource-limit error, got: {err:?}"
+        );
+        Box::new(t_inf).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust_inf);
+
+        // Part B: finite directory with 500 duplicates + 2 valid files does NOT
+        // retain the 500 duplicate RemoteNodes in memory, yet `list_remote`
+        // still reports exact skipped count.
+        let root_fin = temp_root("u2-bug14-fin");
+        std::fs::write(root_fin.join("one.txt"), b"1").unwrap();
+        std::fs::write(root_fin.join("two.txt"), b"2").unwrap();
+        let mut cfg_fin = FakeConfig::tailscale(root_fin);
+        cfg_fin.dup_readdir_count = 500;
+        let srv_fin = FakeServer::start(cfg_fin).await;
+        let trust_fin = temp_root("u2-bug14-trust-fin");
+        let t_fin = srv_fin.connect(&trust_fin).await;
+
+        let nodes = t_fin
+            .read_dir_limited("/", 100)
+            .await
+            .expect("finite duplicate listing must succeed");
+        assert!(
+            nodes.len() <= 5,
+            "capped read_dir_limited must NOT retain 500 duplicate nodes (got {})",
+            nodes.len()
+        );
+        let listing = crate::browser::listing::list_remote(&t_fin, "/", "/", "fakeuser")
+            .await
+            .expect("list_remote must succeed");
+        assert_eq!(
+            listing.entries.len(),
+            3,
+            "one.txt, two.txt, and first dup.txt"
+        );
+        assert_eq!(
+            listing.skipped, 499,
+            "499 duplicates counted accurately via sentinel"
+        );
+
+        Box::new(t_fin).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust_fin);
+    }
+
+    /// Audit Bug #5 (end-to-end against real FakeServer): both OpenSSH AND
+    /// Tailscale SSH SFTP-only hosts fail closed on `rename_posix_remote`
+    /// without touching `old.txt` or replacing `new.txt`.
+    #[tokio::test]
+    async fn u2_audit_bug5_fake_server_openssh_and_tailscale_refuse_sftp_rename() {
+        for (label, is_openssh) in [("openssh", true), ("tailscale", false)] {
+            let root = temp_root(&format!("u2-bug5-{label}"));
+            std::fs::write(root.join("old.txt"), b"old-data").unwrap();
+            std::fs::write(root.join("new.txt"), b"keep-data").unwrap();
+            let mut cfg = if is_openssh {
+                let mut c = FakeConfig::openssh(root);
+                c.accept_none_auth = true;
+                c
+            } else {
+                FakeConfig::tailscale(root)
+            };
+            cfg.max_sessions = None;
+            let srv = FakeServer::start(cfg).await;
+            let trust = temp_root(&format!("u2-bug5-trust-{label}"));
+            let t = srv.connect(&trust).await;
+            let caps = crate::browser::agent::AgentCapCache::new();
+            let err = crate::browser::commands::rename_posix_remote(
+                &caps,
+                label,
+                t.user(),
+                &t,
+                "/old.txt",
+                "old.txt",
+                "new.txt",
+            )
+            .await
+            .expect_err("SFTP-only POSIX host must refuse rename fail-closed");
+            assert_eq!(
+                err.kind,
+                crate::browser::ErrorKind::Unsupported,
+                "{label}: {err:?}"
+            );
+            assert_eq!(
+                std::fs::read(srv.root.join("old.txt")).unwrap(),
+                b"old-data"
+            );
+            assert_eq!(
+                std::fs::read(srv.root.join("new.txt")).unwrap(),
+                b"keep-data"
+            );
+            Box::new(t).close().await.unwrap();
+            let _ = std::fs::remove_dir_all(&trust);
+        }
     }
 }

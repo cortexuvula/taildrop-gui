@@ -179,6 +179,43 @@ struct ReceiveSettings {
     /// catch-up polls, and staging recovery MUST refuse to run instead of
     /// silently creating or draining into a rejected path.
     validation_error: Option<String>,
+    /// Audit Bug #6: monotonic generation incremented ONLY when a settings
+    /// snapshot is actually committed under the write lock (distinct from the
+    /// request-admission counter `SETTINGS_REVISION`). `revalidate_shared_save_dir`
+    /// compares this generation so a pending settings request that commits
+    /// mid-revalidation cannot be clobbered or shadowed by an older snapshot.
+    committed_generation: u64,
+}
+
+impl ReceiveSettings {
+    fn new(save_dir: String, auto_accept: bool, validation_error: Option<String>) -> Self {
+        Self {
+            save_dir,
+            auto_accept,
+            validation_error,
+            committed_generation: 0,
+        }
+    }
+
+    fn commit_validated(
+        &mut self,
+        raw_dir: &str,
+        auto_accept: bool,
+        validation: &Result<String, String>,
+    ) {
+        match validation {
+            Ok(canonical) => {
+                self.save_dir = canonical.clone();
+                self.validation_error = None;
+            }
+            Err(err) => {
+                self.save_dir = raw_dir.to_string();
+                self.validation_error = Some(err.clone());
+            }
+        }
+        self.auto_accept = auto_accept;
+        self.committed_generation = self.committed_generation.wrapping_add(1);
+    }
 }
 
 type SharedReceiveSettings = RwLock<ReceiveSettings>;
@@ -288,24 +325,38 @@ async fn require_valid_save_dir(
 
 /// Revalidate the current shared receive save directory and update
 /// `SharedReceiveSettings` (`validation_error` + canonical `save_dir`) ONLY if
-/// `revision_counter` has not moved since the read snapshot (Holistic Finding #8).
-async fn revalidate_shared_save_dir(
+/// `committed_generation` has not changed since the read snapshot (Audit Bug #6).
+/// If a newer settings snapshot commits while async validation is in flight,
+/// retries against the newly committed snapshot instead of returning or storing
+/// the stale directory.
+async fn revalidate_shared_save_dir(state: &SharedReceiveSettings) -> Result<String, String> {
+    revalidate_shared_save_dir_with_validator(state, |dir| async move {
+        validate_save_dir_path(&dir).await
+    })
+    .await
+}
+
+async fn revalidate_shared_save_dir_with_validator<F, Fut>(
     state: &SharedReceiveSettings,
-    revision_counter: &std::sync::atomic::AtomicU64,
-) -> Result<String, String> {
-    let (raw_save_dir, snapshot_rev) = {
-        let settings = state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let rev = revision_counter.load(std::sync::atomic::Ordering::SeqCst);
-        (settings.save_dir.clone(), rev)
-    };
-    let result = validate_save_dir_path(&raw_save_dir).await;
-    {
+    mut validate: F,
+) -> Result<String, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    const MAX_RETRIES: usize = 8;
+    for _ in 0..MAX_RETRIES {
+        let (raw_save_dir, snapshot_gen) = {
+            let settings = state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (settings.save_dir.clone(), settings.committed_generation)
+        };
+        let result = validate(raw_save_dir).await;
         let mut settings = state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if revision_counter.load(std::sync::atomic::Ordering::SeqCst) == snapshot_rev {
+        if settings.committed_generation == snapshot_gen {
             match &result {
                 Ok(canonical) => {
                     settings.save_dir = canonical.clone();
@@ -315,9 +366,12 @@ async fn revalidate_shared_save_dir(
                     settings.validation_error = Some(err.clone());
                 }
             }
+            return result;
         }
+        // A newer settings snapshot committed while we validated the older one;
+        // drop the stale validation result and retry against the current snapshot.
     }
-    result
+    Err("Receive settings changed concurrently during validation; please retry".to_string())
 }
 
 #[tauri::command]
@@ -632,17 +686,7 @@ async fn set_receive_settings(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let applied = settings_revision_outcome(&SETTINGS_REVISION, revision);
             if applied {
-                match validation {
-                    Ok(canonical) => {
-                        settings.save_dir = canonical.clone();
-                        settings.validation_error = None;
-                    }
-                    Err(err) => {
-                        settings.save_dir = dir.to_string();
-                        settings.validation_error = Some(err.clone());
-                    }
-                }
-                settings.auto_accept = aa;
+                settings.commit_validated(dir, aa, validation);
             }
             applied
         },
@@ -768,9 +812,7 @@ async fn recover_staging_files(path: String) -> Result<Vec<String>, String> {
         .unwrap_or_else(|p| p.into_inner())
         .clone()
         .expect("recover_staging_files called before app setup");
-    let valid_dir =
-        revalidate_shared_save_dir(&app.state::<SharedReceiveSettings>(), &SETTINGS_REVISION)
-            .await?;
+    let valid_dir = revalidate_shared_save_dir(&app.state::<SharedReceiveSettings>()).await?;
     tokio::task::spawn_blocking(move || {
         recover_staging_files_blocking(&staging, std::path::Path::new(&valid_dir))
     })
@@ -885,27 +927,23 @@ async fn receive_loop(app: tauri::AppHandle) {
             continue;
         };
 
-        let validated_dir = match revalidate_shared_save_dir(
-            &app.state::<SharedReceiveSettings>(),
-            &SETTINGS_REVISION,
-        )
-        .await
-        {
-            Ok(dir) => dir,
-            Err(msg) => {
-                // Finding #17: block destructive background polls when the
-                // configured save directory is invalid; surface the error
-                // immediately without creating directories or draining the inbox.
-                if !error_emitted {
-                    error_emitted = true;
-                    if let Err(e) = app.emit("incoming-files-error", msg) {
-                        log::debug!("receive loop: emit incoming-files-error failed: {}", e);
+        let validated_dir =
+            match revalidate_shared_save_dir(&app.state::<SharedReceiveSettings>()).await {
+                Ok(dir) => dir,
+                Err(msg) => {
+                    // Finding #17: block destructive background polls when the
+                    // configured save directory is invalid; surface the error
+                    // immediately without creating directories or draining the inbox.
+                    if !error_emitted {
+                        error_emitted = true;
+                        if let Err(e) = app.emit("incoming-files-error", msg) {
+                            log::debug!("receive loop: emit incoming-files-error failed: {}", e);
+                        }
                     }
+                    tokio::time::sleep(RECEIVE_IDLE_INTERVAL).await;
+                    continue;
                 }
-                tokio::time::sleep(RECEIVE_IDLE_INTERVAL).await;
-                continue;
-            }
-        };
+            };
 
         match tailscale::fetch_incoming_files(&validated_dir).await {
             Ok(files) => {
@@ -1283,11 +1321,11 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(RwLock::new(ReceiveSettings {
-            save_dir: default_download_dir().to_string_lossy().to_string(),
-            auto_accept: false,
-            validation_error: None,
-        }))
+        .manage(RwLock::new(ReceiveSettings::new(
+            default_download_dir().to_string_lossy().to_string(),
+            false,
+            None,
+        )))
         .setup(|app| {
             // The receive loop must live in Rust: WKWebView suspends DOM
             // timers in a minimized window, which used to stop the JS poll
@@ -1574,11 +1612,11 @@ mod tests {
         let (writes, errors, readies) = recording_hooks();
         // Shared settings lock: submission uses the REAL synchronized
         // production admission helper (same mechanism as set_receive_settings).
-        let state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
 
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
         let rev_a = admit_receive_settings_revision(&state, &counter); // 0
@@ -1634,11 +1672,11 @@ mod tests {
         let (writes, errors, readies) = recording_hooks();
         // Shared settings lock: submission uses the REAL synchronized
         // production admission helper (same mechanism as set_receive_settings).
-        let state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
 
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
         let rev_a = admit_receive_settings_revision(&state, &counter);
@@ -1686,11 +1724,11 @@ mod tests {
         let (writes, errors, readies) = recording_hooks();
         // Shared settings lock: submission uses the REAL synchronized
         // production admission helper (same mechanism as set_receive_settings).
-        let state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
 
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
         let rev_a = admit_receive_settings_revision(&state, &counter);
@@ -1795,11 +1833,11 @@ mod tests {
         // the shared settings RwLock (this test models the writer/commit
         // critical section with a separate Mutex, but exercises the genuine
         // production submission mechanism through the helper).
-        let admission_state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let admission_state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let readies = Arc::new(AtomicU64::new(0));
         let (a_paused_tx, a_paused_rx) = std::sync::mpsc::channel::<()>();
@@ -1931,11 +1969,11 @@ mod tests {
         // the shared settings RwLock (this test models the writer/commit
         // critical section with a separate Mutex, but exercises the genuine
         // production submission mechanism through the helper).
-        let admission_state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let admission_state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let (a_paused_tx, a_paused_rx) = std::sync::mpsc::channel::<()>();
         let (resume_a_tx, resume_a_rx) = std::sync::mpsc::channel::<()>();
@@ -2051,11 +2089,11 @@ mod tests {
     #[test]
     fn a2_terminal1518_obsolete_error_after_newer_valid_completed() {
         let counter = Arc::new(AtomicU64::new(1)); // A (rev 0) already submitted
-        let state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
@@ -2184,11 +2222,11 @@ mod tests {
     #[test]
     fn a2_terminal1518_stale_initial_completion_opens_gate_while_newest_validation_pending() {
         let counter = Arc::new(AtomicU64::new(1)); // A (rev 0) already submitted
-        let state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
@@ -2328,11 +2366,11 @@ mod tests {
     #[test]
     fn a2_owner1526_postload_admission_blocked_until_commit_ends_valid_a() {
         let counter = Arc::new(AtomicU64::new(0));
-        let state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
@@ -2520,11 +2558,11 @@ mod tests {
     #[test]
     fn a2_owner1526_postload_admission_blocked_until_commit_ends_invalid_a() {
         let counter = Arc::new(AtomicU64::new(0));
-        let state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
@@ -3169,22 +3207,19 @@ mod tests {
 
         let missing_dir = valid_dir.join("external-volume");
         let missing_str = missing_dir.to_string_lossy().to_string();
-        let shared = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: missing_str.clone(),
-            auto_accept: true,
-            validation_error: Some("initially disconnected".to_string()),
-        }));
-        let rev_counter = Arc::new(AtomicU64::new(4));
+        let shared = Arc::new(RwLock::new(ReceiveSettings::new(
+            missing_str.clone(),
+            true,
+            Some("initially disconnected".to_string()),
+        )));
         assert!(
-            revalidate_shared_save_dir(&shared, &rev_counter)
-                .await
-                .is_err(),
+            revalidate_shared_save_dir(&shared).await.is_err(),
             "still-missing volume must stay rejected"
         );
         // Volume reconnects: revalidation succeeds, clears validation_error,
-        // and updates canonical path when revision matches.
+        // and updates canonical path when committed_generation matches.
         std::fs::create_dir_all(&missing_dir).unwrap();
-        let canonical = revalidate_shared_save_dir(&shared, &rev_counter)
+        let canonical = revalidate_shared_save_dir(&shared)
             .await
             .expect("reconnected volume must recover");
         {
@@ -3195,11 +3230,11 @@ mod tests {
 
         // Ordered writer records explicit validation_error on invalid path and
         // clears it (with canonical path) once a valid path is submitted.
-        let state = Arc::new(RwLock::new(ReceiveSettings {
-            save_dir: String::new(),
-            auto_accept: false,
-            validation_error: None,
-        }));
+        let state = Arc::new(RwLock::new(ReceiveSettings::new(
+            String::new(),
+            false,
+            None,
+        )));
         let counter = Arc::new(AtomicU64::new(0));
         let rev1 = admit_receive_settings_revision(&state, &counter);
         let r1 = apply_receive_settings_ordered_with_validation(
@@ -3443,5 +3478,99 @@ mod tests {
         drop(p_after);
         assert_eq!(gate.status().active_count, 0);
         let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    /// Audit Bug #6 (U1): `revalidate_shared_save_dir` versions committed
+    /// settings snapshots under the settings lock instead of reusing the
+    /// request-admission counter, so admitting `/new`, snapshotting `/old`
+    /// while `/new` validates, committing `/new`, and finishing `/old`'s
+    /// validation NEVER overwrites `save_dir` back to `/old` and NEVER returns
+    /// `/old` — it retries and returns `/new`.
+    #[tokio::test]
+    async fn u1_audit_bug6_revalidate_retries_on_committed_generation_change() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let base = std::env::temp_dir().join(format!(
+            "taildrop-u1-bug6-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let old_str = old_dir.to_string_lossy().to_string();
+        let new_str = new_dir.to_string_lossy().to_string();
+
+        let state = Arc::new(RwLock::new(ReceiveSettings::new(
+            old_str.clone(),
+            true,
+            None,
+        )));
+        let counter = Arc::new(AtomicU64::new(0));
+
+        // 1. Admit `/new` BEFORE background revalidation runs, suspending `/new`'s validation.
+        let rev_new = admit_receive_settings_revision(&state, &counter);
+        let first_val_started = Arc::new(Notify::new());
+        let allow_first_val_finish = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let state_bg = Arc::clone(&state);
+        let started_bg = Arc::clone(&first_val_started);
+        let allow_bg = Arc::clone(&allow_first_val_finish);
+        let calls_bg = Arc::clone(&calls);
+        let reval_task = tokio::spawn(async move {
+            revalidate_shared_save_dir_with_validator(&state_bg, move |dir| {
+                let started = Arc::clone(&started_bg);
+                let allow = Arc::clone(&allow_bg);
+                let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        started.notify_one();
+                        allow.notified().await;
+                    }
+                    validate_save_dir_path(&dir).await
+                }
+            })
+            .await
+        });
+
+        // 2. Background revalidation has now snapshotted `/old` AFTER `/new` was admitted.
+        first_val_started.notified().await;
+
+        // 3. `/new` commits under the settings lock, bumping committed_generation.
+        {
+            let new_canon = validate_save_dir_path(&new_str).await;
+            let mut s = state.write().unwrap();
+            assert!(settings_revision_outcome(&counter, rev_new));
+            s.commit_validated(&new_str, true, &new_canon);
+        }
+
+        // 4. Release the stale `/old` validation; revalidation must detect the
+        //    committed_generation bump, retry on `/new`, and return `/new`.
+        allow_first_val_finish.notify_one();
+        let returned = reval_task
+            .await
+            .unwrap()
+            .expect("revalidation must succeed against committed /new");
+        let expected_new = validate_save_dir_path(&new_str).await.unwrap();
+        assert_eq!(
+            returned, expected_new,
+            "revalidation must return committed /new, not stale /old"
+        );
+        assert_eq!(
+            state.read().unwrap().save_dir,
+            expected_new,
+            "shared save_dir must stay at committed /new"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "revalidation must have retried once after committed_generation changed"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

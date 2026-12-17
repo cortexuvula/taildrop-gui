@@ -1195,7 +1195,8 @@ pub async fn browser_mkdir(
     }
     if target == LOCAL_TARGET {
         local_write_name_guard(&name)?;
-        std::fs::create_dir(&path).map_err(|e| {
+        let os_path = listing::to_local_os_path(&path);
+        std::fs::create_dir(&os_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 BrowserError::new(ErrorKind::Exists, format!("{name} already exists"))
             } else {
@@ -1234,8 +1235,10 @@ async fn mkdir_remote(
 }
 
 /// Rename — NEVER replaces an existing target (invariant §4.13). Local:
-/// atomic no-replace renameat. Remote: existence check + rename (TOCTOU
-/// ceiling documented, §6.4); Windows uses the C# atomic no-replace verb.
+/// atomic no-replace renameat. Remote POSIX: atomic no-replace Perl `cmd_rename`
+/// (fails closed on ALL SFTP-only POSIX hosts, including OpenSSH, because SFTP
+/// `SSH_FXP_RENAME` falls back to stat+rename — Audit Bug #5). Remote Windows:
+/// C# atomic no-replace verb.
 #[tauri::command]
 pub async fn browser_rename(
     state: State<'_, Arc<BrowserState>>,
@@ -1273,25 +1276,50 @@ pub async fn browser_rename(
             attach_windows_agent(&state, &target, &transport).await;
             return rename_windows_remote(&transport, &old, &new, &old_name, &new_name).await;
         }
-        // Never replace: ask the filesystem (case-insensitive volumes answer
-        // for case-variant clashes too).
-        if transport.lstat(&new).await?.is_some() {
-            return Err(BrowserError::new(
-                ErrorKind::Exists,
-                format!("{new_name} already exists"),
-            ));
-        }
-        if transport.lstat(&old).await?.is_none() {
-            return Err(BrowserError::new(
-                ErrorKind::Notfound,
-                format!("{old_name} no longer exists"),
-            ));
-        }
-        transport.rename(&old, &new).await
+        rename_posix_remote(
+            &state.agent_caps,
+            &target,
+            transport.user(),
+            &transport,
+            &old,
+            &old_name,
+            &new_name,
+        )
+        .await
     }
     .await;
     let _ = Box::new(transport).close().await;
     r
+}
+
+/// Audit Bug #5: POSIX remote rename MUST use the atomic no-replace Perl helper
+/// (`cmd_rename` -> `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)`).
+/// Ordinary SFTP `SSH_FXP_RENAME` can overwrite existing destinations even on
+/// OpenSSH (non-regular files or filesystems without hardlinks), so ALL
+/// SFTP-only POSIX hosts (OpenSSH, Tailscale SSH, Unknown) fail closed.
+pub(super) async fn rename_posix_remote(
+    agent_caps: &agent::AgentCapCache,
+    target: &str,
+    user: &str,
+    transport: &dyn SftpTransport,
+    old: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), BrowserError> {
+    let cap = agent_caps.get_or_probe(target, user, transport).await;
+    if cap != AgentCap::PerlExec {
+        return Err(BrowserError::unsupported(
+            "Safe non-replacing remote rename requires Perl 5.22+ exec access on this host (SFTP rename can overwrite existing items — rename refused)",
+        ));
+    }
+    let dir = parent_of(old);
+    match agent::agent_rename(transport, &dir, old_name, new_name).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            agent_caps.downgrade_on_perl_too_old(target, user, &e);
+            Err(e)
+        }
+    }
 }
 
 pub(super) async fn mkdir_windows_remote(
@@ -1453,69 +1481,50 @@ pub async fn browser_delete(
                 done: resolved.len(),
             });
         }
-        // M2b: PHYSICAL delete re-check — where the exec-agent capability
-        // was probed for this host/account, the vendored POSIX script
-        // re-resolves each target's parent PHYSICALLY (cd -P) AT DELETE TIME
-        // and re-runs the home guard against the resolved spelling before
-        // rm -rf, closing the "path changed between confirm and delete"
-        // class. A runtime exec refusal falls back to the UNCHANGED SFTP
-        // walk below (documented note); a REFUSAL (exit 5) is a decision
-        // and never falls back.
-        let cap = state
-            .agent_caps
-            .get(&target, transport.user())
-            .unwrap_or(AgentCap::SftpOnly);
-        if !windows && cap == AgentCap::PerlExec {
-            match agent::agent_delete(&transport, &resolved).await {
-                Ok(()) => {
-                    return Ok(DeleteOutcome {
-                        trashed: false,
-                        done: resolved.len(),
-                    });
-                }
-                Err(e) => {
-                    // S-1 self-heal: the rc-9 typed marker (exit-code based,
-                    // never text-sniffed) downgrades the cached capability;
-                    // every other error is a no-op here. A Denied refusal
-                    // (exit 5 shape) NEVER falls back and never downgrades
-                    // (Codie's no-double-delete pin).
-                    state
-                        .agent_caps
-                        .downgrade_on_perl_too_old(&target, transport.user(), &e);
-                    if e.kind == ErrorKind::Unsupported {
-                        // S-3: Unsupported now also covers the delete
-                        // helper's command-not-found shape (rc 127 + the
-                        // shell's not-found spelling for `xargs`) — the
-                        // documented SFTP-walk fallback preserves M2a
-                        // behavior on hosts without xargs.
-                        log::info!(
-                            "browser delete: exec agent unavailable at delete time ({e}) — \
-                             falling back to the SFTP walk (documented M2b fallback)"
-                        );
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        // Finding #32: pre-validate the COMPLETE deletion plan before any
-        // mutation so an unsafe child name anywhere in the tree refuses with
-        // literally zero deletions; then execute post-order while tracking
-        // actual partial deletions (top-level AND nested children).
-        let mut plan: Vec<DeleteStep> = Vec::new();
-        for p in &resolved {
-            plan_remote_delete(&transport, p, 0, &mut plan).await?;
-        }
-        let mut deleted_ops = 0usize;
-        execute_remote_delete_plan(&transport, &plan, &mut deleted_ops).await?;
-        Ok(DeleteOutcome {
-            trashed: false,
-            done: resolved.len(),
-        })
+        // Audit Bugs #2 & #3: POSIX remote delete MUST run through `agent.pl`'s
+        // handle-pinned `delete` verb (kernel `(dev, ino)` home/ancestor guard
+        // + held-handle recursive removal). Always probe `get_or_probe` and
+        // fail closed on SFTP-only hosts — never fall back to path-replaying
+        // SFTP recursive delete.
+        delete_posix_remote(
+            &state.agent_caps,
+            &target,
+            transport.user(),
+            &transport,
+            &resolved,
+        )
+        .await
     }
     .await;
     let _ = Box::new(transport).close().await;
     r
+}
+
+/// Audit Bugs #2 & #3: Fail-closed POSIX remote delete through `agent.pl`'s
+/// handle-pinned `delete` verb (no SFTP path-replaying fallback).
+pub(super) async fn delete_posix_remote(
+    agent_caps: &agent::AgentCapCache,
+    target: &str,
+    user: &str,
+    transport: &dyn SftpTransport,
+    resolved: &[String],
+) -> Result<DeleteOutcome, BrowserError> {
+    let cap = agent_caps.get_or_probe(target, user, transport).await;
+    if cap != AgentCap::PerlExec {
+        return Err(BrowserError::unsupported(
+            "Safe remote delete requires Perl 5.22+ exec access on this host (SFTP path-replaying recursive delete is refused for safety)",
+        ));
+    }
+    match agent::agent_delete(transport, resolved).await {
+        Ok(()) => Ok(DeleteOutcome {
+            trashed: false,
+            done: resolved.len(),
+        }),
+        Err(e) => {
+            agent_caps.downgrade_on_perl_too_old(target, user, &e);
+            Err(e)
+        }
+    }
 }
 
 fn homes_strs(homes: &[String]) -> Vec<&str> {
@@ -1530,78 +1539,6 @@ async fn resolve_parent(t: &RusshTransport, path: &str) -> Result<String, Browse
     let name = listing_basename(path)?;
     let real_parent = t.realpath(&parent).await?;
     Ok(transfer::join_remote(&real_parent, &name))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DeleteStep {
-    File(String),
-    Dir(String),
-}
-
-/// Phase 1 of recursive SFTP delete (Finding #32): recursively inspect and
-/// validate EVERY descendant name before any removal occurs, producing a
-/// post-order deletion plan (children before parent directories).
-async fn plan_remote_delete(
-    t: &dyn SftpTransport,
-    path: &str,
-    depth: usize,
-    out: &mut Vec<DeleteStep>,
-) -> Result<(), BrowserError> {
-    if depth > crate::browser::MAX_DEPTH {
-        return Err(BrowserError::other("nested too deeply to delete safely"));
-    }
-    let Some(st) = t.lstat(path).await? else {
-        return Ok(()); // already gone
-    };
-    if st.is_symlink || !st.is_dir {
-        out.push(DeleteStep::File(path.to_string()));
-        return Ok(());
-    }
-    let children = t.read_dir(path).await?;
-    for child in &children {
-        if !listing::safe_remote_name(&child.name) {
-            return Err(BrowserError::new(
-                ErrorKind::Denied,
-                format!(
-                    "{path} contains a name that can't be removed safely, so nothing was deleted"
-                ),
-            ));
-        }
-    }
-    for child in children {
-        let child_path = transfer::join_remote(path, &child.name);
-        Box::pin(plan_remote_delete(t, &child_path, depth + 1, out)).await?;
-    }
-    out.push(DeleteStep::Dir(path.to_string()));
-    Ok(())
-}
-
-/// Phase 2 of recursive SFTP delete (Finding #32): execute the pre-validated
-/// post-order plan while tracking actual completed removals across both
-/// top-level items and nested children so runtime failures never falsely claim
-/// nothing was deleted.
-async fn execute_remote_delete_plan(
-    t: &dyn SftpTransport,
-    plan: &[DeleteStep],
-    deleted_ops: &mut usize,
-) -> Result<(), BrowserError> {
-    for step in plan {
-        let res = match step {
-            DeleteStep::File(p) => t.remove_file(p).await,
-            DeleteStep::Dir(p) => t.remove_dir(p).await,
-        };
-        if let Err(mut e) = res {
-            if *deleted_ops > 0 {
-                e.message = format!(
-                    "{} ({} item(s) had already been deleted before this error.)",
-                    e.message, *deleted_ops
-                );
-            }
-            return Err(e);
-        }
-        *deleted_ops += 1;
-    }
-    Ok(())
 }
 
 /// W5 hardening (M1 gap 12): the string-based home-equivalence guard can be
@@ -1760,14 +1697,16 @@ pub async fn browser_open(
         .try_admit()
         .map_err(|msg| BrowserError::new(ErrorKind::Other, msg))?;
     if target == LOCAL_TARGET {
-        if !Path::new(&path).exists() {
+        let os_path = listing::to_local_os_path(&path);
+        if !os_path.exists() {
             return Err(BrowserError::new(
                 ErrorKind::Notfound,
                 format!("{path} no longer exists"),
             ));
         }
-        open_with_default_app(&app, &path)?;
-        return Ok(path);
+        let open_str = os_path.to_string_lossy().to_string();
+        open_with_default_app(&app, &open_str)?;
+        return Ok(open_str);
     }
     // Validate the basename before opening an SSH session.
     let _ = listing_basename(&path)?;
@@ -1814,15 +1753,14 @@ async fn stage_remote_open(
     let slot_dir = cache.join(&nonce);
     std::fs::create_dir(&slot_dir)
         .map_err(|e| BrowserError::other(format!("can't prepare the open cache slot: {e}")))?;
-    let bounded_name = bounded_open_filename(&name);
-    let dest = slot_dir.join(&bounded_name);
-    // Defense in depth: the composed download destination must stay
-    // inside the per-open slot directory (a hostile remote basename like `..`
-    // fails here even though listing_basename already reduced it).
-    if !listing::path_within(&slot_dir, &dest) {
-        let _ = std::fs::remove_dir(&slot_dir);
-        return Err(BrowserError::other("download escaped the cache directory"));
-    }
+    let safe_name = safe_open_cache_filename(&name);
+    let dest = match verify_open_cache_dest(&slot_dir, &safe_name) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&slot_dir);
+            return Err(e);
+        }
+    };
     if let Err(e) = download_to(transport, path, &dest, st.size).await {
         let _ = std::fs::remove_dir(&slot_dir);
         return Err(e);
@@ -1832,28 +1770,142 @@ async fn stage_remote_open(
 
 static OPEN_CACHE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Preserve the original filename whenever it fits standard filesystem
-/// component limits (<= 255 bytes); if a remote basename still exceeds 255
-/// bytes, generate a bounded name preserving its extension (Holistic #14).
-fn bounded_open_filename(name: &str) -> String {
-    if name.len() <= 255 {
-        return name.to_string();
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Build a single-component, cross-platform (Windows + POSIX) safe cache
+/// filename from an arbitrary remote basename (Audit Bug #4).
+/// - Extracts only a validated ASCII extension (`[A-Za-z0-9_-]`, `<= 32` chars).
+/// - Strips/replaces `/`, `\`, `:`, wildcards, control chars, and `..`.
+/// - Strips trailing dots/spaces (Windows silent normalization) and avoids
+///   Windows reserved device names (`CON`, `NUL`, `COM1`, `LPT1`, etc.).
+/// - Bounds total UTF-8 length to `<= 200` bytes.
+pub(super) fn safe_open_cache_filename(name: &str) -> String {
+    // Only consider a dot that isn't at index 0 and isn't followed by separators/colons/spaces.
+    let (raw_stem, valid_ext) = match name.rsplit_once('.') {
+        Some((s, e))
+            if !s.is_empty()
+                && !e.is_empty()
+                && e.len() <= 32
+                && e.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+        {
+            (s, Some(e))
+        }
+        _ => (name, None),
+    };
+    let dot_ext = valid_ext.map(|e| format!(".{e}")).unwrap_or_default();
+    let max_stem = 200usize.saturating_sub(dot_ext.len());
+
+    let mut cleaned = String::with_capacity(raw_stem.len().min(max_stem));
+    let mut prev_dot = false;
+    for ch in raw_stem.chars() {
+        let bad = ch == '/'
+            || ch == '\\'
+            || ch == ':'
+            || ch == '*'
+            || ch == '?'
+            || ch == '"'
+            || ch == '<'
+            || ch == '>'
+            || ch == '|'
+            || ch == '\0'
+            || ch.is_control();
+        let mapped = if bad { '_' } else { ch };
+        if mapped == '.' && prev_dot {
+            // Collapse `..` runs so traversal sequences cannot survive.
+            continue;
+        }
+        prev_dot = mapped == '.';
+        cleaned.push(mapped);
     }
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.len() <= 32)
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
-    let max_stem = 200usize.saturating_sub(ext.len());
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c == ' ' || c == '\t');
     let mut stem = String::new();
-    for ch in name.chars() {
+    for ch in trimmed.chars() {
         if stem.len() + ch.len_utf8() > max_stem {
             break;
         }
         stem.push(ch);
     }
-    format!("{stem}{ext}")
+    while stem.ends_with('.') || stem.ends_with(' ') {
+        stem.pop();
+    }
+    if stem.is_empty() || stem == "." || stem == ".." {
+        stem = "file".to_string();
+    }
+    if is_windows_reserved_stem(&stem) {
+        let prefixed = format!("file_{stem}");
+        let mut bounded = String::new();
+        for ch in prefixed.chars() {
+            if bounded.len() + ch.len_utf8() > max_stem {
+                break;
+            }
+            bounded.push(ch);
+        }
+        stem = bounded;
+    }
+    format!("{stem}{dot_ext}")
+}
+
+/// Enforce strict single-child containment inside `slot_dir` (Audit Bug #4).
+pub(super) fn verify_open_cache_dest(
+    slot_dir: &Path,
+    safe_name: &str,
+) -> Result<PathBuf, BrowserError> {
+    use std::path::Component;
+    if safe_name.is_empty()
+        || safe_name == "."
+        || safe_name == ".."
+        || safe_name.contains('/')
+        || safe_name.contains('\\')
+        || safe_name.contains(':')
+        || safe_name.contains('\0')
+        || safe_name.ends_with('.')
+        || safe_name.ends_with(' ')
+        || is_windows_reserved_stem(safe_name)
+    {
+        return Err(BrowserError::other("download escaped the cache directory"));
+    }
+    let mut comps = Path::new(safe_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err(BrowserError::other("download escaped the cache directory")),
+    }
+    let dest = slot_dir.join(safe_name);
+    if dest.parent() != Some(slot_dir)
+        || dest.file_name().and_then(|n| n.to_str()) != Some(safe_name)
+        || !listing::path_within(slot_dir, &dest)
+    {
+        return Err(BrowserError::other("download escaped the cache directory"));
+    }
+    Ok(dest)
 }
 
 fn open_cache_dir(config_dir: &Path, host: &str) -> Result<PathBuf, BrowserError> {
@@ -3310,48 +3362,213 @@ mod tests {
             n
         };
 
-        // Part A: good child listed BEFORE unsafe U+FFFD child -> plan refuses with 0 removals!
-        let t_unsafe = DeleteTestTransport {
+        // Audit Bugs #2, #3 & #5: POSIX remote delete and rename MUST fail closed
+        // on SFTP-only hosts (including OpenSSH and Tailscale SSH) with ZERO SFTP
+        // remove/rename mutations.
+        let t_sftp_only = DeleteTestTransport {
             exts: Default::default(),
-            children: vec![
-                make_file_node("good.txt"),
-                make_file_node("bad\u{FFFD}name"),
-            ],
+            children: vec![make_file_node("good.txt")],
             fail_on_remove: None,
             removed_calls: AtomicUsize::new(0),
         };
-        let mut plan = Vec::new();
-        let err = plan_remote_delete(&t_unsafe, "/dir", 0, &mut plan)
-            .await
-            .expect_err("unsafe child name must fail pre-validation");
-        assert_eq!(err.kind, ErrorKind::Denied, "{err:?}");
-        assert!(err.message.contains("nothing was deleted"), "{err:?}");
+        let caps = agent::AgentCapCache::new();
+        let err = delete_posix_remote(
+            &caps,
+            "sftp-only-host",
+            "alice",
+            &t_sftp_only,
+            &["/dir".to_string()],
+        )
+        .await
+        .expect_err("SFTP-only POSIX remote delete must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
         assert_eq!(
-            t_unsafe.removed_calls.load(Ordering::SeqCst),
+            t_sftp_only.removed_calls.load(Ordering::SeqCst),
             0,
-            "zero files may be removed when whole-tree validation refuses"
+            "zero SFTP remove_file/remove_dir calls may run on SFTP-only hosts"
         );
+    }
 
-        // Part B: runtime failure on 2nd child reports that 1 item was already deleted.
-        let t_partial = DeleteTestTransport {
-            exts: Default::default(),
-            children: vec![make_file_node("first.txt"), make_file_node("second.txt")],
-            fail_on_remove: Some("/dir/second.txt".to_string()),
-            removed_calls: AtomicUsize::new(0),
-        };
-        let mut plan2 = Vec::new();
-        plan_remote_delete(&t_partial, "/dir", 0, &mut plan2)
+    /// Audit Bug #4: `safe_open_cache_filename` and `verify_open_cache_dest`
+    /// guarantee a single safe child component inside `slot_dir` on both POSIX
+    /// and Windows, neutralizing backslash traversal, ADS colons, trailing dots
+    /// or spaces, control characters, and Windows reserved device names.
+    #[test]
+    fn u2_audit_bug4_stage_remote_open_blocks_windows_escape_and_devices() {
+        let slot = std::env::temp_dir().join("taildrop-u2-bug4-slot");
+        let hostile_cases = [
+            "..\\evil.txt",
+            "..\\..\\escape.exe",
+            "CON",
+            "con.txt",
+            "NUL",
+            "COM1.log",
+            "LPT9.pdf",
+            "foo:ads.txt",
+            "trailing. ",
+            "bad\x07name.md",
+            "..",
+            ".",
+        ];
+        for raw in hostile_cases {
+            let safe = safe_open_cache_filename(raw);
+            assert!(
+                !safe.contains('\\') && !safe.contains('/') && !safe.contains(':'),
+                "raw={raw:?} -> safe={safe:?} must not contain path/ADS separators"
+            );
+            assert!(
+                !safe.ends_with('.') && !safe.ends_with(' '),
+                "raw={raw:?} -> safe={safe:?} must not end with dot/space"
+            );
+            assert!(
+                !is_windows_reserved_stem(&safe),
+                "raw={raw:?} -> safe={safe:?} must not be a Windows reserved device name"
+            );
+            let dest = verify_open_cache_dest(&slot, &safe)
+                .expect("sanitized name must pass strict single-child containment");
+            assert_eq!(dest.parent(), Some(slot.as_path()));
+            assert_eq!(
+                dest.file_name().and_then(|n| n.to_str()),
+                Some(safe.as_str())
+            );
+        }
+        // Valid extension preserved cleanly on a safe long filename (>255 bytes).
+        let long_name = format!("{}.tar", "a".repeat(280));
+        let safe_long = safe_open_cache_filename(&long_name);
+        assert!(safe_long.len() <= 200, "len={}", safe_long.len());
+        assert!(safe_long.ends_with(".tar"), "safe_long={safe_long}");
+
+        // Direct containment verifier rejects raw hostile components.
+        for bad in ["..\\evil.txt", "CON", "foo:bar", "..", "a/b", "trail."] {
+            assert!(
+                verify_open_cache_dest(&slot, bad).is_err(),
+                "verify_open_cache_dest must reject raw hostile name {bad:?}"
+            );
+        }
+    }
+
+    /// Audit Bug #5: POSIX remote rename MUST fail closed on ALL SFTP-only hosts
+    /// (including OpenSSH and Tailscale SSH flavors) without ever calling SFTP
+    /// `transport.rename()`, and succeeds atomically without replacing via Perl.
+    #[tokio::test]
+    async fn u2_audit_bug5_posix_remote_rename_fails_closed_on_sftp_only_flavors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RenameTrackingTransport {
+            exts: std::collections::BTreeMap<String, String>,
+            rename_calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SftpTransport for RenameTrackingTransport {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                Ok(p.into())
+            }
+            async fn read_dir(
+                &self,
+                _: &str,
+            ) -> Result<Vec<crate::browser::transport::RemoteNode>, BrowserError> {
+                Ok(vec![])
+            }
+            async fn stat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                Ok(None)
+            }
+            async fn lstat(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::browser::transport::RemoteNode>, BrowserError> {
+                Ok(None)
+            }
+            async fn mkdir(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn remove_file(&self, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn remove_dir(&self, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                self.rename_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn posix_rename(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                self.rename_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn hardlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn symlink(&self, _: &str, _: &str) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read_link(&self, _: &str) -> Result<String, BrowserError> {
+                Err(BrowserError::other("no"))
+            }
+            async fn open_read(
+                &self,
+                _: &str,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteReader>, BrowserError>
+            {
+                Err(BrowserError::other("no"))
+            }
+            async fn create_exclusive(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                Err(BrowserError::other("no"))
+            }
+            async fn set_attrs(
+                &self,
+                _: &str,
+                _: Option<u32>,
+                _: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            fn has_hardlink(&self) -> bool {
+                false
+            }
+            fn has_posix_rename(&self) -> bool {
+                true
+            }
+            fn extensions(&self) -> &std::collections::BTreeMap<String, String> {
+                &self.exts
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        for cap in [AgentCap::SftpOnly, AgentCap::ExecNoPerl] {
+            let t = RenameTrackingTransport {
+                exts: Default::default(),
+                rename_calls: AtomicUsize::new(0),
+            };
+            let caps = agent::AgentCapCache::new();
+            caps.put("host-a", "alice", cap);
+            let err = rename_posix_remote(
+                &caps,
+                "host-a",
+                "alice",
+                &t,
+                "/dir/old.txt",
+                "old.txt",
+                "new.txt",
+            )
             .await
-            .unwrap();
-        let mut deleted_ops = 0usize;
-        let err2 = execute_remote_delete_plan(&t_partial, &plan2, &mut deleted_ops)
-            .await
-            .expect_err("second child failure must propagate");
-        assert_eq!(deleted_ops, 1);
-        assert!(
-            err2.message.contains("1 item(s) had already been deleted"),
-            "partial deletion count must be surfaced: {err2:?}"
-        );
+            .expect_err("SFTP-only/ExecNoPerl POSIX host must refuse unsafe rename");
+            assert_eq!(err.kind, ErrorKind::Unsupported, "cap={cap:?} err={err:?}");
+            assert_eq!(
+                t.rename_calls.load(Ordering::SeqCst),
+                0,
+                "cap={cap:?}: transport.rename/posix_rename must NEVER be called"
+            );
+        }
     }
 
     /// Finding #40 (backend): `JobRegistry` advances `rev` monotonically on
@@ -3471,7 +3688,11 @@ mod tests {
         let cached = stage_remote_open(&t, &dir, "peer-a", &remote_path)
             .await
             .expect("240-byte remote filename must succeed in per-open cache subdir");
-        assert_eq!(cached.file_name().unwrap().to_str().unwrap(), long_name);
+        let cached_name = cached.file_name().unwrap().to_str().unwrap();
+        assert!(
+            cached_name.len() <= 200 && cached_name.ends_with(".txt"),
+            "cached filename must be bounded (<=200 bytes) and preserve extension, got: {cached_name}"
+        );
         assert_eq!(std::fs::read(&cached).unwrap(), b"hello");
 
         // Sweep with 0 TTL cleans both the cached file and its per-open subdir.

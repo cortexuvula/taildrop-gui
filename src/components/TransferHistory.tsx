@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import type { TransferRecord, IncomingFile, TransferReceipt, StagingRecoveryDir } from "../types";
+import type {
+  TransferRecord,
+  IncomingFile,
+  TransferReceipt,
+  StagingRecoveryDir,
+  RetryInboxRequest,
+} from "../types";
 import type { StagingOps, StagingOpErrors } from "../hooks/useReceipts";
 import { formatTime, formatSize, shortenError, statusIcon, getStatusLabel } from "../lib/format";
 import { toErrorMsg } from "../lib/toErrorMsg";
@@ -10,7 +16,7 @@ interface TransferHistoryProps {
   receipts: TransferReceipt[];
   onAcceptFile: (name: string) => void;
   onShowInFolder?: (path: string) => void | Promise<void>;
-  onRetryInbox?: (name: string) => void | Promise<void>;
+  onRetryInbox?: (req: RetryInboxRequest) => void | Promise<void>;
   onRecoverStaging?: (path: string) => void | Promise<void>;
   stagingDirs?: StagingRecoveryDir[];
   stagingOps?: StagingOps;
@@ -160,6 +166,11 @@ export function TransferHistory({
                       Show in folder
                     </button>
                   )}
+                  {r.status === "saved" && r.error && (
+                    <div className="transfer-warning" title={r.error}>
+                      ⚠ {shortenError(r.error)}
+                    </div>
+                  )}
                   {r.status === "salvaged" && (
                     <div className="transfer-warning" title="Recovered from staging; download may be incomplete">
                       ⚠ Unverified recovery — check file integrity
@@ -170,10 +181,18 @@ export function TransferHistory({
                   )}
                   {r.status === "failed" && r.recovery && (
                     <div className="transfer-actions">
-                      {r.recovery.kind === "inbox" && onRetryInbox && (
+                      {r.recovery.kind === "inbox" && onRetryInbox && canRetryInboxReceipt(r, receipts, incomingFiles) && (
                         <button
                           className="btn-retry"
-                          onClick={() => { void runAction(r.id, () => onRetryInbox(r.filename)); }}
+                          onClick={() => {
+                            void runAction(r.id, () =>
+                              onRetryInbox({
+                                receiptId: r.id,
+                                filename: r.filename,
+                                landingId: r.landingId,
+                              }),
+                            );
+                          }}
                           disabled={pending[r.id]}
                           aria-busy={pending[r.id] || undefined}
                           aria-label={`Retry ${r.filename}`}
@@ -206,4 +225,28 @@ export function TransferHistory({
       </div>
     </div>
   );
+}
+
+/**
+ * Audit Bug #23: "Retry from inbox" is shown ONLY while the failed receipt's
+ * exact arrival is still unresolved AND present (unsuperseded) in `incomingFiles`.
+ */
+function canRetryInboxReceipt(
+  r: TransferReceipt,
+  receipts: TransferReceipt[],
+  incomingFiles: IncomingFile[],
+): boolean {
+  if (r.status !== "failed" || r.recovery?.kind !== "inbox") return false;
+  const resolved = receipts.some(
+    (other) =>
+      other.status === "saved" &&
+      (r.landingId
+        ? other.landingId === r.landingId
+        : other.filename === r.filename && other.seq > r.seq),
+  );
+  if (resolved) return false;
+  const match = incomingFiles.find((f) => f.name === r.filename);
+  if (!match) return false;
+  if (r.landingId) return match.landingId === r.landingId;
+  return match.landingId === undefined;
 }

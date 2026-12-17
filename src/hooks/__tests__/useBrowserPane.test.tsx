@@ -301,4 +301,89 @@ describe("useBrowserPane rows", () => {
     act(() => result.current.cycleSort()); // name desc
     expect(rowNames(result.current.rows)).toEqual(["b", "a"]);
   });
+
+  it("u4_audit_bug9: local Windows pane normalizes drive paths for Up/navigation while preserving remote POSIX backslashes", async () => {
+    const requestedPaths: Array<{ target: string; path: string }> = [];
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "browser_ls") return Promise.resolve(null);
+      const a = (args ?? {}) as Record<string, unknown>;
+      const target = String(a.target ?? "");
+      const p = String(a.path ?? "");
+      requestedPaths.push({ target, path: p });
+      if (target === "local") {
+        if (p === "" || p === "/C:/Users/alice/Docs") {
+          return Promise.resolve({
+            path: "C:\\Users\\alice\\Docs",
+            home: "C:\\Users\\alice",
+            entries: [{ name: "report.pdf", type: "file", link: false, size: 12, mtime: 1, perm: 420 }],
+            skipped: 0,
+            user: "alice",
+          });
+        }
+        if (p === "/C:/Users/alice") {
+          return Promise.resolve({
+            path: "/C:/Users/alice",
+            home: "/C:/Users/alice",
+            entries: [{ name: "Docs", type: "dir", link: false, size: 0, mtime: 1, perm: 493 }],
+            skipped: 0,
+            user: "alice",
+          });
+        }
+        if (p === "/C:/Users") {
+          return Promise.resolve({
+            path: "/C:/Users",
+            home: "/C:/Users/alice",
+            entries: [{ name: "alice", type: "dir", link: false, size: 0, mtime: 1, perm: 493 }],
+            skipped: 0,
+            user: "alice",
+          });
+        }
+        return Promise.resolve({
+          path: p || "/C:/",
+          home: "/C:/Users/alice",
+          entries: [{ name: "Users", type: "dir", link: false, size: 0, mtime: 1, perm: 493 }],
+          skipped: 0,
+          user: "alice",
+        });
+      }
+      // Remote POSIX peer with literal backslash in folder name.
+      return Promise.resolve({
+        path: p || "/home/u/foo\\bar",
+        home: "/home/u",
+        entries: [{ name: "child.txt", type: "file", link: false, size: 1, mtime: 1, perm: 420 }],
+        skipped: 0,
+        user: "u",
+      });
+    });
+
+    const { result: localPane } = renderHook(() =>
+      useBrowserPane({ initialTarget: "local", initialPath: "", userFor: () => null }),
+    );
+    await waitFor(() => expect(localPane.current.loading).toBe(false));
+    expect(localPane.current.loadedPath).toBe("/C:/Users/alice/Docs");
+    expect(localPane.current.home).toBe("/C:/Users/alice");
+
+    // Step Up: /C:/Users/alice/Docs -> /C:/Users/alice -> /C:/Users -> /C:/
+    act(() => localPane.current.goUp());
+    await waitFor(() => expect(localPane.current.loadedPath).toBe("/C:/Users/alice"));
+    act(() => localPane.current.goUp());
+    await waitFor(() => expect(localPane.current.loadedPath).toBe("/C:/Users"));
+    act(() => localPane.current.goUp());
+    await waitFor(() => expect(localPane.current.loadedPath).toBe("/C:/"));
+    expect(requestedPaths.filter((r) => r.target === "local").map((r) => r.path)).toEqual([
+      "",
+      "/C:/Users/alice",
+      "/C:/Users",
+      "/C:/",
+    ]);
+
+    // Remote POSIX pane keeps literal backslashes untouched when going Up.
+    const { result: remotePane } = renderHook(() =>
+      useBrowserPane({ initialTarget: "linux-box", initialPath: "/home/u/foo\\bar", userFor: () => "u" }),
+    );
+    await waitFor(() => expect(remotePane.current.loading).toBe(false));
+    expect(remotePane.current.loadedPath).toBe("/home/u/foo\\bar");
+    act(() => remotePane.current.goUp());
+    await waitFor(() => expect(remotePane.current.loadedPath).toBe("/home/u"));
+  });
 });

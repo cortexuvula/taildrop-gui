@@ -338,6 +338,7 @@ let browserPins: MockPin[] =
 
 const browserFlags = {
   failAuth: params.get("browserFailAuth") === "1",
+  failLongTimeout: params.get("browserFailLongTimeout") === "1",
   slowCopy: params.get("slowCopy") === "1",
 };
 
@@ -594,6 +595,15 @@ async function handle(cmd: string, args: InvokeArgs): Promise<unknown> {
       const target = String(args?.target);
       if (target !== "local" && browserFlags.failAuth) {
         throw { message: `denied: no tailnet identity for ${target}`, kind: "auth" };
+      }
+      if (target !== "local" && browserFlags.failLongTimeout) {
+        throw {
+          message:
+            "list: timed out waiting for the server while reading /Users/cortexuvula/Downloads " +
+            "(macOS Privacy & Security blocked tailscaled access to protected folders; " +
+            "grant Full Disk Access or Downloads folder access and retry this connection)",
+          kind: "unreachable",
+        };
       }
       return listingFor(target, String(args?.path ?? ""), args?.asUser as string | null);
     }

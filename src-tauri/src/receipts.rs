@@ -101,9 +101,23 @@ pub(crate) struct ActiveInboxArrival {
     pub(crate) size: u64,
 }
 
+/// Audit Bug #10: tracks a durably published local file whose Tailscale daemon
+/// inbox `DELETE` acknowledgement failed. Kept separately from the saved
+/// receipt so subsequent polls/accepts retry `DELETE` ONLY without
+/// re-downloading or publishing duplicate collision files.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingInboxAck {
+    pub(crate) arrival_id: Option<String>,
+    pub(crate) filename: String,
+    pub(crate) size: u64,
+    pub(crate) saved_path: String,
+    pub(crate) receive_id: Option<String>,
+}
+
 struct Inner {
     receipts: VecDeque<TransferReceipt>,
     active_inbox_arrivals: Vec<ActiveInboxArrival>,
+    pending_inbox_acks: Vec<PendingInboxAck>,
     next_seq: u64,
     id_counter: u64,
     /// Highest seq ever assigned, surviving pruning — used to detect that a
@@ -122,6 +136,7 @@ static STORE: LazyLock<ReceiptStore> = LazyLock::new(|| ReceiptStore {
     inner: Mutex::new(Inner {
         receipts: VecDeque::new(),
         active_inbox_arrivals: Vec::new(),
+        pending_inbox_acks: Vec::new(),
         next_seq: 1,
         id_counter: 0,
         highest_seq_ever: 0,
@@ -243,13 +258,30 @@ impl ReceiptStore {
         receive_id: Option<String>,
         landing_id: Option<String>,
     ) -> TransferReceipt {
+        Self::record_saved_with_landing_and_warning(
+            filename, saved_path, size, peer_name, receive_id, landing_id, None,
+        )
+    }
+
+    /// Record a successful durable receive with an optional non-fatal warning
+    /// (Audit Bug #10: e.g. when local publication succeeded durably but
+    /// daemon inbox `DELETE` cleanup failed and will be retried).
+    pub fn record_saved_with_landing_and_warning(
+        filename: &str,
+        saved_path: &str,
+        size: u64,
+        peer_name: Option<String>,
+        receive_id: Option<String>,
+        landing_id: Option<String>,
+        warning: Option<String>,
+    ) -> TransferReceipt {
         Self::record_and_emit_with_timestamp(
             filename,
             saved_path,
             size,
             peer_name,
             "saved",
-            None,
+            warning,
             None,
             now_ms(),
             receive_id,
@@ -304,11 +336,26 @@ impl ReceiptStore {
     }
 
     /// Record a terminally-failed receive with an optional client correlation ID.
+    #[allow(dead_code)] // used on tests & legacy callers
     pub fn record_failed_with_receive_id(
         filename: &str,
         error: &str,
         recovery: Recovery,
         receive_id: Option<String>,
+    ) -> TransferReceipt {
+        Self::record_failed_with_landing(filename, error, recovery, receive_id, None)
+    }
+
+    /// Record a terminally-failed receive carrying both optional `receive_id`
+    /// and the original inbox arrival `landing_id` (Audit Bug #23 backend
+    /// contract) so frontend retry buttons stay bound to the exact failed
+    /// arrival and can never accept a newer same-name arrival.
+    pub fn record_failed_with_landing(
+        filename: &str,
+        error: &str,
+        recovery: Recovery,
+        receive_id: Option<String>,
+        landing_id: Option<String>,
     ) -> TransferReceipt {
         Self::record_and_emit_with_timestamp(
             filename,
@@ -320,7 +367,7 @@ impl ReceiptStore {
             Some(recovery),
             now_ms(),
             receive_id,
-            None,
+            landing_id,
         )
     }
 
@@ -450,6 +497,136 @@ impl ReceiptStore {
             .any(|r| r.status == "saved" && r.filename == filename && r.saved_path == saved_path)
     }
 
+    /// Retain a durable publication whose daemon inbox `DELETE` failed (Audit
+    /// Bug #10). Preserves both the saved landing path and the arrival identity
+    /// so later polls/accepts retry `DELETE` without re-downloading or creating
+    /// a duplicate collision file.
+    pub(crate) fn record_pending_inbox_ack(
+        filename: &str,
+        size: u64,
+        saved_path: &str,
+        receive_id: Option<String>,
+        arrival_id: Option<String>,
+    ) {
+        let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref aid) = arrival_id {
+            if !inner
+                .active_inbox_arrivals
+                .iter()
+                .any(|a| a.arrival_id == *aid)
+            {
+                inner.active_inbox_arrivals.push(ActiveInboxArrival {
+                    arrival_id: aid.clone(),
+                    filename: filename.to_string(),
+                    size,
+                });
+            }
+        }
+        // Avoid duplicating an identical pending-ack entry.
+        if let Some(existing) = inner.pending_inbox_acks.iter_mut().find(|p| {
+            p.filename == filename
+                && (arrival_id.is_some() && p.arrival_id == arrival_id
+                    || p.saved_path == saved_path)
+        }) {
+            existing.saved_path = saved_path.to_string();
+            existing.size = size;
+            if existing.receive_id.is_none() {
+                existing.receive_id = receive_id;
+            }
+            if existing.arrival_id.is_none() {
+                existing.arrival_id = arrival_id;
+            }
+            return;
+        }
+        inner.pending_inbox_acks.push(PendingInboxAck {
+            arrival_id,
+            filename: filename.to_string(),
+            size,
+            saved_path: saved_path.to_string(),
+            receive_id,
+        });
+    }
+
+    /// Look up a pending inbox acknowledgement for `(filename, landing_id)` so
+    /// an accept or retry can execute `DELETE`-only instead of re-downloading
+    /// and republishing already-durable bytes (Audit Bug #10).
+    pub(crate) fn find_pending_inbox_ack(
+        filename: &str,
+        landing_id: Option<&str>,
+    ) -> Option<PendingInboxAck> {
+        let inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(lid) = landing_id {
+            if let Some(hit) = inner
+                .pending_inbox_acks
+                .iter()
+                .rev()
+                .find(|p| p.filename == filename && p.arrival_id.as_deref() == Some(lid))
+            {
+                return Some(hit.clone());
+            }
+        }
+        // When the caller has no landing_id (or arrival_id was not assigned on
+        // the first direct accept), match a pending ack for the same filename
+        // whose saved file still exists on disk.
+        inner
+            .pending_inbox_acks
+            .iter()
+            .rev()
+            .find(|p| {
+                p.filename == filename
+                    && (landing_id.is_none() || p.arrival_id.is_none())
+                    && std::path::Path::new(&p.saved_path).is_file()
+            })
+            .cloned()
+    }
+
+    /// Remove a pending inbox acknowledgement (and its active arrival) once
+    /// daemon `DELETE` succeeds (Audit Bug #10).
+    pub(crate) fn clear_pending_inbox_ack(
+        filename: &str,
+        saved_path: &str,
+        arrival_id: Option<&str>,
+    ) {
+        let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.pending_inbox_acks.retain(|p| {
+            !(p.filename == filename
+                && (p.saved_path == saved_path
+                    || (arrival_id.is_some() && p.arrival_id.as_deref() == arrival_id)))
+        });
+        if let Some(aid) = arrival_id {
+            inner.active_inbox_arrivals.retain(|a| a.arrival_id != aid);
+        }
+    }
+
+    /// Peek at an active arrival ID for `(filename, preferred_id)` without
+    /// consuming it (used when recording failed receipts or checking pending
+    /// acknowledgements).
+    pub(crate) fn resolve_arrival_id_for_failure(
+        filename: &str,
+        preferred_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(pid) = preferred_id {
+            if !pid.is_empty() {
+                return Some(pid.to_string());
+            }
+        }
+        let inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .active_inbox_arrivals
+            .iter()
+            .rev()
+            .find(|a| a.filename == filename)
+            .map(|a| a.arrival_id.clone())
+    }
+
+    /// Snapshot all pending inbox acknowledgements (for tests and background
+    /// retry logic).
+    #[cfg(test)]
+    pub(crate) fn pending_inbox_acks_for_tests() -> Vec<PendingInboxAck> {
+        let inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.pending_inbox_acks.clone()
+    }
+
     /// Assign stable per-arrival `landing_id`s to live daemon-discovered
     /// `IncomingFile` entries and drop entries that disappeared from the
     /// daemon listing (Oracle R2 P1).
@@ -457,10 +634,10 @@ impl ReceiptStore {
     /// - Items that already carry a `landing_id` (e.g. CLI-drained `"land-*"`)
     ///   keep their exact ID untouched.
     /// - Live daemon items (`landing_id == None`) reuse their existing
-    ///   `arrival_id` while `(name, size)` remains continuously present across
-    ///   polls, and receive a fresh unique `arrival_id` whenever a new arrival
-    ///   appears (including after an empty listing cleared an older same-name
-    ///   arrival).
+    ///   `arrival_id` (or pending-ack `arrival_id`) while `(name, size)`
+    ///   remains continuously present across polls, and receive a fresh unique
+    ///   `arrival_id` whenever a new arrival appears (including after an empty
+    ///   listing cleared an older same-name arrival).
     pub fn reconcile_inbox_arrivals(items: &mut [crate::tailscale::IncomingFile]) {
         static ARRIVAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -470,15 +647,20 @@ impl ReceiptStore {
             if item.landing_id.is_some() {
                 continue;
             }
-            let arrival_id = if let Some(pos) = prev
-                .iter()
-                .position(|a| a.filename == item.name && a.size == item.size)
-            {
-                prev.remove(pos).arrival_id
-            } else {
-                let seq = ARRIVAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                format!("inbox-{}-{}-{}", std::process::id(), now_ms(), seq)
-            };
+            let arrival_id =
+                if let Some(pos) = prev
+                    .iter()
+                    .position(|a| a.filename == item.name && a.size == item.size)
+                {
+                    prev.remove(pos).arrival_id
+                } else if let Some(pending) = inner.pending_inbox_acks.iter().find(|p| {
+                    p.filename == item.name && p.size == item.size && p.arrival_id.is_some()
+                }) {
+                    pending.arrival_id.clone().unwrap()
+                } else {
+                    let seq = ARRIVAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    format!("inbox-{}-{}-{}", std::process::id(), now_ms(), seq)
+                };
             next.push(ActiveInboxArrival {
                 arrival_id: arrival_id.clone(),
                 filename: item.name.clone(),
@@ -620,6 +802,7 @@ impl ReceiptStore {
         let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.receipts.clear();
         inner.active_inbox_arrivals.clear();
+        inner.pending_inbox_acks.clear();
         inner.next_seq = 1;
         inner.id_counter = 0;
         inner.highest_seq_ever = 0;

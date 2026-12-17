@@ -97,4 +97,15 @@ describe("atRoot", () => {
     expect(atRoot("/a")).toBe(false);
     expect(atRoot("/C:/")).toBe(false); // Up goes to "/" (drive list)
   });
+
+  it("normalizes raw Windows drive paths defensively without altering POSIX backslashes (#9)", () => {
+    expect(parentOf("C:\\Users\\alice\\Docs")).toBe("/C:/Users/alice");
+    expect(parentOf("C:\\Users")).toBe("/C:/");
+    expect(parentOf("C:\\")).toBe("/");
+    expect(baseName("C:\\Users\\alice")).toBe("alice");
+    expect(join("C:\\Users\\alice", "notes.txt")).toBe("/C:/Users/alice/notes.txt");
+    // Literal backslash on a POSIX path stays untouched.
+    expect(parentOf("/home/u/dir\\with\\bs/file")).toBe("/home/u/dir\\with\\bs");
+    expect(baseName("/home/u/a\\b")).toBe("a\\b");
+  });
 });

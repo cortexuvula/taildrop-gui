@@ -26,6 +26,21 @@
 #        checked before every placement/merge mutation in `place_in`; on `X`
 #        or EOF, `place_in` stops starting new mutations, unwinds cleanly,
 #        runs `drop_stage`, flushes STDOUT, and emits `K` instead of `Z`.
+#   4. Handle-pinned remote delete with (dev, ino) home/ancestor guard
+#      (Audit Bugs #2 & #3):
+#      - Added `cmd_delete` verb collecting `(dev, ino)` of `$HOME` and all
+#        ancestors up to `/`, validating every target and descended directory
+#        non-followingly before any deletion (exit 5, zero removals on match),
+#        and recursively removing contents strictly through held dir handles.
+#   5. Staging reliability & SIGXFSZ handling (Audit Bugs #16, #17, #18, #19):
+#      - Set `$SIG{XFSZ} = 'IGNORE'` so `RLIMIT_FSIZE` returns `EFBIG` to
+#        `syswrite` into checked cleanup (#18).
+#      - Fixed `check_stage` to evaluate `names_in($S)` in list context so a
+#        non-empty stage dir is always rejected (#16).
+#      - Tracked cleanup failures in `remove_at` / `drop_stage` / `drop_raw_stage`,
+#        disclosing retained stage path on stderr and exiting with status `7`
+#        across normal, error, and cancel paths (#17).
+#      - Guarded the `mkdir($stage)` -> `$UNDO` window with `$UNDO_RAW` (#19).
 #   The patched body is sha256-pinned in THIRD_PARTY.md and browser/agent.rs.
 #
 # Invocation framing (plugin-exact, AGENT_CMD; see browser/agent.rs):
@@ -46,13 +61,27 @@ use POSIX ();
 use Config;
 binmode STDIN; binmode STDOUT;
 $SIG{PIPE} = 'DEFAULT';
+$SIG{XFSZ} = 'IGNORE';
 
 # A receive that doesn't finish removes the folder it made (relative to the
 # destination folder it holds open; rm never follows a symlink).
 my $UNDO;
+my $UNDO_RAW;
 my $CANCELLED = 0;
-sub bail { print STDERR $_[0], "\n"; drop_stage(@$UNDO) if $UNDO; exit($_[1] || 1) }
-END { drop_stage(@$UNDO) if $UNDO }
+my $CLEANUP_FAILED = 0;
+sub bail {
+    print STDERR $_[0], "\n";
+    drop_stage(@$UNDO) if $UNDO;
+    drop_raw_stage(@$UNDO_RAW) if $UNDO_RAW;
+    my $code = $_[1] || 1;
+    $code = 7 if $CLEANUP_FAILED && $code != 9;
+    exit($code);
+}
+END {
+    drop_stage(@$UNDO) if $UNDO;
+    drop_raw_stage(@$UNDO_RAW) if $UNDO_RAW;
+    $? = 7 if $CLEANUP_FAILED && $? != 9;
+}
 $SIG{HUP} = $SIG{TERM} = sub { bail("stopped", 130) };
 sub field { local $/ = "\0"; my $f = <STDIN>; defined $f && chop($f) eq "\0" or bail("short input", 2); $f }
 sub rec { print @_ }
@@ -109,38 +138,86 @@ sub open_dir_at {
 sub names_in { my $h = shift; rewinddir($h); sort grep { $_ ne '.' && $_ ne '..' } readdir($h) }
 
 # Remove everything inside the folder held by $h, through held handles only.
+# Returns 1 when every entry was removed cleanly, 0 if any removal failed.
 sub remove_at {
     my ($h, $depth) = @_;
-    return if ($depth || 0) > 512;
+    return 0 if ($depth || 0) > 512;
+    my $ok = 1;
     for my $n (names_in($h)) {
-        chdir($h) or return;
-        my @l = lstat($n) or next;
+        if (!chdir($h)) { $ok = 0; last }
+        my @l = lstat($n);
+        if (!@l) {
+            $ok = 0 if $! + 0 != ENOENT;
+            next;
+        }
         if (S_ISDIR($l[2])) {
-            my $c = open_dir_at($h, $n) or next;
-            remove_at($c, ($depth || 0) + 1);
+            my $c = open_dir_at($h, $n);
+            if (!$c) { $ok = 0; next }
+            $ok = 0 unless remove_at($c, ($depth || 0) + 1);
             closedir($c);
-            chdir($h) or return;
-            rmdir($n);
+            if (!chdir($h)) { $ok = 0; last }
+            if (!rmdir($n) && $! + 0 != ENOENT) { $ok = 0 }
         } else {
-            unlink($n);
+            if (!unlink($n) && $! + 0 != ENOENT) { $ok = 0 }
         }
     }
+    return $ok;
 }
 # Empty the stage held by $S, then remove its name from $D only while that
-# name still is this very folder.
+# name still is this very folder. Track failures and disclose retained stage.
 sub drop_stage {
-    my ($D, $name, $S) = @_;
+    my ($D, $name, $S, $dst_path) = @_;
     $UNDO = undef;
-    remove_at($S);
-    chdir($D) or return;
-    my @l = lstat($name); my @s = stat($S);
-    rmdir($name) if @l && @s && $l[0] == $s[0] && $l[1] == $s[1];
+    $UNDO_RAW = undef;
+    my $ok = remove_at($S);
+    if (!chdir($D)) {
+        $ok = 0;
+    } else {
+        my @l = lstat($name); my @s = stat($S);
+        if (@l) {
+            if (@s && $l[0] == $s[0] && $l[1] == $s[1]) {
+                if (!rmdir($name) && $! + 0 != ENOENT) { $ok = 0 }
+            } else {
+                $ok = 0;
+            }
+        }
+    }
+    if (!$ok) {
+        $CLEANUP_FAILED = 1;
+        my $loc = defined($dst_path) ? "$dst_path/$name" : $name;
+        print STDERR "staging cleanup failed; retained stage: $loc\n";
+    }
+    return $ok;
+}
+# Provisional non-recursive cleanup for the window between mkdir($stage) and
+# handle verification / $UNDO assignment (Audit Bug #19).
+sub drop_raw_stage {
+    my ($D, $name, $dst_path) = @_;
+    $UNDO_RAW = undef;
+    return 1 unless defined($D) && defined($name);
+    if (!chdir($D)) {
+        $CLEANUP_FAILED = 1;
+        my $loc = defined($dst_path) ? "$dst_path/$name" : $name;
+        print STDERR "staging cleanup failed; retained stage: $loc\n";
+        return 0;
+    }
+    my @l = lstat($name);
+    return 1 unless @l;
+    return 1 unless S_ISDIR($l[2]) && $l[4] == $> && ($l[2] & 07777) == 0700;
+    if (!rmdir($name) && $! + 0 != ENOENT) {
+        $CLEANUP_FAILED = 1;
+        my $loc = defined($dst_path) ? "$dst_path/$name" : $name;
+        print STDERR "staging cleanup failed; retained stage: $loc\n";
+        return 0;
+    }
+    return 1;
 }
 # The stage this copy just made: owned by this account, private, empty.
 sub check_stage {
     my $S = shift;
     my @s = stat($S) or return 0;
-    return $s[4] == $> && ($s[2] & 07777) == 0700 && !names_in($S);
+    my @e = names_in($S);
+    return $s[4] == $> && ($s[2] & 07777) == 0700 && @e == 0;
 }
 sub open_top { my $p = shift; opendir(my $h, $p) or bail("Can't open $p: $!", 3); fd_of($h); $h }
 
@@ -207,9 +284,11 @@ sub cmd_recv {
     chdir($D) or bail("Can't enter $dst", 3);
     umask(077);
     mkdir($stage, 0700) or bail("Can't write to $dst ($!)", 3);
+    $UNDO_RAW = [$D, $stage, $dst];
     my $S = open_dir_at($D, $stage) or bail("The new folder in $dst changed", 6);
     check_stage($S) or bail("The new folder in $dst was swapped for another one", 6);
-    $UNDO = [$D, $stage, $S];
+    $UNDO_RAW = undef;
+    $UNDO = [$D, $stage, $S, $dst];
     # If this computer goes away while the reply is being written, still
     # remove the stage (through its handle) before exiting.
     $SIG{PIPE} = sub { $SIG{PIPE} = 'IGNORE'; bail("stopped", 141) };
@@ -270,8 +349,9 @@ sub cmd_recv {
     local $| = 1;
     $CANCELLED = 0;
     place_in($S, $D, "", $mode eq "replace");
-    drop_stage($D, $stage, $S);
+    drop_stage($D, $stage, $S, $dst);
     rec($CANCELLED ? "K" : "Z");
+    exit 7 if $CLEANUP_FAILED;
 }
 
 # ---- place: move the stage's items into $dst. Without replace, an atomic
@@ -314,8 +394,157 @@ sub cmd_rename {
     bail("$!", 1);
 }
 
+# ---- delete: handle-pinned recursive delete guarded by kernel (dev, ino)
+# identity of $HOME and every ancestor up to /. Pre-validates every target
+# and descended directory before removing anything (exit 5, zero deletions).
+sub protected_home_ids {
+    my $home = $ENV{HOME};
+    defined $home && $home =~ m{^/} or bail("cannot resolve the home folder", 3);
+    opendir(my $cur, $home) or bail("cannot resolve the home folder ($!)", 3);
+    fd_of($cur);
+    my %prot;
+    my @hs = stat($cur) or bail("cannot resolve the home folder ($!)", 3);
+    $prot{"$hs[0]:$hs[1]"} = 1;
+    if (my @hl = lstat($home)) { $prot{"$hl[0]:$hl[1]"} = 1 }
+    for (my $i = 0; $i < 512; $i++) {
+        chdir($cur) or bail("cannot resolve the home folder ($!)", 3);
+        opendir(my $up, "..") or bail("cannot resolve the home folder ($!)", 3);
+        my @us = stat($up) or bail("cannot resolve the home folder ($!)", 3);
+        my $k = "$us[0]:$us[1]";
+        if ($prot{$k}) { closedir($up); last }
+        $prot{$k} = 1;
+        closedir($cur);
+        $cur = $up;
+    }
+    closedir($cur);
+    if (my @rs = stat("/")) { $prot{"$rs[0]:$rs[1]"} = 1 }
+    return %prot;
+}
+
+sub scan_protected {
+    my ($h, $prot, $path, $depth) = @_;
+    bail("$path nested too deeply to delete safely", 1) if ($depth || 0) > 512;
+    for my $n (names_in($h)) {
+        chdir($h) or bail("lost folder while checking $path", 6);
+        my @l = lstat($n) or next;
+        if ($prot->{"$l[0]:$l[1]"}) {
+            bail("Refusing to delete $path (contains the home folder)", 5);
+        }
+        if (S_ISDIR($l[2])) {
+            my $c = open_dir_at($h, $n) or bail("$path/$n changed while checking", 6);
+            my @cs = stat($c) or do { closedir($c); bail("Can't stat $path/$n", 6) };
+            if ($prot->{"$cs[0]:$cs[1]"}) {
+                closedir($c);
+                bail("Refusing to delete $path (contains the home folder)", 5);
+            }
+            scan_protected($c, $prot, "$path/$n", ($depth || 0) + 1);
+            closedir($c);
+        }
+    }
+}
+
+sub remove_at_checked {
+    my ($h, $prot, $depth) = @_;
+    bail("nested too deeply to delete safely", 1) if ($depth || 0) > 512;
+    for my $n (names_in($h)) {
+        chdir($h) or bail("lost a folder while deleting", 6);
+        my @l = lstat($n) or next;
+        if ($prot->{"$l[0]:$l[1]"}) {
+            bail("Refusing to delete protected home folder", 5);
+        }
+        if (S_ISDIR($l[2])) {
+            my $c = open_dir_at($h, $n) or bail("folder changed while deleting", 6);
+            my @cs = stat($c) or do { closedir($c); bail("Can't stat folder while deleting", 6) };
+            if ($prot->{"$cs[0]:$cs[1]"}) {
+                closedir($c);
+                bail("Refusing to delete protected home folder", 5);
+            }
+            remove_at_checked($c, $prot, ($depth || 0) + 1);
+            closedir($c);
+            chdir($h) or bail("lost a folder while deleting", 6);
+            my @l2 = lstat($n);
+            if (@l2) {
+                ($l2[0] == $cs[0] && $l2[1] == $cs[1] && S_ISDIR($l2[2]))
+                    or bail("folder changed while deleting", 6);
+                rmdir($n) or bail("Can't delete $n: $!", 1);
+            }
+        } else {
+            my @l2 = lstat($n);
+            if (@l2) {
+                ($l2[0] == $l[0] && $l2[1] == $l[1] && !S_ISDIR($l2[2]))
+                    or bail("item changed while deleting", 6);
+                unlink($n) or bail("Can't delete $n: $!", 1);
+            }
+        }
+    }
+}
+
+sub cmd_delete {
+    my $count = field();
+    $count =~ /^\d+$/ or bail("bad delete count", 2);
+    my @paths = map { field() } 1 .. $count;
+    my %prot = protected_home_ids();
+    my @targets;
+    for my $raw (@paths) {
+        $raw =~ m{^/} or bail("path is not absolute: $raw", 4);
+        my $p = $raw;
+        $p =~ s{/+$}{};
+        $p = "/" if $p eq "";
+        bail("Refusing to delete $p", 5) if $p eq "/";
+        my ($parent, $name) = $p =~ m{^(.*)/([^/]+)$} or bail("bad path: $raw", 4);
+        $parent = "/" if $parent eq "";
+        ($name ne '.' && $name ne '..') or bail("Refusing to delete $raw", 5);
+        my $ph = open_top($parent);
+        chdir($ph) or bail("Can't enter $parent: $!", 3);
+        my @l = lstat($name);
+        if (!@l) {
+            if ($! + 0 == ENOENT) { closedir($ph); next }
+            bail("Can't inspect $p: $!", 1);
+        }
+        if ($prot{"$l[0]:$l[1]"}) {
+            closedir($ph);
+            bail("Refusing to delete $p (matches home folder)", 5);
+        }
+        if (S_ISDIR($l[2])) {
+            my $dh = open_dir_at($ph, $name) or do { closedir($ph); bail("$p changed while checking", 6) };
+            my @ds = stat($dh) or do { closedir($dh); closedir($ph); bail("Can't stat $p", 6) };
+            if ($prot{"$ds[0]:$ds[1]"}) {
+                closedir($dh); closedir($ph);
+                bail("Refusing to delete $p (matches home folder)", 5);
+            }
+            scan_protected($dh, \%prot, $p, 0);
+            push @targets, [$ph, $name, $ds[0], $ds[1], $dh, $p];
+        } else {
+            push @targets, [$ph, $name, $l[0], $l[1], undef, $p];
+        }
+    }
+    for my $t (@targets) {
+        my ($ph, $name, $dev, $ino, $dh, $p) = @$t;
+        if (defined $dh) {
+            remove_at_checked($dh, \%prot, 0);
+            closedir($dh);
+            chdir($ph) or bail("lost parent folder for $p", 6);
+            my @l = lstat($name);
+            if (@l) {
+                ($l[0] == $dev && $l[1] == $ino && S_ISDIR($l[2]))
+                    or bail("$p changed during delete", 6);
+                rmdir($name) or bail("Can't delete $p: $!", 1);
+            }
+        } else {
+            chdir($ph) or bail("lost parent folder for $p", 6);
+            my @l = lstat($name);
+            if (@l) {
+                ($l[0] == $dev && $l[1] == $ino && !S_ISDIR($l[2]))
+                    or bail("$p changed during delete", 6);
+                unlink($name) or bail("Can't delete $p: $!", 1);
+            }
+        }
+        closedir($ph);
+    }
+}
+
 my $cmd = field();
 if ($cmd eq "send") { cmd_send() } elsif ($cmd eq "recv") { cmd_recv() }
-elsif ($cmd eq "rename") { cmd_rename() }
+elsif ($cmd eq "rename") { cmd_rename() } elsif ($cmd eq "delete") { cmd_delete() }
 else { bail("unknown command", 2) }
 exit 0;

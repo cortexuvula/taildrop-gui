@@ -23,7 +23,7 @@ use russh::keys::agent::AgentIdentity;
 use russh::keys::{self, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{client, ChannelMsg, Disconnect};
 use russh_sftp::client::error::Error as SftpClientError;
-use russh_sftp::client::{RawSftpSession, SftpSession};
+use russh_sftp::client::RawSftpSession;
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -533,11 +533,8 @@ impl std::fmt::Debug for RusshTransport {
 
 pub struct RusshTransport {
     ssh: client::Handle<ClientHandler>,
-    sftp: SftpSession,
-    /// Retained raw SFTP session (Holistic Findings #16 & #20): used for
-    /// `posix-rename@openssh.com`, append-only paged `READDIR` (both capped
-    /// listings and unlimited walkers), and pipelined chunk writes without
-    /// per-chunk `fsync`.
+    /// Single initialized raw SFTP session (Audit Bug #15): serves ALL SFTP
+    /// operations on ONE SSH session channel so `MaxSessions=1` servers work.
     raw: Arc<RawSftpSession>,
     extensions: BTreeMap<String, String>,
     flavor: ServerFlavor,
@@ -772,10 +769,9 @@ async fn connect_with_setup_timeout(
         }
     }
 
-    // Findings #26 & #34: bound the complete post-authentication SFTP setup
-    // (raw VERSION probe + main SFTP session), preserve real init/transport
-    // error classifications instead of masking them as `subsystem_refused`,
-    // and disconnect cleanly on any setup failure or timeout.
+    // Findings #26, #34 & Audit Bug #15: open ONE SFTP session channel, perform
+    // VERSION handshake to capture server extensions, and reuse that single
+    // `RawSftpSession` for ALL operations so `MaxSessions=1` servers work.
     let setup = tokio::time::timeout(setup_timeout, async {
         let mut channel = ssh
             .channel_open_session()
@@ -798,27 +794,11 @@ async fn connect_with_setup_timeout(
         }
         raw.set_timeout(OP_TIMEOUT_SECS);
         let raw = Arc::new(raw);
-
-        let mut channel = ssh
-            .channel_open_session()
-            .await
-            .map_err(|e| typed_or_recorded(&failure, e, "denied: channel open"))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(classify_subsystem_err)?;
-        await_channel_confirmation(&mut channel, subsystem_refused(), "SFTP subsystem").await?;
-        let sftp = SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| classify_sftp_init_err("sftp session init", e))?;
-        sftp.set_timeout(OP_TIMEOUT_SECS);
-        Ok::<(SftpSession, Arc<RawSftpSession>, BTreeMap<String, String>), BrowserError>((
-            sftp, raw, extensions,
-        ))
+        Ok::<(Arc<RawSftpSession>, BTreeMap<String, String>), BrowserError>((raw, extensions))
     })
     .await;
 
-    let (sftp, raw, extensions) = match setup {
+    let (raw, extensions) = match setup {
         Ok(Ok(parts)) => parts,
         Ok(Err(err)) => {
             let _ = ssh
@@ -845,7 +825,6 @@ async fn connect_with_setup_timeout(
 
     Ok(RusshTransport {
         ssh,
-        sftp,
         raw,
         extensions,
         flavor,
@@ -992,30 +971,80 @@ fn missing_if_not_found(op: &str, e: SftpClientError) -> Result<Option<RemoteNod
     }
 }
 
+const SFTP_READ_CHUNK: usize = 64 * 1024;
+
 struct RusshReader {
-    file: russh_sftp::client::fs::File,
+    raw: Arc<RawSftpSession>,
+    handle: Option<String>,
+    offset: u64,
+}
+
+impl RusshReader {
+    fn new(raw: Arc<RawSftpSession>, handle: String) -> Self {
+        Self {
+            raw,
+            handle: Some(handle),
+            offset: 0,
+        }
+    }
+}
+
+impl Drop for RusshReader {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let raw = Arc::clone(&self.raw);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = raw.close(h).await;
+                });
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl RemoteReader for RusshReader {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
-        AsyncReadExt::read(&mut self.file, buf)
-            .await
-            .map_err(|e| BrowserError::new(classify_message(&e.to_string()), format!("read: {e}")))
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let handle = self
+            .handle
+            .as_ref()
+            .ok_or_else(|| BrowserError::other("read: file handle closed"))?;
+        let to_read = buf.len().min(SFTP_READ_CHUNK) as u32;
+        match self.raw.read(handle, self.offset, to_read).await {
+            Ok(data) => {
+                let n = data.data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data.data[..n]);
+                self.offset += n as u64;
+                Ok(n)
+            }
+            Err(SftpClientError::Status(s)) if s.status_code == StatusCode::Eof => Ok(0),
+            Err(e) => Err(sftp_err("read", e)),
+        }
     }
     async fn stat(&self) -> Result<Option<RemoteNode>, BrowserError> {
+        let handle = self
+            .handle
+            .as_ref()
+            .ok_or_else(|| BrowserError::other("fstat: file handle closed"))?;
         let meta = self
-            .file
-            .metadata()
+            .raw
+            .fstat(handle)
             .await
             .map_err(|e| sftp_err("fstat", e))?;
-        Ok(Some(node_from(String::new(), &meta)))
+        Ok(Some(node_from(String::new(), &meta.attrs)))
     }
-    async fn close(self: Box<Self>) -> Result<(), BrowserError> {
-        self.file
-            .close()
+    async fn close(mut self: Box<Self>) -> Result<(), BrowserError> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        self.raw
+            .close(handle)
             .await
-            .map_err(|e| BrowserError::new(ErrorKind::Other, format!("close: {e}")))
+            .map(|_| ())
+            .map_err(|e| sftp_err("close", e))
     }
 }
 
@@ -1189,47 +1218,128 @@ impl Drop for DirHandleGuard {
     }
 }
 
-/// Append-only paged `READDIR` over `RawSftpSession` (Holistic Finding #16).
-/// Serves BOTH unlimited `read_dir` (for copy/delete walkers, `max_valid = None`)
-/// and capped `read_dir_limited` (for UI listings, `max_valid = Some(cap)`),
-/// avoiding `russh-sftp`'s quadratic `SftpSession::read_dir` accumulation and
-/// closing the directory handle on completion, early cap, error, and drop.
+/// Append-only paged `READDIR` over `RawSftpSession` (Holistic Finding #16 &
+/// Audit Bug #14). Serves BOTH unlimited `read_dir` (for copy walkers,
+/// `max_valid = None`) and capped `read_dir_limited` (for UI listings,
+/// `max_valid = Some(cap)`), bounding raw entries inspected, page count, and
+/// total wall-clock duration independently of valid-name count, avoiding
+/// retaining rejected/duplicate nodes in memory when capped, and closing the
+/// directory handle on completion, early cap, limit expiry, error, and drop.
 async fn read_dir_paged(
     raw: &Arc<RawSftpSession>,
     path: &str,
     max_valid: Option<usize>,
 ) -> Result<Vec<RemoteNode>, BrowserError> {
-    let opened = raw.opendir(path).await.map_err(|e| sftp_err("list", e))?;
+    let (max_raw, max_pages, max_dur) = match max_valid {
+        Some(cap) => (
+            cap.saturating_mul(4).max(40_000),
+            2_000usize,
+            Duration::from_secs(OP_TIMEOUT_SECS),
+        ),
+        None => (
+            500_000usize,
+            20_000usize,
+            Duration::from_secs(OP_TIMEOUT_SECS * 2),
+        ),
+    };
+    read_dir_paged_with_limits(raw, path, max_valid, max_raw, max_pages, max_dur).await
+}
+
+pub(crate) async fn read_dir_paged_with_limits(
+    raw: &Arc<RawSftpSession>,
+    path: &str,
+    max_valid: Option<usize>,
+    max_raw_entries: usize,
+    max_pages: usize,
+    max_duration: Duration,
+) -> Result<Vec<RemoteNode>, BrowserError> {
+    let deadline = tokio::time::Instant::now() + max_duration;
+    let opened = tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        raw.opendir(path),
+    )
+    .await
+    .map_err(|_| {
+        BrowserError::new(
+            ErrorKind::Unreachable,
+            "list: timed out waiting for the server",
+        )
+    })?
+    .map_err(|e| sftp_err("list", e))?;
     let guard = DirHandleGuard::new(Arc::clone(raw), opened.handle);
     let mut out: Vec<RemoteNode> = Vec::new();
     let mut valid_seen: Option<std::collections::HashSet<String>> =
         max_valid.map(|cap| std::collections::HashSet::with_capacity(cap.min(4096) + 1));
+    let mut pages = 0usize;
+    let mut raw_seen = 0usize;
+    let mut skipped_count = 0u64;
     let mut result: Result<(), BrowserError> = Ok(());
 
     'pages: loop {
-        match raw.readdir(guard.handle()).await {
-            Ok(batch) => {
+        if pages >= max_pages {
+            result = Err(BrowserError::new(
+                ErrorKind::Other,
+                format!("list: directory listing exceeded safety page limit ({max_pages} pages)"),
+            ));
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            result = Err(BrowserError::new(
+                ErrorKind::Unreachable,
+                "list: timed out waiting for the server",
+            ));
+            break;
+        }
+        match tokio::time::timeout(remaining, raw.readdir(guard.handle())).await {
+            Err(_) => {
+                result = Err(BrowserError::new(
+                    ErrorKind::Unreachable,
+                    "list: timed out waiting for the server",
+                ));
+                break;
+            }
+            Ok(Ok(batch)) => {
+                pages += 1;
                 if batch.files.is_empty() {
                     break;
                 }
                 for f in batch.files {
-                    let node = node_from(f.filename, &f.attrs);
+                    raw_seen += 1;
+                    if raw_seen > max_raw_entries {
+                        result = Err(BrowserError::new(
+                            ErrorKind::Other,
+                            format!(
+                                "list: directory listing exceeded safety entry limit ({max_raw_entries} entries)"
+                            ),
+                        ));
+                        break 'pages;
+                    }
+                    // Audit Bug #8: skip structural `.` and `..` entries.
+                    if f.filename == "." || f.filename == ".." {
+                        continue;
+                    }
                     if let (Some(cap), Some(seen)) = (max_valid, valid_seen.as_mut()) {
-                        if crate::browser::listing::safe_remote_name(&node.name) {
-                            seen.insert(node.name.clone());
+                        if !crate::browser::listing::safe_remote_name(&f.filename)
+                            || !seen.insert(f.filename.clone())
+                        {
+                            // Audit Bug #14: never retain rejected or duplicate
+                            // nodes in memory when capped.
+                            skipped_count = skipped_count.saturating_add(1);
+                            continue;
                         }
-                        out.push(node);
+                        out.push(node_from(f.filename, &f.attrs));
                         if seen.len() > cap {
                             // Truncation is now proven (cap + 1 distinct valid entries).
                             break 'pages;
                         }
                     } else {
-                        out.push(node);
+                        out.push(node_from(f.filename, &f.attrs));
                     }
                 }
             }
-            Err(SftpClientError::Status(s)) if s.status_code == StatusCode::Eof => break,
-            Err(e) => {
+            Ok(Err(SftpClientError::Status(s))) if s.status_code == StatusCode::Eof => break,
+            Ok(Err(e)) => {
                 result = Err(sftp_err("list", e));
                 break;
             }
@@ -1238,16 +1348,34 @@ async fn read_dir_paged(
 
     guard.close_now().await;
     result?;
+    if max_valid.is_some() && skipped_count > 0 {
+        out.push(RemoteNode {
+            name: crate::browser::listing::SKIPPED_COUNT_SENTINEL.to_string(),
+            is_dir: false,
+            is_symlink: false,
+            is_regular: false,
+            is_unknown: true,
+            size: skipped_count,
+            mtime: 0,
+            perm: 0,
+        });
+    }
     Ok(out)
 }
 
 #[async_trait]
 impl SftpTransport for RusshTransport {
     async fn realpath(&self, path: &str) -> Result<String, BrowserError> {
-        self.sftp
-            .canonicalize(path)
+        let name = self
+            .raw
+            .realpath(path)
             .await
-            .map_err(|e| sftp_err("realpath", e))
+            .map_err(|e| sftp_err("realpath", e))?;
+        name.files
+            .into_iter()
+            .next()
+            .map(|f| f.filename)
+            .ok_or_else(|| BrowserError::other("realpath: empty SFTP Name reply"))
     }
 
     async fn read_dir(&self, path: &str) -> Result<Vec<RemoteNode>, BrowserError> {
@@ -1263,29 +1391,29 @@ impl SftpTransport for RusshTransport {
     }
 
     async fn stat(&self, path: &str) -> Result<Option<RemoteNode>, BrowserError> {
-        match self.sftp.metadata(path).await {
-            Ok(m) => Ok(Some(node_from(String::new(), &m))),
+        match self.raw.stat(path).await {
+            Ok(a) => Ok(Some(node_from(String::new(), &a.attrs))),
             Err(e) => missing_if_not_found("stat", e),
         }
     }
 
     async fn lstat(&self, path: &str) -> Result<Option<RemoteNode>, BrowserError> {
-        match self.sftp.symlink_metadata(path).await {
-            Ok(m) => Ok(Some(node_from(String::new(), &m))),
+        match self.raw.lstat(path).await {
+            Ok(a) => Ok(Some(node_from(String::new(), &a.attrs))),
             Err(e) => missing_if_not_found("lstat", e),
         }
     }
 
     async fn mkdir(&self, path: &str, perm: u32) -> Result<(), BrowserError> {
-        self.sftp
-            .create_dir(path)
+        self.raw
+            .mkdir(path, FileAttributes::empty())
             .await
             .map_err(|e| sftp_err("mkdir", e))?;
         // Best-effort mode application (SETSTAT is standard SFTP; servers
         // that ignore it still leave a usable directory).
         let _ = self
-            .sftp
-            .set_metadata(
+            .raw
+            .setstat(
                 path,
                 FileAttributes {
                     permissions: Some(perm),
@@ -1297,25 +1425,28 @@ impl SftpTransport for RusshTransport {
     }
 
     async fn remove_file(&self, path: &str) -> Result<(), BrowserError> {
-        self.sftp
-            .remove_file(path)
+        self.raw
+            .remove(path)
             .await
+            .map(|_| ())
             .map_err(|e| sftp_err("remove", e))
     }
 
     async fn remove_dir(&self, path: &str) -> Result<(), BrowserError> {
-        self.sftp
-            .remove_dir(path)
+        self.raw
+            .rmdir(path)
             .await
+            .map(|_| ())
             .map_err(|e| sftp_err("rmdir", e))
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
         // Vanilla SSH_FXP_RENAME. M0: replace-or-refuse DIFFERS by flavor —
         // callers must pre-check existence and never rely on server refusal.
-        self.sftp
+        self.raw
             .rename(from, to)
             .await
+            .map(|_| ())
             .map_err(|e| sftp_err("rename", e))
     }
 
@@ -1350,36 +1481,49 @@ impl SftpTransport for RusshTransport {
     }
 
     async fn hardlink(&self, from: &str, to: &str) -> Result<(), BrowserError> {
-        match self.sftp.hardlink(from, to).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(BrowserError::unsupported(
+        if !self.has_hardlink() {
+            return Err(BrowserError::unsupported(
                 "hardlink@openssh.com is not advertised by this server",
-            )),
-            Err(e) => Err(sftp_err("hardlink", e)),
+            ));
         }
+        self.raw
+            .hardlink(from, to)
+            .await
+            .map(|_| ())
+            .map_err(|e| sftp_err("hardlink", e))
     }
 
     async fn symlink(&self, target: &str, path: &str) -> Result<(), BrowserError> {
-        self.sftp
+        self.raw
             .symlink(path, target)
             .await
+            .map(|_| ())
             .map_err(|e| sftp_err("symlink", e))
     }
 
     async fn read_link(&self, path: &str) -> Result<String, BrowserError> {
-        self.sftp
-            .read_link(path)
+        let name = self
+            .raw
+            .readlink(path)
             .await
-            .map_err(|e| sftp_err("readlink", e))
+            .map_err(|e| sftp_err("readlink", e))?;
+        name.files
+            .into_iter()
+            .next()
+            .map(|f| f.filename)
+            .ok_or_else(|| BrowserError::other("readlink: empty SFTP Name reply"))
     }
 
     async fn open_read(&self, path: &str) -> Result<Box<dyn RemoteReader>, BrowserError> {
-        let file = self
-            .sftp
-            .open(path)
+        let opened = self
+            .raw
+            .open(path, OpenFlags::READ, FileAttributes::empty())
             .await
             .map_err(|e| sftp_err("open", e))?;
-        Ok(Box::new(RusshReader { file }))
+        Ok(Box::new(RusshReader::new(
+            Arc::clone(&self.raw),
+            opened.handle,
+        )))
     }
 
     async fn create_exclusive(
@@ -1413,8 +1557,8 @@ impl SftpTransport for RusshTransport {
         mode: Option<u32>,
         mtime: Option<i64>,
     ) -> Result<(), BrowserError> {
-        self.sftp
-            .set_metadata(
+        self.raw
+            .setstat(
                 path,
                 FileAttributes {
                     permissions: mode,
@@ -1423,6 +1567,7 @@ impl SftpTransport for RusshTransport {
                 },
             )
             .await
+            .map(|_| ())
             .map_err(|e| sftp_err("setstat", e))
     }
 
@@ -1462,7 +1607,6 @@ impl SftpTransport for RusshTransport {
 
     async fn close(self: Box<Self>) -> Result<(), BrowserError> {
         let _ = self.raw.close_session();
-        let _ = self.sftp.close().await;
         let _ = self
             .ssh
             .disconnect(Disconnect::ByApplication, "browser session done", "en")

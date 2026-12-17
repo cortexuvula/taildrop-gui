@@ -761,6 +761,106 @@ impl LocalSink {
         tag: &str,
         renamer: Box<dyn RenameNoReplace>,
     ) -> Result<Self, BrowserError> {
+        Self::open_with_post_mkdir_hook(dst_dir, tag, renamer, None)
+    }
+
+    /// Audit Bug #19: install a provisional RAII cleanup guard immediately
+    /// after `mkdirat` (non-recursive `unlinkat(..., AT_REMOVEDIR)` before
+    /// handle verification, identity-safe handle cleanup once opened),
+    /// disclosing the retained stage path + `destination_changed(true)` if
+    /// cleanup itself fails.
+    fn open_with_post_mkdir_hook(
+        dst_dir: &str,
+        tag: &str,
+        renamer: Box<dyn RenameNoReplace>,
+        post_mkdir_hook: Option<Box<dyn FnOnce() -> Result<(), BrowserError>>>,
+    ) -> Result<Self, BrowserError> {
+        struct ProvisionalStageGuard<'a> {
+            dfd: RawFd,
+            dst_dir: &'a str,
+            stage_name: &'a std::ffi::CStr,
+            sfd: Option<OwnedFd>,
+            armed: bool,
+        }
+        impl<'a> ProvisionalStageGuard<'a> {
+            fn cleanup_inner(&mut self) -> Result<(), String> {
+                if !self.armed {
+                    return Ok(());
+                }
+                self.armed = false;
+                if let Some(sfd) = self.sfd.take() {
+                    // Identity-verified handle cleanup.
+                    let st_sfd = fstat_fd(sfd.as_raw_fd()).ok();
+                    let _ = LocalSink::remove_at(sfd.as_raw_fd(), 0);
+                    drop(sfd);
+                    if let (Some(st_orig), Ok(st_cur)) =
+                        (st_sfd, statat(self.dfd, self.stage_name, false))
+                    {
+                        if st_cur.st_dev != st_orig.st_dev || st_cur.st_ino != st_orig.st_ino {
+                            return Err("staging directory identity changed before removal".into());
+                        }
+                    }
+                    let rc = unsafe {
+                        libc::unlinkat(self.dfd, self.stage_name.as_ptr(), libc::AT_REMOVEDIR)
+                    };
+                    if rc != 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.raw_os_error() != Some(libc::ENOENT) {
+                            return Err(e.to_string());
+                        }
+                    }
+                    return Ok(());
+                }
+                // Pre-verification: non-recursive empty-directory removal only
+                // (never recursively deletes an unverified/swapped directory),
+                // and only if owned by euid + mode 0700.
+                let Ok(st) = statat(self.dfd, self.stage_name, false) else {
+                    return Ok(());
+                };
+                let euid = unsafe { libc::geteuid() };
+                let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+                if !is_dir || st.st_uid != euid || (st.st_mode & 0o777) != 0o700 {
+                    return Ok(());
+                }
+                let rc = unsafe {
+                    libc::unlinkat(self.dfd, self.stage_name.as_ptr(), libc::AT_REMOVEDIR)
+                };
+                if rc != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::ENOENT) {
+                        return Err(e.to_string());
+                    }
+                }
+                Ok(())
+            }
+
+            fn fail_with(mut self, mut cause: BrowserError) -> BrowserError {
+                if let Err(cleanup_err) = self.cleanup_inner() {
+                    let retained = format!(
+                        "{}/{}",
+                        self.dst_dir.trim_end_matches('/'),
+                        self.stage_name.to_string_lossy()
+                    );
+                    cause.message = format!(
+                        "{} (staging cleanup failed; retained stage '{}': {})",
+                        cause.message, retained, cleanup_err
+                    );
+                    cause = cause.with_destination_changed(true);
+                }
+                cause
+            }
+
+            fn disarm(mut self) -> Option<OwnedFd> {
+                self.armed = false;
+                self.sfd.take()
+            }
+        }
+        impl Drop for ProvisionalStageGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.cleanup_inner();
+            }
+        }
+
         let dfd = open_top(dst_dir)?;
         let stage_name = cstr(&stage_dir_name(tag))?;
         // Exclusive by mkdir semantics. EEXIST on a 64-bit random tag means
@@ -776,27 +876,48 @@ impl LocalSink {
             };
             return Err(BrowserError::new(kind, format!("Can't write there ({e})")));
         }
-        let sfd = open_dir_at(dfd.as_raw_fd(), &stage_name)
-            .map_err(|e| map_io(e, "staging folder"))?
-            .ok_or_else(|| {
-                BrowserError::new(
+        let mut guard = ProvisionalStageGuard {
+            dfd: dfd.as_raw_fd(),
+            dst_dir,
+            stage_name: &stage_name,
+            sfd: None,
+            armed: true,
+        };
+        if let Some(hook) = post_mkdir_hook {
+            if let Err(err) = hook() {
+                return Err(guard.fail_with(err));
+            }
+        }
+        let sfd = match open_dir_at(dfd.as_raw_fd(), &stage_name) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => {
+                return Err(guard.fail_with(BrowserError::new(
                     ErrorKind::Other,
                     "The copy's new folder changed before anything was written",
-                )
-            })?;
+                )));
+            }
+            Err(e) => return Err(guard.fail_with(map_io(e, "staging folder"))),
+        };
         // Identity check at creation: owned by this euid, mode 0700, empty
         // (invariant §4.3 — a swapped or pre-planted stage is refused).
-        let fst = fstat_fd(sfd.as_raw_fd()).map_err(|e| map_io(e, "staging folder (fstat)"))?;
-        let empty = names_at(sfd.as_raw_fd())
-            .map_err(|e| map_io(e, "staging folder"))?
-            .is_empty();
+        let fst = match fstat_fd(sfd.as_raw_fd()) {
+            Ok(st) => st,
+            Err(e) => return Err(guard.fail_with(map_io(e, "staging folder (fstat)"))),
+        };
+        let empty = match names_at(sfd.as_raw_fd()) {
+            Ok(names) => names.is_empty(),
+            Err(e) => return Err(guard.fail_with(map_io(e, "staging folder"))),
+        };
         let euid = unsafe { libc::geteuid() };
         if fst.st_uid != euid || (fst.st_mode & 0o777) != 0o700 || !empty {
-            return Err(BrowserError::new(
+            return Err(guard.fail_with(BrowserError::new(
                 ErrorKind::Other,
                 "The copy's new folder was swapped for another one, so nothing was copied",
-            ));
+            )));
         }
+        // Upgrade guard to handle-verified before disarming and constructing Self.
+        guard.sfd = Some(sfd);
+        let sfd = guard.disarm().expect("sfd armed");
         Ok(Self {
             dfd,
             stage_name,
@@ -1967,6 +2088,73 @@ mod tests {
         assert!(
             !dst.0.join(stage_dir_name(&tag)).exists(),
             "unplaced staged entries must be cleaned on remove"
+        );
+    }
+
+    /// Audit Bug #19: `LocalSink::open` installs a provisional RAII cleanup
+    /// guard immediately after `mkdirat` so a post-mkdir failure removes the
+    /// empty stage directory (or discloses the retained stage path +
+    /// `destination_changed=true` if cleanup fails).
+    #[test]
+    fn u3_audit_bug19_local_sink_provisional_guard_cleans_or_discloses_stage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dst = TmpDir::new("u3-bug19-local");
+        // 1. Post-mkdir failure while dst is writable -> guard removes empty stage dir.
+        let tag1 = crate::browser::transfer::new_stage_tag();
+        let stage1 = stage_dir_name(&tag1);
+        let err1 = match LocalSink::open_with_post_mkdir_hook(
+            dst.0.to_str().unwrap(),
+            &tag1,
+            Box::new(RealRename),
+            Some(Box::new(|| {
+                Err(BrowserError::other(
+                    "simulated post-mkdir constructor error",
+                ))
+            })),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("injected post-mkdir failure must fail open"),
+        };
+        assert!(
+            !dst.0.join(&stage1).exists(),
+            "provisional RAII guard must remove stage dir on post-mkdir failure"
+        );
+        assert_ne!(err1.destination_changed, Some(true));
+
+        // 2. Post-mkdir failure when dst becomes read-only (0500) -> cleanup
+        //    fails, discloses retained stage path, and sets destination_changed=true.
+        let tag2 = crate::browser::transfer::new_stage_tag();
+        let stage2 = stage_dir_name(&tag2);
+        let dst_clone = dst.0.clone();
+        let err2 = match LocalSink::open_with_post_mkdir_hook(
+            dst.0.to_str().unwrap(),
+            &tag2,
+            Box::new(RealRename),
+            Some(Box::new(move || {
+                std::fs::set_permissions(&dst_clone, std::fs::Permissions::from_mode(0o500))
+                    .unwrap();
+                Err(BrowserError::other(
+                    "simulated post-mkdir failure with locked dst",
+                ))
+            })),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("post-mkdir failure must fail open"),
+        };
+        std::fs::set_permissions(&dst.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            dst.0.join(&stage2).exists(),
+            "stage2 was retained because parent was locked 0500"
+        );
+        assert_eq!(
+            err2.destination_changed,
+            Some(true),
+            "retained stage must mark destination_changed=true: {err2:?}"
+        );
+        assert!(
+            err2.message.contains(&stage2),
+            "error must disclose retained stage path: {err2:?}"
         );
     }
 }

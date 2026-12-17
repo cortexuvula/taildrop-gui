@@ -340,4 +340,115 @@ describe("A3: staging reconciliation on refocus", () => {
     const focusScans = mockInvoke.mock.calls.filter((c) => c[0] === "staging_recovery_scan").length;
     expect(focusScans).toBeGreaterThan(mountScans);
   });
+
+  it("u4_audit_bug23: rejects stale/superseded inbox retries without invoking accept_file and retires Retry from inbox", async () => {
+    const { render, screen } = await import("@testing-library/react");
+    const { TransferHistory } = await import("../../components/TransferHistory");
+
+    const failedOld: TransferReceipt = {
+      seq: 1,
+      id: "rcpt-old-fail",
+      filename: "report.pdf",
+      savedName: "report.pdf",
+      savedPath: "",
+      size: 0,
+      peerName: "Mac",
+      direction: "received",
+      status: "failed",
+      error: "disk full",
+      timestamp: 1000,
+      recovery: { kind: "inbox" },
+      landingId: "lid-1",
+    };
+
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_recent_receipts") {
+        return Promise.resolve({
+          receipts: [failedOld],
+          nextSinceSeq: 1,
+          hasMore: false,
+          reset: false,
+        });
+      }
+      if (cmd === "staging_recovery_scan") return Promise.resolve({ dirs: [] });
+      if (cmd === "accept_file") return Promise.resolve("/tmp/report.pdf");
+      return Promise.resolve(undefined);
+    });
+
+    let currentIncoming: Array<{ name: string; size: number; landingId?: string }> = [
+      { name: "report.pdf", size: 100, landingId: "lid-1" },
+    ];
+    const bridgeRef = {
+      current: {
+        peerNameFor: () => "Mac",
+        landingIdFor: (name: string) => currentIncoming.find((f) => f.name === name)?.landingId,
+        incomingFor: (name: string) => currentIncoming.find((f) => f.name === name),
+        removeIncoming: () => {},
+        markRecentlyAccepted: () => {},
+        refreshIncoming: () => {},
+        runAccept: (_name: string, run: () => Promise<string>) => run(),
+      },
+    };
+
+    const { result } = renderHook(() =>
+      useReceipts({ settings: settings(), incomingBridgeRef: bridgeRef }),
+    );
+    await waitFor(() => expect(result.current.receipts).toHaveLength(1));
+
+    // 1. While original landingId "lid-1" is in inbox, Retry button is rendered.
+    const { rerender } = render(
+      <TransferHistory
+        transfers={[]}
+        incomingFiles={currentIncoming}
+        receipts={[failedOld]}
+        onAcceptFile={vi.fn()}
+        onRetryInbox={result.current.retryInbox}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Retry report.pdf" })).toBeTruthy();
+
+    // 2. A newer same-name arrival supersedes lid-1 -> Retry button retires AND direct retryInbox rejects without calling accept_file!
+    currentIncoming = [{ name: "report.pdf", size: 200, landingId: "lid-2" }];
+    rerender(
+      <TransferHistory
+        transfers={[]}
+        incomingFiles={currentIncoming}
+        receipts={[failedOld]}
+        onAcceptFile={vi.fn()}
+        onRetryInbox={result.current.retryInbox}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Retry report.pdf" })).toBeNull();
+
+    await expect(
+      result.current.retryInbox({
+        receiptId: failedOld.id,
+        filename: failedOld.filename,
+        landingId: failedOld.landingId,
+      }),
+    ).rejects.toThrow(/superseded|no longer in the inbox/i);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === "accept_file")).toHaveLength(0);
+
+    // 3. Even if lid-1 were still listed, once a saved receipt with lid-1 exists, Retry button retires and retryInbox rejects.
+    currentIncoming = [{ name: "report.pdf", size: 100, landingId: "lid-1" }];
+    const savedSame: TransferReceipt = {
+      ...failedOld,
+      seq: 2,
+      id: "rcpt-saved",
+      status: "saved",
+      savedPath: "/tmp/report.pdf",
+      error: undefined,
+      recovery: undefined,
+    };
+    rerender(
+      <TransferHistory
+        transfers={[]}
+        incomingFiles={currentIncoming}
+        receipts={[failedOld, savedSame]}
+        onAcceptFile={vi.fn()}
+        onRetryInbox={result.current.retryInbox}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Retry report.pdf" })).toBeNull();
+  });
 });

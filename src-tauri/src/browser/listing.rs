@@ -26,6 +26,12 @@ use crate::browser::{
     BrowserError, Entry, EntryKind, Listing, MAX_LINK_PROBES, MAX_LISTING_ENTRIES,
 };
 
+/// Synthetic sentinel node name emitted by bounded `read_dir_paged` when capped
+/// to report skipped/duplicate counts in O(1) memory without retaining rejected
+/// `RemoteNode` entries (Audit Bug #14). Contains `\0`, which can never occur in
+/// a valid filename.
+pub(crate) const SKIPPED_COUNT_SENTINEL: &str = "\0__taildrop_skipped_count__";
+
 /// True when a name is safe to show and act on: non-empty, not `.`/`..`,
 /// no `/`, no control characters. Mirrors the plugin's `safe_name`.
 pub fn safe_name(name: &str) -> bool {
@@ -75,12 +81,65 @@ pub fn list_local(path: &str) -> Result<Listing, BrowserError> {
     list_local_with_cap(path, MAX_LISTING_ENTRIES)
 }
 
+/// Normalize a local Windows drive path (`C:\Users\alice`, `C:\`, `\\?\C:\...`,
+/// or `/C:/Users/alice`) into the browser's canonical forward-slash drive form
+/// (`/C:/Users/alice`, `/C:/`) so `paths.ts` Up/parent/join navigation works
+/// identically for local and remote Windows panes (Audit Bug #9).
+pub fn normalize_local_windows_path(raw: &str) -> String {
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let slashed = trimmed.replace('\\', "/");
+    let without_leading = slashed.strip_prefix('/').unwrap_or(&slashed);
+    let bytes = without_leading.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &without_leading[..2];
+        let rest = without_leading[2..].trim_matches('/');
+        if rest.is_empty() {
+            return format!("/{drive}/");
+        }
+        return format!("/{drive}/{rest}");
+    }
+    if slashed.is_empty() {
+        "/".to_string()
+    } else {
+        slashed
+    }
+}
+
+/// Convert a browser-normalized local path back to a native OS `PathBuf`
+/// (`windows = true`: `/C:/Users/alice` -> `C:\Users\alice`, `/C:/` -> `C:\`;
+/// `windows = false`: pass through verbatim so POSIX backslashes are never
+/// altered — Audit Bug #9).
+pub fn to_local_os_path_for(path: &str, windows: bool) -> PathBuf {
+    if !windows {
+        return PathBuf::from(path);
+    }
+    let stripped = path.strip_prefix('/').unwrap_or(path);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &stripped[..2];
+        let rest = stripped[2..].replace('/', "\\");
+        if rest.is_empty() || rest == "\\" {
+            return PathBuf::from(format!("{drive}\\"));
+        }
+        let rest_clean = rest.trim_start_matches('\\');
+        return PathBuf::from(format!("{drive}\\{rest_clean}"));
+    }
+    PathBuf::from(path.replace('/', "\\"))
+}
+
+pub fn to_local_os_path(path: &str) -> PathBuf {
+    to_local_os_path_for(path, cfg!(windows))
+}
+
 fn list_local_with_cap(path: &str, max_entries: usize) -> Result<Listing, BrowserError> {
-    let home = dirs::home_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let resolved = expand_home(path, &home);
-    let dir = PathBuf::from(&resolved);
+    let home = local_home();
+    let expanded = expand_home(path, &home);
+    let resolved = if cfg!(windows) {
+        normalize_local_windows_path(&expanded)
+    } else {
+        expanded
+    };
+    let dir = to_local_os_path(&resolved);
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_default();
@@ -221,6 +280,10 @@ async fn list_remote_with_cap(
     let mut seen = std::collections::HashSet::with_capacity(cap);
     let mut truncated = false;
     for node in nodes {
+        if node.name == SKIPPED_COUNT_SENTINEL {
+            skipped = skipped.saturating_add(node.size.min(u32::MAX as u64) as u32);
+            continue;
+        }
         if !safe_remote_name(&node.name) {
             if node.name != "." && node.name != ".." {
                 skipped += 1;
@@ -289,15 +352,18 @@ pub fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// The home folder used by delete guards: for a remote target it must come
-/// fresh from the probe (never cached), for local from the OS.
-// Consumed only by the Unix delete-guard path (non-Unix fails closed via
-// local_unsupported before reaching it).
-#[cfg_attr(not(unix), allow(dead_code))]
+/// The home folder used by local listing and delete guards: normalized to
+/// `/C:/Users/...` on Windows so local panes match the browser path contract
+/// (Audit Bug #9).
 pub fn local_home() -> String {
-    dirs::home_dir()
+    let raw = dirs::home_dir()
         .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if cfg!(windows) && !raw.is_empty() {
+        normalize_local_windows_path(&raw)
+    } else {
+        raw
+    }
 }
 
 /// Convenience for tests and open(): is this path inside `dir`?
@@ -321,6 +387,33 @@ mod tests {
         assert!(!safe_name("a/b"));
         assert!(!safe_name("line\nbreak"));
         assert!(!safe_name("tab\tx"));
+    }
+
+    /// Audit Bug #9: local Windows drive paths normalize to `/C:/...` for the
+    /// browser UI and convert back to native `C:\...` at OS boundaries without
+    /// altering literal backslashes on POSIX paths.
+    #[test]
+    fn u4_audit_bug9_local_windows_path_roundtrip_and_posix_preservation() {
+        assert_eq!(
+            normalize_local_windows_path(r"C:\Users\alice\Documents"),
+            "/C:/Users/alice/Documents"
+        );
+        assert_eq!(normalize_local_windows_path(r"C:\"), "/C:/");
+        assert_eq!(
+            normalize_local_windows_path(r"\\?\D:\Work\Sub\"),
+            "/D:/Work/Sub"
+        );
+        assert_eq!(
+            to_local_os_path_for("/C:/Users/alice/Documents", true),
+            PathBuf::from(r"C:\Users\alice\Documents")
+        );
+        assert_eq!(to_local_os_path_for("/C:/", true), PathBuf::from(r"C:\"));
+        assert_eq!(to_local_os_path_for("/C:", true), PathBuf::from(r"C:\"));
+        // POSIX literal backslashes stay completely untouched.
+        assert_eq!(
+            to_local_os_path_for(r"/tmp/dir\with\backslash", false),
+            PathBuf::from(r"/tmp/dir\with\backslash")
+        );
     }
 
     #[test]

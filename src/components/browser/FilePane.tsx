@@ -93,7 +93,9 @@ function FilePaneImpl({
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT);
 
-  const writesBlocked = !writable && pane.target !== "local" && !pane.loading;
+  // Live error-pane UI fix: never show write-capability warning banner or
+  // read-only indicator when the pane is simply showing a load/timeout error.
+  const writesBlocked = !writable && pane.target !== "local" && !pane.loading && !pane.error;
   const totalRows = pane.rows.length;
   const virtualized = totalRows > VIRTUALIZE_THRESHOLD;
   const activeCursor = totalRows > 0 ? Math.min(pane.cursor, totalRows - 1) : 0;
@@ -406,7 +408,9 @@ function FilePaneImpl({
         {pane.loadedUser && pane.target !== "local" && (
           <span className="footer-user">{pane.loadedUser}@</span>
         )}
-        {!writable && pane.target !== "local" && <span className="footer-ro">read-only</span>}
+        {!writable && pane.target !== "local" && !pane.loading && !pane.error && (
+          <span className="footer-ro">read-only</span>
+        )}
         <span className="pane-actions">
           <button type="button" className="pane-action" onClick={() => { onFocusPane(); onMkdir(); }} disabled={!writable} title="New folder (n)">
             New folder

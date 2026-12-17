@@ -305,10 +305,14 @@ describe("U4 transfer pipeline fixes", () => {
     let retryPromise!: Promise<void>;
     await act(async () => {
       emitEvent("incoming-files-changed", [
-        { name: "shared.zip", size: 1024, peerName: "Mac" },
+        { name: "shared.zip", size: 1024, peerName: "Mac", landingId: "lid-shared" },
       ]);
       manualPromise = result.current.transfers.acceptFile("shared.zip");
-      retryPromise = result.current.receipts.retryInbox("shared.zip");
+      retryPromise = result.current.receipts.retryInbox({
+        receiptId: "rcpt-shared",
+        filename: "shared.zip",
+        landingId: "lid-shared",
+      });
       await Promise.resolve();
       await Promise.resolve();
     });

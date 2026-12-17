@@ -301,6 +301,7 @@ describe("TransferHistory reconciliation, guarded async actions, staging sync, a
         error: "timeout",
         timestamp: 110,
         recovery: { kind: "inbox" },
+        landingId: "lid-b",
       },
       {
         seq: 3,
@@ -321,7 +322,7 @@ describe("TransferHistory reconciliation, guarded async actions, staging sync, a
     const { rerender } = render(
       <TransferHistory
         transfers={[]}
-        incomingFiles={[]}
+        incomingFiles={[{ name: "b.txt", size: 10, landingId: "lid-b" }]}
         receipts={receipts}
         onAcceptFile={vi.fn()}
         onShowInFolder={onShowInFolder}
@@ -349,6 +350,11 @@ describe("TransferHistory reconciliation, guarded async actions, staging sync, a
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Retry b.txt" }));
+    expect(onRetryInbox).toHaveBeenCalledWith({
+      receiptId: "rcpt-inbox",
+      filename: "b.txt",
+      landingId: "lid-b",
+    });
     await waitFor(() => {
       expect(screen.getByText("inbox offline")).toBeTruthy();
     });

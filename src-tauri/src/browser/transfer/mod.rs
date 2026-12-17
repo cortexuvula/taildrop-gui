@@ -174,10 +174,21 @@ pub struct CopyOutcome {
     pub bytes: u64,
 }
 
+/// Shared cumulative batch context across two-pass mixed selective-replace
+/// batches (Audit Bug #20) so progress percentage and transfer rate stay
+/// monotonic instead of resetting at pass 2.
+#[derive(Clone, Copy)]
+struct BatchProgress {
+    offset: u64,
+    total: u64,
+    start: Instant,
+}
+
 /// Throttled progress (4 Hz), mirroring the plugin's Progress class:
 /// pct capped at 99 until done, average rate, current file name.
 pub struct ProgressReporter {
     total: u64,
+    offset: u64,
     done: u64,
     start: Instant,
     last_emit: Instant,
@@ -186,12 +197,30 @@ pub struct ProgressReporter {
 }
 
 impl ProgressReporter {
+    #[cfg(test)]
     pub fn new(total: u64, emit: Arc<dyn Fn(u8, String, String) + Send + Sync>) -> Self {
+        Self::new_with_batch(total, emit, None)
+    }
+
+    fn new_with_batch(
+        pass_total: u64,
+        emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
+        batch: Option<BatchProgress>,
+    ) -> Self {
         let now = Instant::now();
+        let (total, offset, start) = match batch {
+            Some(b) => (
+                b.total.max(b.offset.saturating_add(pass_total)),
+                b.offset,
+                b.start,
+            ),
+            None => (pass_total, 0, now),
+        };
         Self {
             total,
-            done: 0,
-            start: now,
+            offset,
+            done: offset,
+            start,
             last_emit: now,
             file: String::new(),
             emit,
@@ -229,7 +258,7 @@ impl ProgressReporter {
     }
 
     pub fn done_bytes(&self) -> u64 {
-        self.done
+        self.done.saturating_sub(self.offset)
     }
 }
 
@@ -477,14 +506,30 @@ pub async fn run_copy(
             .cloned()
             .collect();
         if !allowed.is_empty() && !kept.is_empty() {
+            // Audit Bug #20: pre-compute combined batch totals and share start
+            // time + cumulative offset across pass 1 and pass 2 so reported
+            // progress is monotonic instead of resetting at pass 2.
+            let combined_total = precompute_batch_total(req, src, &cancel).await?;
+            let batch_start = Instant::now();
             let pass1_req = CopyRequest {
                 names: allowed,
                 replace: true,
                 replace_names: None,
                 ..req.clone()
             };
-            let pass1 =
-                run_copy_single(&pass1_req, src, dst, cancel.clone(), Arc::clone(&emit)).await?;
+            let pass1 = run_copy_single(
+                &pass1_req,
+                src,
+                dst,
+                cancel.clone(),
+                Arc::clone(&emit),
+                Some(BatchProgress {
+                    offset: 0,
+                    total: combined_total,
+                    start: batch_start,
+                }),
+            )
+            .await?;
             if cancel.is_cancelled() {
                 return Err(cancelled_err().with_destination_changed(true));
             }
@@ -494,7 +539,20 @@ pub async fn run_copy(
                 replace_names: None,
                 ..req.clone()
             };
-            match run_copy_single(&pass2_req, src, dst, cancel, emit).await {
+            match run_copy_single(
+                &pass2_req,
+                src,
+                dst,
+                cancel,
+                emit,
+                Some(BatchProgress {
+                    offset: pass1.bytes,
+                    total: combined_total,
+                    start: batch_start,
+                }),
+            )
+            .await
+            {
                 Ok(pass2) => {
                     return Ok(CopyOutcome {
                         skipped: pass1.skipped + pass2.skipped,
@@ -517,17 +575,69 @@ pub async fn run_copy(
                 replace_names: None,
                 ..req.clone()
             };
-            return run_copy_single(&keep_only, src, dst, cancel, emit).await;
+            return run_copy_single(&keep_only, src, dst, cancel, emit, None).await;
         } else {
             let replace_only = CopyRequest {
                 replace: true,
                 replace_names: None,
                 ..req.clone()
             };
-            return run_copy_single(&replace_only, src, dst, cancel, emit).await;
+            return run_copy_single(&replace_only, src, dst, cancel, emit, None).await;
         }
     }
-    run_copy_single(req, src, dst, cancel, emit).await
+    run_copy_single(req, src, dst, cancel, emit, None).await
+}
+
+/// Pre-compute the combined source byte total for a two-pass mixed selective-
+/// replace batch (Audit Bug #20).
+async fn precompute_batch_total(
+    req: &CopyRequest,
+    src: &Side<'_>,
+    cancel: &CancellationToken,
+) -> Result<u64, BrowserError> {
+    match src {
+        Side::Local => {
+            #[cfg(unix)]
+            {
+                let src_dir = req.src_dir.clone();
+                let names = req.names.clone();
+                let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag_worker = Arc::clone(&cancel_flag);
+                let mut handle = tokio::task::spawn_blocking(move || {
+                    local_side::total_size_cancellable(&src_dir, &names, &flag_worker)
+                });
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            &mut handle,
+                        )
+                        .await;
+                        Err(cancelled_err().with_destination_changed(false))
+                    }
+                    res = &mut handle => {
+                        res.map_err(|e| BrowserError::other(format!("local inventory failed: {e}")))?
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            Err(local_unsupported())
+        }
+        Side::Remote { transport, windows } => {
+            let plan = remote_side::build_plan_cancellable(
+                *transport,
+                &req.src_dir,
+                &req.names,
+                *windows,
+                cancel,
+                None,
+            )
+            .await?;
+            Ok(plan.total)
+        }
+    }
 }
 
 /// Relative trailing path suffixes of `path` (e.g. `/a/b/c` -> `["", "c", "b/c", "a/b/c"]`)
@@ -735,6 +845,7 @@ async fn run_copy_single(
     dst: &Side<'_>,
     cancel: CancellationToken,
     emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
+    batch: Option<BatchProgress>,
 ) -> Result<CopyOutcome, BrowserError> {
     if cancel.is_cancelled() {
         return Err(cancelled_err().with_destination_changed(false));
@@ -891,6 +1002,7 @@ async fn run_copy_single(
         sink.as_mut(),
         &cancel,
         emit,
+        batch,
     )
     .await;
     if let Err(ref mut err) = result {
@@ -945,8 +1057,9 @@ async fn stream_place_aggregate(
     sink: &mut dyn CopySink,
     cancel: &CancellationToken,
     emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
+    batch: Option<BatchProgress>,
 ) -> Result<CopyOutcome, BrowserError> {
-    let mut prog = ProgressReporter::new(total, emit);
+    let mut prog = ProgressReporter::new_with_batch(total, emit, batch);
 
     // ---- 3. Stream in DFS order (walker drives the sink) ----
     let skipped = match src {
@@ -1222,5 +1335,89 @@ mod tests {
         assert!(!v.is_empty());
         assert!(v.iter().all(|x| *x <= 99), "pct must cap at 99: {v:?}");
         assert_eq!(*v.last().unwrap(), 99);
+    }
+
+    /// Audit Bug #20: mixed selective-replace batches through `AgentSink`
+    /// (pass 1 confirmed replace + pass 2 non-colliding keep) emit monotonic
+    /// cumulative progress percentages across both passes rather than hitting
+    /// 99% at the end of pass 1 and resetting for pass 2.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn u3_audit_bug20_mixed_selective_replace_progress_is_monotonic_across_passes() {
+        use std::sync::Mutex;
+
+        let base = std::env::temp_dir().join(format!("taildrop-u3-bug20-{}", new_stage_tag()));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        // Equal 500-byte files: pass 1 (`a.bin`, replace) = 50%, pass 2 (`b.bin`, keep) = 99%.
+        std::fs::write(src_dir.join("a.bin"), vec![b'A'; 500]).unwrap();
+        std::fs::write(src_dir.join("b.bin"), vec![b'B'; 500]).unwrap();
+        std::fs::write(dst_dir.join("a.bin"), b"old").unwrap();
+
+        let t = crate::browser::agent::loopback::LoopTransport::new();
+        let req = CopyRequest {
+            src_target: "local".into(),
+            src_user: None,
+            src_dir: src_dir.to_str().unwrap().into(),
+            dst_target: "peer".into(),
+            dst_user: Some("alice".into()),
+            dst_dir: dst_dir.to_str().unwrap().into(),
+            names: vec!["a.bin".into(), "b.bin".into()],
+            replace: true,
+            replace_names: Some(vec!["a.bin".into()]),
+        };
+
+        let pcts = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let pcts2 = Arc::clone(&pcts);
+        let emit = Arc::new(move |pct: u8, _file: String, _rate: String| {
+            pcts2.lock().unwrap().push(pct);
+        });
+
+        let outcome = run_copy(
+            &req,
+            &Side::Local,
+            &Side::Remote {
+                transport: &t,
+                windows: false,
+            },
+            CancellationToken::new(),
+            emit,
+        )
+        .await
+        .expect("mixed selective-replace copy must succeed");
+        assert_eq!(outcome.bytes, 1000);
+        assert_eq!(
+            std::fs::read(dst_dir.join("a.bin")).unwrap(),
+            vec![b'A'; 500]
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join("b.bin")).unwrap(),
+            vec![b'B'; 500]
+        );
+
+        let recorded = pcts.lock().unwrap().clone();
+        assert!(
+            recorded.len() >= 2,
+            "expected emissions from both passes, got {recorded:?}"
+        );
+        // Pass 1 flush must reflect 50% of combined 1000 bytes (NOT 99%!).
+        assert_eq!(
+            recorded[0], 50,
+            "pass 1 must report 50% of combined batch total, not 99%: {recorded:?}"
+        );
+        assert_eq!(
+            *recorded.last().unwrap(),
+            99,
+            "final pass reaches 99%: {recorded:?}"
+        );
+        for pair in recorded.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "progress percentage must never regress across passes: {recorded:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

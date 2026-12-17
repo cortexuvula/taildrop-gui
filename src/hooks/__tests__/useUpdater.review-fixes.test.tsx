@@ -226,7 +226,13 @@ describe("U2 update pipeline frontend fixes", () => {
     const h = renderHook(() => {
       const transfers = useTransfers({ settingsRef, onSendErrorRef: { current: undefined }, incomingBridgeRef: bridge });
       const incoming = useIncomingFiles({ settings, settingsRef, hydrated: true, appendTransfers: (records) => transfers.setTransfers((prev) => [...records, ...prev]) });
-      bridge.current = incoming.bridgeRef.current;
+      bridge.current = {
+        ...incoming.bridgeRef.current,
+        incomingFor: (name: string) =>
+          name === "retry"
+            ? { name: "retry", size: 1, landingId: "lid-retry" }
+            : incoming.bridgeRef.current.incomingFor?.(name),
+      };
       const receipts = useReceipts({ settings, incomingBridgeRef: bridge });
       const updater = useUpdater({
         beginFrontendDrain: async () => { await Promise.all([transfers.beginFrontendDrain(), incoming.beginFrontendDrain(), receipts.beginFrontendDrain()]); },
@@ -239,7 +245,13 @@ describe("U2 update pipeline frontend fixes", () => {
     const work: Promise<unknown>[] = [];
     await act(async () => {
       work.push(h.result.current.transfers.acceptFile("manual"));
-      work.push(h.result.current.receipts.retryInbox("retry"));
+      work.push(
+        h.result.current.receipts.retryInbox({
+          receiptId: "rcpt-retry",
+          filename: "retry",
+          landingId: "lid-retry",
+        }),
+      );
       work.push(h.result.current.receipts.recoverStaging("/recover"));
       work.push(h.result.current.receipts.discardStaging("/discard"));
       for (const listener of mockListeners["incoming-files-changed"] ?? []) listener({ payload: [{ name: "auto", size: 1 }] });
@@ -254,7 +266,11 @@ describe("U2 update pipeline frontend fixes", () => {
     await waitFor(() => expect(h.result.current.updater.status).toBe("draining"));
     await act(async () => {
       await h.result.current.transfers.acceptFile("blocked-manual");
-      await h.result.current.receipts.retryInbox("blocked-retry");
+      await h.result.current.receipts.retryInbox({
+        receiptId: "rcpt-blocked",
+        filename: "blocked-retry",
+        landingId: "lid-blocked",
+      });
       await h.result.current.receipts.recoverStaging("/blocked");
     });
     expect(gates.size).toBe(5);

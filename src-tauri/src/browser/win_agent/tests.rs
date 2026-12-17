@@ -339,7 +339,7 @@ const UPSTREAM_AGENT_SHA256: &str =
     "cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133";
 /// Pin of the ACTIVE successor bytes (owner-approved busy-file replacement
 /// divergence; see agents/THIRD_PARTY.md for the reviewed delta).
-const AGENT_CS_SHA256: &str = "50273b2220ba7e4e04c143f4f6c290a11568e35cac1c79f3751a711d7061f098";
+const AGENT_CS_SHA256: &str = "2860afda3011fdf8b3ac22739df17e6216fff4c132f9ebf00a7065eed6ed0a37";
 
 #[test]
 fn vendored_csharp_upstream_reference_is_immutable() {
@@ -368,6 +368,15 @@ fn vendored_csharp_active_successor_is_pinned_divergence() {
     // DWORD at offset 0; a non-replacing rename keeps class 10 and flags 0.
     assert!(AGENT_CS.contains("Marshal.WriteInt32(buf, 0, replace ? 3 : 0);"));
     assert!(AGENT_CS.contains("(uint)size, replace ? 65 : 10);"));
+    // Audit Bug #21: Top and CmdDelete convert validated absolute drive paths
+    // to extended-length DOS spelling (`\\?\C:\...`) and avoid .NET 4.x
+    // System.IO.Path MAX_PATH APIs on long paths.
+    assert!(AGENT_CS.contains("ExtendedWinPath(norm)"));
+    assert!(AGENT_CS.contains("NormalizeDrivePath("));
+    assert!(AGENT_CS.contains("SplitDriveParentLeaf("));
+    assert!(!AGENT_CS.contains("Path.GetFullPath("));
+    assert!(!AGENT_CS.contains("Path.GetDirectoryName("));
+    assert!(!AGENT_CS.contains("Path.GetFileName("));
     // Never disguise the active divergence as upstream byte equivalence.
     assert_ne!(AGENT_CS.as_bytes(), UPSTREAM_AGENT_CS.as_bytes());
 }

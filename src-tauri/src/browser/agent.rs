@@ -73,12 +73,14 @@ pub const AGENT_CMD: &str = "perl -e 'my $n = <STDIN>; defined $n or exit 2; rea
 /// The vendored POSIX delete script (runtime value of the plugin's
 /// POSIX_DELETE_SCRIPT, byte-identical; see THIRD_PARTY.md). A trailing
 /// newline is appended for file hygiene and trimmed at embed time.
+#[cfg(test)]
 pub const POSIX_DELETE_SCRIPT: &str = include_str!("../../agents/posix_delete.sh");
 
 /// The fixed delete command: plugin `POSIX_DELETE_CMD = "xargs -0 sh -c
 /// '%s' sh"`. Paths travel NUL-separated on stdin — never through a shell
 /// word. The script contains no single quotes (pinned by test), so the
 /// `sh -c '…'` wrap is exact.
+#[cfg(test)]
 pub fn posix_delete_cmd() -> String {
     format!(
         "xargs -0 sh -c '{}' sh",
@@ -796,10 +798,36 @@ impl CopySink for AgentSink {
         // Cleanup = end the agent's input and wait, bounded. The agent
         // removes what it made through its OWN handles on EOF/failure
         // (drop_stage); nothing is ever removed by name from this side.
+        // Audit Bug #17: rc 7 signals `drop_stage` / `remove_at` cleanup
+        // failure and discloses the retained stage path on stderr.
         let eof_res = self.close_stdin().await;
         if !self.placed {
             match self.ch.wait_exit(CLEANUP_WAIT).await {
                 Some(9) => return Err(self.agent_failure(Some(9))),
+                Some(7) => {
+                    let stderr = self.ch.stderr_tail();
+                    let detail = stderr
+                        .lines()
+                        .rfind(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim();
+                    let msg = if detail.is_empty() {
+                        format!(
+                            "remote staging cleanup failed; stage '{}' may remain",
+                            self.stage_name
+                        )
+                    } else if detail.contains(&self.stage_name) {
+                        detail.to_string()
+                    } else {
+                        format!(
+                            "remote staging cleanup failed (stage '{}'): {detail}",
+                            self.stage_name
+                        )
+                    };
+                    return Err(BrowserError::new(ErrorKind::Other, msg)
+                        .with_agent_rc(7)
+                        .with_destination_changed(true));
+                }
                 Some(_) => {}
                 None => {
                     let msg = format!(
@@ -808,7 +836,8 @@ impl CopySink for AgentSink {
                         self.stage_name
                     );
                     log::warn!("browser agent: {msg}");
-                    return Err(BrowserError::new(ErrorKind::Unreachable, msg));
+                    return Err(BrowserError::new(ErrorKind::Unreachable, msg)
+                        .with_destination_changed(true));
                 }
             }
         }
@@ -919,6 +948,7 @@ impl AgentCapCache {
     /// The cached capability. `None` when unprobed OR while a probe is
     /// still in flight — callers that must not wait (the delete-path gate)
     /// read "no agent tier yet" and keep the SFTP path.
+    #[allow(dead_code)] // Used by tests and diagnostics
     pub fn get(&self, host: &str, user: &str) -> Option<AgentCap> {
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         map.get(&Self::key(host, user))
@@ -1021,13 +1051,9 @@ impl Default for AgentCapCache {
 /// NEVER RAN (exec failed before any path was touched), so taking the
 /// documented SFTP-walk fallback cannot double-delete.
 pub fn delete_helper_missing(stderr: &str) -> bool {
-    let helper = posix_delete_cmd()
-        .split_whitespace()
-        .next()
-        .unwrap_or("xargs")
-        .to_lowercase();
     let m = stderr.to_lowercase();
-    m.contains(&helper) && (m.contains("not found") || m.contains("no such file or directory"))
+    let mentions_helper = m.contains("perl") || m.contains("xargs");
+    mentions_helper && (m.contains("not found") || m.contains("no such file or directory"))
 }
 
 /// Pure mapping of the delete helper's failed exit (extracted from
@@ -1066,16 +1092,18 @@ pub fn classify_delete_failure(rc: Option<u32>, stderr: &str) -> BrowserError {
         };
         return BrowserError::new(ErrorKind::Unreachable, message);
     };
-    // The physical re-check REFUSED (home-equivalent target at delete time)
-    // or the home is unresolvable — fail closed, Denied, never something to
-    // fall back around.
-    let refused =
-        stderr.contains("Refusing to delete") || stderr.contains("cannot resolve the home folder");
+    // The physical/handle-pinned re-check REFUSED (home-equivalent target at
+    // delete time) or the home is unresolvable — fail closed, Denied.
+    let refused = n == 5
+        || stderr.contains("Refusing to delete")
+        || stderr.contains("cannot resolve the home folder");
     let kind = if refused {
         ErrorKind::Denied
+    } else if n == 9 && stderr.to_lowercase().contains("perl") {
+        // Perl too old (< 5.22, no dirfd fileno) — typed Unsupported + rc 9
+        // so AgentCapCache::downgrade_on_perl_too_old fires.
+        ErrorKind::Unsupported
     } else if n == 127 && delete_helper_missing(stderr) {
-        // S-3: the helper command itself is missing → the exec delete lane
-        // is unavailable on this host → the documented SFTP-walk fallback.
         ErrorKind::Unsupported
     } else {
         classify_message(stderr)
@@ -1089,19 +1117,11 @@ pub fn classify_delete_failure(rc: Option<u32>, stderr: &str) -> BrowserError {
 }
 
 /// Delete `paths` (absolute, parent-resolved by the caller's guards) through
-/// the exec agent: the vendored POSIX script re-resolves each parent with
-/// `cd -P` AT DELETE TIME and re-runs the home guard against the physical
-/// spelling before `rm -rf ./name` — the identity re-check the SFTP walk
-/// can't do. Script exit codes: 0 done; 1 an rm failed; 3 home unresolvable;
-/// 4 a path wasn't absolute; 5 the physical target contains the home folder
-/// → REFUSED. NOTE: `xargs` flattens every non-zero child status (BSD → 1,
-/// GNU → 123), so — exactly like the plugin (`fail(error_text(err),
-/// classify(err))`, bin/tailfiles:2641-2644) — the MEANING is read from
-/// stderr via `classify_delete_failure`: a "Refusing to delete" /
-/// unresolvable-home line is a Denied decision (never fall back around it);
-/// an rc-127 command-not-found for the helper is Unsupported (S-3: the
-/// documented SFTP-walk fallback); anything else is classified from the
-/// stderr text.
+/// `agent.pl`'s handle-pinned `delete` verb (Audit Bugs #2 & #3): collects
+/// kernel `(dev, ino)` of `$HOME` and all ancestors up to `/`, validates every
+/// target and descended directory non-followingly before removing anything
+/// (refusing with exit 5 and zero deletions on any match), and removes contents
+/// strictly through held directory handles.
 pub async fn agent_delete(t: &dyn SftpTransport, paths: &[String]) -> Result<(), BrowserError> {
     agent_delete_with_timeout(t, paths, DELETE_WAIT).await
 }
@@ -1109,8 +1129,7 @@ pub async fn agent_delete(t: &dyn SftpTransport, paths: &[String]) -> Result<(),
 /// Delete `paths` with ONE overall deadline covering `open_exec`, `write_all`,
 /// `close_stdin`, and `wait_exit`, followed by bounded cleanup on timeout
 /// (Holistic Finding #11). Once the helper has started, timeouts always return
-/// `ErrorKind::Unreachable` (never `Unsupported`) so callers never fall back to
-/// SFTP after partial deletion may have occurred.
+/// `ErrorKind::Unreachable` (never `Unsupported`).
 pub(crate) async fn agent_delete_with_timeout(
     t: &dyn SftpTransport,
     paths: &[String],
@@ -1119,7 +1138,9 @@ pub(crate) async fn agent_delete_with_timeout(
     if paths.is_empty() {
         return Ok(());
     }
-    let mut payload = Vec::new();
+    let count_str = paths.len().to_string();
+    let mut fields: Vec<&str> = Vec::with_capacity(paths.len() + 1);
+    fields.push(&count_str);
     for p in paths {
         if !p.starts_with('/') {
             return Err(BrowserError::other(format!(
@@ -1127,13 +1148,13 @@ pub(crate) async fn agent_delete_with_timeout(
             )));
         }
         check_field(p)?;
-        payload.extend_from_slice(p.as_bytes());
-        payload.push(0);
+        fields.push(p.as_str());
     }
+    let payload = agent_stdin_prefix("delete", &fields)?;
     let deadline = tokio::time::Instant::now() + overall_wait;
     let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
 
-    let mut ch = match tokio::time::timeout(remaining(), t.open_exec(&posix_delete_cmd())).await {
+    let mut ch = match tokio::time::timeout(remaining(), t.open_exec(AGENT_CMD)).await {
         Ok(res) => res?,
         Err(_) => {
             return Err(BrowserError::new(
@@ -1144,7 +1165,7 @@ pub(crate) async fn agent_delete_with_timeout(
     };
 
     // Helper has now started — any write/EOF/exit timeout must perform bounded
-    // cleanup and report unknown/potentially partial deletion (never SFTP retry).
+    // cleanup and report unknown/potentially partial deletion.
     let write_res = tokio::time::timeout(remaining(), ch.write_all(&payload)).await;
     let timed_out_io = match write_res {
         Ok(Ok(())) => match tokio::time::timeout(remaining(), ch.close_stdin()).await {
@@ -1184,6 +1205,148 @@ pub(crate) async fn agent_delete_with_timeout(
     match rc {
         Some(0) => Ok(()),
         other => Err(classify_delete_failure(other, &stderr)),
+    }
+}
+
+/// Pure mapping of `agent.pl`'s `cmd_rename` exit status (Audit Bug #5):
+///   - `Some(17)` -> `Exists` (`new_name` already exists, never replaced)
+///   - `Some(22)` -> `Other` (filesystem lacks atomic no-replace rename; refused)
+///   - `Some(9)`  -> `Unsupported` with `agent_rc = 9` (Perl < 5.22 -> cache downgrade)
+///   - `Some(127)` with missing-helper stderr -> `Unsupported`
+///   - `None`     -> `Unreachable`
+pub fn classify_rename_failure(rc: Option<u32>, stderr: &str, new_name: &str) -> BrowserError {
+    let tail: String = stderr
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(300)
+        .collect();
+    let Some(n) = rc else {
+        let message = if tail.is_empty() {
+            "timed out waiting for the remote rename helper".to_string()
+        } else {
+            format!("timed out waiting for the remote rename helper: {tail}")
+        };
+        return BrowserError::new(ErrorKind::Unreachable, message);
+    };
+    match n {
+        17 => BrowserError::new(ErrorKind::Exists, format!("{new_name} already exists"))
+            .with_agent_rc(17),
+        22 => BrowserError::new(
+            ErrorKind::Other,
+            "this remote disk can't rename atomically without replacing — rename refused",
+        )
+        .with_agent_rc(22),
+        9 => BrowserError::new(
+            ErrorKind::Unsupported,
+            if tail.is_empty() {
+                "perl here is too old (needs 5.22 or newer)".to_string()
+            } else {
+                tail
+            },
+        )
+        .with_agent_rc(9),
+        127 if delete_helper_missing(stderr) => BrowserError::new(
+            ErrorKind::Unsupported,
+            if tail.is_empty() {
+                "the remote perl rename helper is unavailable".to_string()
+            } else {
+                tail
+            },
+        )
+        .with_agent_rc(127),
+        _ => {
+            let kind = classify_message(stderr);
+            let message = if tail.is_empty() {
+                format!("Rename failed (exit {n})")
+            } else {
+                tail
+            };
+            BrowserError::new(kind, message).with_agent_rc(n)
+        }
+    }
+}
+
+/// Atomic no-replace POSIX remote rename through `agent.pl`'s `rename` verb
+/// (`renameat2(RENAME_NOREPLACE)` on Linux / `renameatx_np(RENAME_EXCL)` on macOS;
+/// Audit Bug #5). Never replaces an existing target.
+pub async fn agent_rename(
+    t: &dyn SftpTransport,
+    dir: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), BrowserError> {
+    agent_rename_with_timeout(t, dir, old_name, new_name, STREAM_IO_WAIT).await
+}
+
+pub(crate) async fn agent_rename_with_timeout(
+    t: &dyn SftpTransport,
+    dir: &str,
+    old_name: &str,
+    new_name: &str,
+    overall_wait: Duration,
+) -> Result<(), BrowserError> {
+    if !dir.starts_with('/') {
+        return Err(BrowserError::other(format!(
+            "the remote rename helper needs an absolute directory path (got {dir:?})"
+        )));
+    }
+    let payload = agent_stdin_prefix("rename", &[dir, old_name, new_name])?;
+    let deadline = tokio::time::Instant::now() + overall_wait;
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+
+    let mut ch = match tokio::time::timeout(remaining(), t.open_exec(AGENT_CMD)).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(BrowserError::new(
+                ErrorKind::Unreachable,
+                "timed out starting the remote rename helper",
+            ));
+        }
+    };
+
+    let write_res = tokio::time::timeout(remaining(), ch.write_all(&payload)).await;
+    let timed_out_io = match write_res {
+        Ok(Ok(())) => match tokio::time::timeout(remaining(), ch.close_stdin()).await {
+            Ok(Ok(())) => false,
+            Ok(Err(e)) if is_broken_pipe(&e) => false,
+            Ok(Err(e)) => {
+                let _ = tokio::time::timeout(CLEANUP_WAIT, ch.close_stdin()).await;
+                let _ = ch.wait_exit(CLEANUP_WAIT).await;
+                return Err(e);
+            }
+            Err(_) => true,
+        },
+        Ok(Err(e)) if is_broken_pipe(&e) => {
+            let _ = tokio::time::timeout(remaining().min(CLEANUP_WAIT), ch.close_stdin()).await;
+            false
+        }
+        Ok(Err(e)) => {
+            let _ = tokio::time::timeout(CLEANUP_WAIT, ch.close_stdin()).await;
+            let _ = ch.wait_exit(CLEANUP_WAIT).await;
+            return Err(e);
+        }
+        Err(_) => true,
+    };
+
+    if timed_out_io {
+        let _ = tokio::time::timeout(CLEANUP_WAIT, ch.close_stdin()).await;
+        let rc = ch.wait_exit(CLEANUP_WAIT).await;
+        let stderr = ch.stderr_tail();
+        return Err(classify_rename_failure(
+            if rc == Some(0) { None } else { rc },
+            &stderr,
+            new_name,
+        ));
+    }
+
+    let rc = ch.wait_exit(remaining()).await;
+    let stderr = ch.stderr_tail();
+    match rc {
+        Some(0) => Ok(()),
+        other => Err(classify_rename_failure(other, &stderr, new_name)),
     }
 }
 
@@ -1867,10 +2030,10 @@ mod tests {
         let hash = Sha256::digest(plugin_form.as_bytes());
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            hex, "1211879610df276a0ce83de3cea4257978502fa33b5cbba5281fe4f24d8ba9e9",
+            hex, "159a6514b0abc3482d80e2776c635a1b06280482760938542e7d73c86e7921d6",
             "the vendored body must match the pinned patched AGENT_PL"
         );
-        assert_eq!(plugin_form.len(), 11315);
+        assert_eq!(plugin_form.len(), 19469);
         assert_eq!(
             body.lines().next().unwrap(),
             "use strict; use warnings;",
@@ -2558,7 +2721,10 @@ mod loopback_tests {
             .stderr(Stdio::piped());
         unsafe {
             cmd.pre_exec(|| {
-                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                // Audit Bug #18: explicitly use SIG_DFL (inherited default
+                // disposition) so we prove `agent.pl` itself ignores SIGXFSZ
+                // and routes EFBIG into checked stage cleanup.
+                libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
                 let rl = libc::rlimit {
                     rlim_cur: 3,
                     rlim_max: 3,
@@ -3241,5 +3407,289 @@ mod loopback_tests {
             "agent.pl must drop its stage dir on cancel"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Audit Bugs #2 & #3: `agent.pl` `cmd_delete` protects `$HOME` and all
+    /// ancestors by kernel `(dev, ino)` identity, refuses a batch containing a
+    /// non-canonical alias of `$HOME` (or an ancestor) with exit 5 and ZERO
+    /// deletions of earlier batch targets, and unlinks symlinks without
+    /// following them into `$HOME`.
+    #[tokio::test]
+    async fn u2_audit_bug2_bug3_agent_delete_refuses_home_alias_with_zero_deletions() {
+        let (base, home, work) = delete_home_setup("u2-bug2-bug3-del");
+        // Create an alternate path spelling pointing to the same directory
+        // inode as `$HOME` via a symlinked parent (`alias_parent -> base`).
+        let alias_parent = base.join("alias_parent");
+        std::os::unix::fs::symlink(&base, &alias_parent).unwrap();
+        let home_alias = alias_parent.join("home");
+        // Also create a symlink INSIDE `work` pointing to `$HOME`: deleting
+        // `work` must unlink the symlink itself without touching `$HOME`.
+        let link_to_home = work.join("link-to-home");
+        std::os::unix::fs::symlink(&home, &link_to_home).unwrap();
+
+        let mut t = LoopTransport::new();
+        t.home_override = Some(home.to_str().unwrap().to_string());
+
+        // 1. Batch [work, home_alias]: pre-validation MUST reject the entire
+        //    batch (exit 5 -> Denied) BEFORE deleting `work`.
+        let err = agent_delete(
+            &t,
+            &[
+                work.to_str().unwrap().to_string(),
+                home_alias.to_str().unwrap().to_string(),
+            ],
+        )
+        .await
+        .expect_err("batch containing home (dev, ino) alias must be refused");
+        assert_eq!(err.kind, ErrorKind::Denied, "{err:?}");
+        assert_eq!(err.agent_rc, Some(5), "{err:?}");
+        assert!(
+            work.join("item.txt").exists(),
+            "batch refusal must perform ZERO deletions on earlier targets"
+        );
+        assert_eq!(
+            std::fs::read(home.join("secret.txt")).unwrap(),
+            b"HOME SECRET"
+        );
+
+        // 2. Ancestor of `$HOME` (`base`) is also refused by (dev, ino).
+        let err_anc = agent_delete(&t, &[base.to_str().unwrap().to_string()])
+            .await
+            .expect_err("ancestor of HOME must be refused");
+        assert_eq!(err_anc.kind, ErrorKind::Denied, "{err_anc:?}");
+        assert!(work.join("item.txt").exists());
+
+        // 3. Confirmed `work` (which contains a symlink to `$HOME`) deletes
+        //    cleanly through held handles without following the symlink.
+        agent_delete(&t, &[work.to_str().unwrap().to_string()])
+            .await
+            .expect("confirmed tree with symlink to home must delete safely");
+        assert!(!work.exists());
+        assert_eq!(
+            std::fs::read(home.join("secret.txt")).unwrap(),
+            b"HOME SECRET",
+            "symlink target ($HOME) must remain completely untouched"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Audit Bug #5: `agent_rename` uses `agent.pl`'s atomic no-replace
+    /// `cmd_rename`, renaming cleanly when the destination is absent and
+    /// returning `ErrorKind::Exists` WITHOUT replacing when it already exists.
+    #[tokio::test]
+    async fn u2_audit_bug5_agent_rename_atomic_no_replace() {
+        let base = std::env::temp_dir().join(format!(
+            "taildrop-u2-bug5-rename-{}",
+            crate::browser::transfer::new_stage_tag()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.txt"), b"from-a").unwrap();
+        std::fs::write(base.join("existing.txt"), b"keep-existing").unwrap();
+
+        let t = LoopTransport::new();
+        let dir = base.to_str().unwrap();
+
+        // Collision: must fail with Exists and preserve both files untouched.
+        let err = agent_rename(&t, dir, "a.txt", "existing.txt")
+            .await
+            .expect_err("existing destination must never be replaced");
+        assert_eq!(err.kind, ErrorKind::Exists, "{err:?}");
+        assert_eq!(err.agent_rc, Some(17), "{err:?}");
+        assert_eq!(std::fs::read(base.join("a.txt")).unwrap(), b"from-a");
+        assert_eq!(
+            std::fs::read(base.join("existing.txt")).unwrap(),
+            b"keep-existing"
+        );
+
+        // Non-colliding rename succeeds.
+        agent_rename(&t, dir, "a.txt", "b.txt")
+            .await
+            .expect("atomic no-replace rename must succeed");
+        assert!(!base.join("a.txt").exists());
+        assert_eq!(std::fs::read(base.join("b.txt")).unwrap(), b"from-a");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Audit Bug #16: `agent.pl`'s `check_stage` evaluates `names_in($S)` in
+    /// list context (`@e == 0`), rejecting a non-empty 0700 stage directory
+    /// instead of treating scalar-context `sort` (`undef`) as empty.
+    #[tokio::test]
+    async fn u3_audit_bug16_perl_check_stage_rejects_nonempty_stage() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-u3-bug16-{}",
+            crate::browser::transfer::new_stage_tag()
+        ));
+        let nonempty = dir.join("stage-nonempty");
+        let empty = dir.join("stage-empty");
+        std::fs::create_dir_all(&nonempty).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::set_permissions(&nonempty, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(nonempty.join("planted.txt"), b"x").unwrap();
+
+        // Replace only the top-level dispatch of AGENT_PL with direct calls to
+        // `check_stage` on both an empty and a non-empty 0700 stage directory.
+        let harness = AGENT_PL.replace(
+            "my $cmd = field();",
+            "opendir(my $e1, $ARGV[0]) or die $!;\n\
+             opendir(my $e2, $ARGV[1]) or die $!;\n\
+             print((check_stage($e1) ? \"1\" : \"0\") . \":\" . (check_stage($e2) ? \"1\" : \"0\") . \"\\n\");\n\
+             exit 0;\n\
+             my $cmd = field();",
+        );
+        let perl = loopback::loopback_perl();
+        let mut child = tokio::process::Command::new(&perl)
+            .arg("-e")
+            .arg("my $n = <STDIN>; defined $n or exit 2; read(STDIN, my $c, $n) == $n or exit 2; eval $c; die $@ if $@; exit 0")
+            .arg(nonempty.to_str().unwrap())
+            .arg(empty.to_str().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let payload = format!("{}\n{}", harness.len(), harness);
+            stdin.write_all(payload.as_bytes()).await.unwrap();
+            stdin.shutdown().await.unwrap();
+        }
+        let out = child.wait_with_output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "harness failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.trim(),
+            "0:1",
+            "check_stage MUST return false (0) on non-empty stage and true (1) on empty stage"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audit Bug #17: when `agent.pl`'s `drop_stage` fails to remove the stage
+    /// directory (e.g. parent becomes unwritable before cleanup), `agent.pl`
+    /// discloses the retained stage path on stderr and exits with distinct
+    /// status `7`, and `AgentSink::remove` propagates a `BrowserError` with
+    /// `destination_changed == Some(true)` and stage-path disclosure.
+    #[tokio::test]
+    async fn u3_audit_bug17_perl_drop_stage_failure_propagates_rc7_and_stage_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-u3-bug17-{}",
+            crate::browser::transfer::new_stage_tag()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tag = crate::browser::transfer::new_stage_tag();
+        let stage_name = crate::browser::transfer::stage_dir_name(&tag);
+        let t = LoopTransport::new();
+        let mut sink = AgentSink::open(&t, dir.to_str().unwrap(), &tag, false)
+            .await
+            .expect("AgentSink::open");
+        sink.file_begin(
+            "a.txt",
+            &FileMeta {
+                size: 4,
+                mode: 0o644,
+                mtime: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        sink.file_chunk(b"data").await.unwrap();
+        sink.file_end(0o644, 1_700_000_000).await.unwrap();
+
+        // Wait briefly until `agent.pl` has created the staged file, then lock
+        // `dir` read-only (0500) so `rmdir($stage)` fails with EACCES during
+        // `drop_stage` on EOF cleanup.
+        let stage_path = dir.join(&stage_name);
+        for _ in 0..50 {
+            if stage_path.join("a.txt").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            stage_path.exists(),
+            "stage must exist before locking parent"
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let err = sink
+            .remove()
+            .await
+            .expect_err("failed drop_stage MUST propagate cleanup error instead of Ok(())");
+        // Restore permissions immediately for cleanup.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(err.agent_rc, Some(7), "expected distinct rc 7: {err:?}");
+        assert_eq!(
+            err.destination_changed,
+            Some(true),
+            "retained stage must set destination_changed=true: {err:?}"
+        );
+        assert!(
+            err.message.contains(&stage_name),
+            "cleanup error must disclose retained stage path: {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audit Bug #19 (Perl side): an exception in the window between
+    /// `mkdir($stage, 0700)` and `$UNDO = ...` still removes the newly created
+    /// empty stage directory via `$UNDO_RAW`.
+    #[tokio::test]
+    async fn u3_audit_bug19_perl_agent_cleans_stage_between_mkdir_and_undo() {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-u3-bug19-pl-{}",
+            crate::browser::transfer::new_stage_tag()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage =
+            crate::browser::transfer::stage_dir_name(&crate::browser::transfer::new_stage_tag());
+        let mutated = AGENT_PL.replace(
+            "my $S = open_dir_at($D, $stage)",
+            "die \"simulated post-mkdir failure\"; my $S = open_dir_at($D, $stage)",
+        );
+        assert!(mutated.contains("simulated post-mkdir failure"));
+        let mut payload = format!("{}\n{}", mutated.len(), mutated).into_bytes();
+        payload.extend_from_slice(b"recv\0");
+        payload.extend_from_slice(dir.to_str().unwrap().as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(stage.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(b"keep\0");
+
+        let perl = loopback::loopback_perl();
+        let mut child = tokio::process::Command::new(&perl)
+            .arg("-e")
+            .arg("my $n = <STDIN>; defined $n or exit 2; read(STDIN, my $c, $n) == $n or exit 2; eval $c; die $@ if $@; exit 0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.shutdown().await;
+        }
+        let out = child.wait_with_output().await.unwrap();
+        assert!(!out.status.success());
+        assert!(
+            !dir.join(&stage).exists(),
+            "provisional $UNDO_RAW must remove stage created before $UNDO assignment"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

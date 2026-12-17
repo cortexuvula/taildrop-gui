@@ -49,6 +49,7 @@ function makePane(rows: PaneRow[], cursor = 0): BrowserPane {
     loadedTarget: LOCAL_TARGET,
     loadedUser: null,
     listingGeneration: 1,
+    currentSelectionRev: () => 0,
     failedRequest: null,
     probe: null,
     probeFlavor: undefined,

@@ -82,6 +82,14 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
 
   const reqSeq = useRef(0);
   const currentNavGen = useCallback(() => reqSeq.current, []);
+  // Audit Bug #22: monotonic selection revision bumped on every mark or cursor
+  // change so async copy/Replace completion never wipes newer user marks.
+  const selectionRev = useRef(0);
+  const currentSelectionRev = useCallback(() => selectionRev.current, []);
+  const setCursorTracked = useCallback((next: number | ((prev: number) => number)) => {
+    ++selectionRev.current;
+    setCursor(next);
+  }, []);
   const navigating = useRef(false);
   const backgroundBusy = useRef(false);
   const pendingRefresh = useRef<PaneEndpoint | null>(null);
@@ -126,18 +134,21 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
       try {
         const listing = await api.browserLs(t, p, asUser);
         if (!mounted.current || seq !== reqSeq.current) return; // stale
+        const normPath = t === LOCAL_TARGET ? paths.normalizeWindowsDrivePath(listing.path) : listing.path;
+        const normHome = t === LOCAL_TARGET ? paths.normalizeWindowsDrivePath(listing.home) : listing.home;
         setTarget(t);
-        setPath(listing.path);
+        setPath(normPath);
         setLoadedTarget(t);
         setListingGeneration(seq);
-        setLoadedPath(listing.path);
+        setLoadedPath(normPath);
         setLoadedUser(listing.user === "" ? null : listing.user);
-        setHome(listing.home);
+        setHome(normHome);
         setEntries(listing.entries);
         setSkipped(listing.skipped);
         setTruncated(listing.truncated === true);
         setError(null);
         setFailedRequest(null);
+        ++selectionRev.current;
         setMarks(new Set());
         // Cursor placement for a pending selectAfterLoad (goUp selects the
         // folder we came from; mkdir/rename select the new name) happens in
@@ -351,6 +362,7 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
 
   const toggleMark = useCallback(
     (name: string) => {
+      ++selectionRev.current;
       setMarks((prev) => {
         const next = new Set(prev);
         if (next.has(name)) next.delete(name);
@@ -365,12 +377,13 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     (advance: boolean) => {
       const row = rows[cursor];
       if (row && row.rowKind === "entry") toggleMark(row.entry.name);
-      if (advance) setCursor((c) => Math.min(c + 1, Math.max(0, rows.length - 1)));
+      if (advance) setCursorTracked((c) => Math.min(c + 1, Math.max(0, rows.length - 1)));
     },
-    [rows, cursor, toggleMark],
+    [rows, cursor, toggleMark, setCursorTracked],
   );
 
   const markAll = useCallback(() => {
+    ++selectionRev.current;
     setMarks(
       new Set(
         rows
@@ -380,13 +393,16 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     );
   }, [rows]);
 
-  const clearMarks = useCallback(() => setMarks(new Set()), []);
+  const clearMarks = useCallback(() => {
+    ++selectionRev.current;
+    setMarks(new Set());
+  }, []);
 
   const moveCursor = useCallback(
     (delta: number) => {
-      setCursor((c) => Math.max(0, Math.min(c + delta, rows.length - 1)));
+      setCursorTracked((c) => Math.max(0, Math.min(c + delta, rows.length - 1)));
     },
-    [rows.length],
+    [rows.length, setCursorTracked],
   );
 
   const cycleSort = useCallback(() => {
@@ -454,6 +470,7 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     // actions
     load,
     currentNavGen,
+    currentSelectionRev,
     currentListing,
     refresh,
     refreshBackground,
@@ -461,7 +478,7 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     goHome,
     openEntry,
     activateRow,
-    setCursor,
+    setCursor: setCursorTracked,
     moveCursor,
     toggleMark,
     toggleMarkAtCursor,
@@ -480,8 +497,8 @@ export function useBrowserPane(opts: UseBrowserPaneOptions) {
     failedRequest, probe, probeFlavor, home, rows, skipped, truncated,
     loading, error, blocked, hidden, sortKey, sortAsc, filterText, cursor,
     cursorRow, visibleMarks, selection, selectAfterLoad, pathEditing,
-    load, currentNavGen, currentListing, refresh, refreshBackground, goUp,
-    goHome, openEntry, activateRow, moveCursor, toggleMark,
+    load, currentNavGen, currentSelectionRev, currentListing, refresh, refreshBackground, goUp,
+    goHome, openEntry, activateRow, setCursorTracked, moveCursor, toggleMark,
     toggleMarkAtCursor, markAll, clearMarks, toggleHidden, cycleSort,
     setSelectAfterLoad, setPaneTarget, fullPath,
   ]);

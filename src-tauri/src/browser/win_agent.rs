@@ -19,7 +19,7 @@ pub const AGENT_CS: &str = include_str!("../../agents/agent.cs");
 /// Pin of the ACTIVE successor payload (reviewed vendor divergence; the
 /// upstream c95f1b7 bytes are preserved and pinned separately in
 /// agents/agent.upstream-c95f1b7.cs). See agents/THIRD_PARTY.md.
-pub const SOURCE_HASH: &str = "50273b2220ba7e4e";
+pub const SOURCE_HASH: &str = "2860afda3011fdf8";
 const INSTALL_WAIT: Duration = Duration::from_secs(180);
 const IO_WAIT: Duration = Duration::from_secs(30);
 const CACHE_TTL: Duration = Duration::from_secs(600);

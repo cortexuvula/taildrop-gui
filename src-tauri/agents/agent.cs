@@ -213,9 +213,56 @@ namespace TailFiles
             return p.Replace('/', '\\');
         }
 
+        // Convert a validated absolute drive path (C:\...) to Win32 extended-length
+        // DOS spelling (\\?\C:\...) so CreateFileW bypasses the 260-char MAX_PATH limit
+        // without calling .NET Framework 4.x System.IO.Path APIs (Audit Bug #21).
+        static string NormalizeDrivePath(string raw)
+        {
+            string p = WinPath(raw ?? "");
+            if (p.StartsWith("\\\\?\\", StringComparison.Ordinal)) p = p.Substring(4);
+            if (p.Length < 2 || !char.IsLetter(p[0]) || p[1] != ':')
+                throw new Stop("Path must be an absolute drive path: " + raw, 4);
+            string drive = p.Substring(0, 2);
+            string rest = p.Length > 2 ? p.Substring(2) : "\\";
+            if (!rest.StartsWith("\\", StringComparison.Ordinal))
+                throw new Stop("Path must be an absolute drive path: " + raw, 4);
+            List<string> segs = new List<string>();
+            foreach (string part in rest.Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part == ".") continue;
+                if (part == "..")
+                {
+                    if (segs.Count == 0) throw new Stop("Path escapes drive root: " + raw, 4);
+                    segs.RemoveAt(segs.Count - 1);
+                }
+                else segs.Add(part);
+            }
+            if (segs.Count == 0) return drive + "\\";
+            return drive + "\\" + string.Join("\\", segs.ToArray());
+        }
+
+        static string ExtendedWinPath(string p)
+        {
+            if (p.StartsWith("\\\\?\\", StringComparison.Ordinal)) return p;
+            if (p.Length >= 3 && char.IsLetter(p[0]) && p[1] == ':' && p[2] == '\\')
+                return "\\\\?\\" + p;
+            return p;
+        }
+
+        static void SplitDriveParentLeaf(string full, out string parent, out string leaf)
+        {
+            string trimmed = full.TrimEnd('\\');
+            int idx = trimmed.LastIndexOf('\\');
+            if (idx < 2 || idx >= trimmed.Length - 1)
+                throw new Stop("Refusing to delete " + full, 5);
+            parent = idx == 2 ? trimmed.Substring(0, 3) : trimmed.Substring(0, idx);
+            leaf = trimmed.Substring(idx + 1);
+        }
+
         static IntPtr Top(string path)
         {
-            IntPtr h = CreateFileW(WinPath(path), GENERIC_READ, SHARE_ALL, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+            string norm = NormalizeDrivePath(path);
+            IntPtr h = CreateFileW(ExtendedWinPath(norm), GENERIC_READ, SHARE_ALL, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
             if (h == new IntPtr(-1)) throw new Stop("Can't open " + path + ": " + new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message, 3);
             Info i = Examine(h);
             if (!i.Dir) { NtClose(h); throw new Stop(path + " isn't a folder", 3); }
@@ -673,7 +720,9 @@ namespace TailFiles
 
         static int CmdDelete()
         {
-            string home = Norm(Path.GetFullPath(Environment.GetEnvironmentVariable("USERPROFILE") ?? ""));
+            string rawHome = Environment.GetEnvironmentVariable("USERPROFILE") ?? "";
+            if (rawHome.Length < 4) throw new Stop("cannot resolve the home folder", 3);
+            string home = Norm(NormalizeDrivePath(rawHome));
             if (home.Length < 4) throw new Stop("cannot resolve the home folder", 3);
             long count = Number();
             List<IntPtr[]> items = new List<IntPtr[]>();
@@ -681,11 +730,13 @@ namespace TailFiles
             {
                 for (long k = 0; k < count; k++)
                 {
-                    string full = Path.GetFullPath(WinPath(Field())).TrimEnd('\\');
+                    string full = NormalizeDrivePath(Field()).TrimEnd('\\');
                     if (full.Length < 4 || (home + "\\").StartsWith(Norm(full) + "\\", StringComparison.Ordinal))
                         throw new Stop("Refusing to delete " + full, 5);
-                    IntPtr P = Top(Path.GetDirectoryName(full)), h;
-                    int st = Open(P, Path.GetFileName(full), DELETE | GENERIC_READ, OPEN, 0, true, out h);
+                    string parent, leaf;
+                    SplitDriveParentLeaf(full, out parent, out leaf);
+                    IntPtr P = Top(parent), h;
+                    int st = Open(P, leaf, DELETE | GENERIC_READ, OPEN, 0, true, out h);
                     if (st < 0) { NtClose(P); throw new Stop("Can't delete " + full + ": " + Why(st), 1); }
                     items.Add(new IntPtr[] { P, h });
                     StringBuilder sb = new StringBuilder(32768);
