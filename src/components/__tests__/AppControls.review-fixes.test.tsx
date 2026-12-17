@@ -438,3 +438,61 @@ describe("Sidebar search clear labels & focus restore (#30) and DebugPanel clipb
     expect(screen.getByLabelText("logs manual copy")).toBeTruthy();
   });
 });
+
+describe("Audit #43, #66a, #68: Settings tilde saveDir validation & App.css layout/bidi contracts", () => {
+  it("rejects tilde save directories (~ and ~/...) so frontend matches Rust path.is_absolute() (#43)", () => {
+    const onUpdate = vi.fn();
+    render(
+      <ToastProvider>
+        <Settings
+          settings={{ ...baseSettings, saveDirectory: "" }}
+          allPeers={samplePeers}
+          onUpdate={onUpdate}
+          onClose={vi.fn()}
+          updater={{
+            status: "idle",
+            check: vi.fn().mockResolvedValue({ status: "idle" }),
+            download: vi.fn().mockResolvedValue(undefined),
+            install: vi.fn().mockResolvedValue(undefined),
+            apply: vi.fn().mockResolvedValue(undefined),
+            cancelDrain: vi.fn().mockResolvedValue(undefined),
+            dismiss: vi.fn(),
+          }}
+        />
+      </ToastProvider>,
+    );
+
+    const input = screen.getByLabelText("Save directory") as HTMLInputElement;
+
+    for (const tildePath of ["~", "~/", "~/Downloads"]) {
+      fireEvent.change(input, { target: { value: tildePath } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(screen.getByRole("alert").textContent).toContain("Enter an absolute folder path");
+      expect(onUpdate).not.toHaveBeenCalled();
+    }
+
+    // Valid absolute POSIX and Windows paths still commit cleanly.
+    fireEvent.change(input, { target: { value: "/Users/test/Inbox" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onUpdate).toHaveBeenCalledWith({ saveDirectory: "/Users/test/Inbox" });
+  });
+
+  it("uses WebKitGTK-safe 100vh for .staging-dialog (#66a) and bidi-safe .path-display rules (#68)", async () => {
+    const fsSpecifier = "node:fs";
+    const { readFileSync } = (await import(/* @vite-ignore */ fsSpecifier)) as {
+      readFileSync: (path: string, encoding: "utf8") => string;
+    };
+    const appCss = readFileSync("src/App.css", "utf8");
+
+    const stagingBlock = appCss.match(/\.staging-dialog\s*\{[^}]*\}/);
+    expect(stagingBlock).not.toBeNull();
+    const stagingDeclarations = stagingBlock![0].replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(stagingDeclarations).toContain("max-height: calc(100vh - 32px);");
+    expect(stagingDeclarations).not.toContain("dvh");
+
+    const pathDisplayBlock = appCss.match(/\.path-display\s*\{[^}]*\}/);
+    expect(pathDisplayBlock).not.toBeNull();
+    expect(pathDisplayBlock![0]).toContain("unicode-bidi: plaintext;");
+    expect(appCss).toMatch(/\.path-display\s*>\s*bdi,\s*\.path-display\s*>\s*span\s*\{[^}]*direction:\s*ltr;[^}]*unicode-bidi:\s*isolate;/);
+  });
+});

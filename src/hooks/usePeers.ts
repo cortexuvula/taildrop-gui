@@ -63,10 +63,10 @@ export function usePeers(settings: AppSettings): UsePeersResult {
             setError(null);
           }
         } catch (e) {
-          if (mountedRef.current) setError(toErrorMsg(e));
+          if (mountedRef.current && seq === requestSeqRef.current) setError(toErrorMsg(e));
         } finally {
           clearTimeout(deadlineRef.current);
-          if (mountedRef.current) setLoading(false);
+          if (mountedRef.current && seq === requestSeqRef.current) setLoading(false);
         }
       } while (followUpRef.current && mountedRef.current);
     }).finally(() => { inFlightRef.current = null; });
@@ -108,11 +108,14 @@ export function usePeers(settings: AppSettings): UsePeersResult {
     };
   }, [refreshPeers]);
 
-  // Detect own tailnet domain from self node.
+  // Detect own tailnet domain from self node (normalized with leading dot so
+  // unrelated tailnets sharing a suffix, e.g. `mycorp.ts.net`, don't match).
+  const normalizeDns = (dns: string) => dns.replace(/\.+$/, "").toLowerCase();
   const selfNode = peers.find((p) => p.is_self);
-  const tailnetDomain = selfNode
-    ? selfNode.dns_name.split(".").slice(1).join(".")
-    : null;
+  const selfDns = selfNode ? normalizeDns(selfNode.dns_name) : "";
+  const dotIdx = selfDns.indexOf(".");
+  const tailnetSuffix =
+    dotIdx >= 0 && dotIdx < selfDns.length - 1 ? selfDns.slice(dotIdx) : null;
 
   // Visible peers: exclude self + hidden + optionally offline.
   // Exit nodes (Mullvad, etc.) from other tailnets hidden unless toggle is on.
@@ -124,12 +127,12 @@ export function usePeers(settings: AppSettings): UsePeersResult {
           !p.is_self &&
           !settings.hiddenNodes.includes(p.id) &&
           (settings.showOfflineNodes || p.online) &&
-          (!tailnetDomain ||
-            p.dns_name.endsWith(tailnetDomain) ||
+          (!tailnetSuffix ||
+            normalizeDns(p.dns_name).endsWith(tailnetSuffix) ||
             !p.is_exit_node ||
             settings.showExitNodes),
       ),
-    [peers, settings.hiddenNodes, settings.showOfflineNodes, settings.showExitNodes, tailnetDomain],
+    [peers, settings.hiddenNodes, settings.showOfflineNodes, settings.showExitNodes, tailnetSuffix],
   );
 
   return { peers, loading, error, visiblePeers };

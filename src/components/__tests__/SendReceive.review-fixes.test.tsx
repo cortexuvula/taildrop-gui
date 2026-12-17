@@ -572,4 +572,79 @@ describe("useReceipts versioned reconciliation and modal focus fallback (#21, #2
       expect(document.activeElement).toBe(screen.getByRole("button", { name: "Send" }));
     });
   });
+
+  it("clears stale confirmingDiscard after group removal so the very next Escape closes the dialog (#65)", async () => {
+    const onClose = vi.fn();
+
+    function DiscardEscapeHarness() {
+      const [dirs, setDirs] = useState([
+        { path: "/tmp/taildrop-accept-1", files: [{ name: "a.bin", size: 10 }] },
+        { path: "/tmp/taildrop-accept-2", files: [{ name: "b.bin", size: 20 }] },
+      ]);
+      return (
+        <StagingRecovery
+          dirs={dirs}
+          busy={{}}
+          errors={{}}
+          onRecover={() => Promise.resolve()}
+          onDiscard={(path) => {
+            setDirs((prev) => prev.filter((d) => d.path !== path));
+            return Promise.resolve();
+          }}
+          onClearError={() => {}}
+          onClose={onClose}
+        />
+      );
+    }
+
+    render(<DiscardEscapeHarness />);
+
+    // Open discard confirmation for group 1 and confirm discard so group 1 leaves `dirs`.
+    fireEvent.click(screen.getAllByRole("button", { name: "Discard…" })[0]);
+    const confirmBtn = await screen.findByRole("button", { name: "Discard 1 file" });
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(screen.queryByText("/tmp/taildrop-accept-1")).toBeNull();
+    });
+
+    // The very first Escape must close the dialog rather than being swallowed by stale confirmingDiscard.
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not cancel discard confirmation on Escape while discarding is in flight (closes dialog instead) (#65)", async () => {
+    const onClose = vi.fn();
+
+    function InFlightDiscardHarness() {
+      const [busy, setBusy] = useState<Record<string, "recovering" | "discarding">>({});
+      return (
+        <StagingRecovery
+          dirs={[{ path: "/tmp/taildrop-accept-1", files: [{ name: "a.bin", size: 10 }] }]}
+          busy={busy}
+          errors={{}}
+          onRecover={() => Promise.resolve()}
+          onDiscard={(path) => {
+            setBusy({ [path]: "discarding" });
+            return new Promise<void>(() => {});
+          }}
+          onClearError={() => {}}
+          onClose={onClose}
+        />
+      );
+    }
+
+    render(<InFlightDiscardHarness />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Discard…" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Discard 1 file" }));
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(true);
+
+    // Pressing Escape mid-discard must NOT dismiss the locked confirmation (bypassing disabled Cancel);
+    // it falls through to useModal to close the dialog cleanly.
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+  });
 });

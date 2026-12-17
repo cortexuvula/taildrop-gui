@@ -510,3 +510,236 @@ describe("A4 rework (terminal R2): overlapping batches and empty snapshots", () 
     expect(accepted).toEqual(["a.txt"]);
   });
 });
+
+describe("Audit #40: fixing saveDirectory clears pollError immediately via refreshIncoming", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    Object.keys(listeners).forEach((k) => delete listeners[k]);
+    sendNotificationMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("clears pollError immediately on successful set_receive_settings without waiting for a backend event", async () => {
+    invokeMock.mockImplementation((cmd: string, args?: { saveDir?: string }) => {
+      if (cmd === "set_receive_settings" && args?.saveDir === "/invalid/path") {
+        return Promise.reject(new Error("Save directory does not exist"));
+      }
+      if (cmd === "get_incoming_files") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+
+    const settingsRef = { current: makeSettings({ autoAccept: false, saveDirectory: PERSISTED_DIR }) };
+    const { result, rerender } = renderHook(
+      (props: { saveDirectory: string }) => {
+        const current = makeSettings({ ...settingsRef.current, saveDirectory: props.saveDirectory });
+        settingsRef.current = current;
+        return useIncomingFiles({
+          settings: current,
+          settingsRef: settingsRef as never,
+          hydrated: true,
+          appendTransfers: NOOP_APPEND,
+        });
+      },
+      { initialProps: { saveDirectory: PERSISTED_DIR } },
+    );
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(result.current.pollError).toBeNull();
+
+    // User enters an invalid directory; backend rejects set_receive_settings and emits incoming-files-error.
+    rerender({ saveDirectory: "/invalid/path" });
+    act(() => {
+      listeners["incoming-files-error"]?.({ payload: "Save directory '/invalid/path' does not exist" });
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(result.current.pollError).toContain("/invalid/path");
+
+    const getsBeforeFix = invokeMock.mock.calls.filter((c) => c[0] === "get_incoming_files").length;
+
+    // User fixes saveDirectory within 8s (backend receive_loop emits nothing).
+    rerender({ saveDirectory: PERSISTED_DIR });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const getsAfterFix = invokeMock.mock.calls.filter((c) => c[0] === "get_incoming_files").length;
+    expect(getsAfterFix).toBeGreaterThan(getsBeforeFix);
+    expect(result.current.pollError).toBeNull();
+  });
+
+  it("ignores a superseded slow set_receive_settings success so it cannot clear a newer invalid directory's pollError", async () => {
+    let resolveSlowValid!: () => void;
+    invokeMock.mockImplementation((cmd: string, args?: { saveDir?: string }) => {
+      if (cmd === "set_receive_settings") {
+        if (args?.saveDir === "/slow/valid") {
+          return new Promise<void>((resolve) => {
+            resolveSlowValid = resolve;
+          });
+        }
+        if (args?.saveDir === "/newer/invalid") {
+          return Promise.reject(new Error("Permission denied"));
+        }
+      }
+      if (cmd === "get_incoming_files") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+
+    const settingsRef = { current: makeSettings({ autoAccept: false, saveDirectory: PERSISTED_DIR }) };
+    const { result, rerender } = renderHook(
+      (props: { saveDirectory: string }) => {
+        const current = makeSettings({ ...settingsRef.current, saveDirectory: props.saveDirectory });
+        settingsRef.current = current;
+        return useIncomingFiles({
+          settings: current,
+          settingsRef: settingsRef as never,
+          hydrated: true,
+          appendTransfers: NOOP_APPEND,
+        });
+      },
+      { initialProps: { saveDirectory: PERSISTED_DIR } },
+    );
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // Switch to slow valid dir, then quickly switch to invalid dir before slow resolves.
+    rerender({ saveDirectory: "/slow/valid" });
+    rerender({ saveDirectory: "/newer/invalid" });
+    act(() => {
+      listeners["incoming-files-error"]?.({ payload: "Permission denied" });
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(result.current.pollError).toBe("Permission denied");
+
+    // Stale slow valid call resolves late -> must NOT trigger refreshIncoming or clear pollError.
+    await act(async () => {
+      resolveSlowValid();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(result.current.pollError).toBe("Permission denied");
+  });
+});
+
+describe("Audit #42: failed auto-accept stays visible for manual retry without 30s hide or infinite retry loop", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    Object.keys(listeners).forEach((k) => delete listeners[k]);
+    sendNotificationMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps failed auto-accept visible in incomingFiles and Retry from inbox, avoids 30s retry loops, and retries after saveDirectory fix", async () => {
+    vi.useFakeTimers();
+    const { render, screen } = await import("@testing-library/react");
+    const { TransferHistory } = await import("../../components/TransferHistory");
+
+    const failedFile: IncomingFile = {
+      name: "invoice.pdf",
+      size: 2048,
+      peerName: "Mac",
+      landingId: "lid-invoice-1",
+    };
+    let shouldFailAccept = true;
+    let inbox: IncomingFile[] = [failedFile];
+    invokeMock.mockImplementation((cmd: string, args?: { name?: string }) => {
+      if (cmd === "get_incoming_files") return Promise.resolve(inbox);
+      if (cmd === "accept_file") {
+        if (shouldFailAccept) return Promise.reject(new Error("disk full"));
+        inbox = inbox.filter((f) => f.name !== args?.name);
+        return Promise.resolve(`/fixed/${args?.name ?? "file"}`);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const settingsRef = { current: makeSettings({ autoAccept: true, saveDirectory: "/full-disk" }) };
+    const { result, rerender } = renderHook(
+      (props: { autoAccept: boolean; saveDirectory: string }) => {
+        const current = makeSettings({ ...settingsRef.current, ...props });
+        settingsRef.current = current;
+        return useIncomingFiles({
+          settings: current,
+          settingsRef: settingsRef as never,
+          hydrated: true,
+          appendTransfers: NOOP_APPEND,
+        });
+      },
+      { initialProps: { autoAccept: true, saveDirectory: "/full-disk" } },
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+
+    // Auto-accept attempted once and failed: file MUST remain immediately visible in incomingFiles!
+    expect(invokeMock.mock.calls.filter((c) => c[0] === "accept_file")).toHaveLength(1);
+    expect(result.current.incomingFiles).toEqual([failedFile]);
+
+    // TransferHistory renders "Retry from inbox" immediately for the failed receipt.
+    const failedReceipt = {
+      seq: 1,
+      id: "rcpt-fail-1",
+      filename: "invoice.pdf",
+      savedName: "",
+      savedPath: "",
+      size: 0,
+      peerName: "Mac",
+      direction: "received" as const,
+      status: "failed" as const,
+      error: "disk full",
+      timestamp: Date.now(),
+      recovery: { kind: "inbox" as const },
+      landingId: "lid-invoice-1",
+    };
+    const historyView = render(
+      <TransferHistory
+        transfers={[]}
+        incomingFiles={result.current.incomingFiles}
+        receipts={[failedReceipt]}
+        onAcceptFile={vi.fn()}
+        onRetryInbox={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Retry invoice.pdf" })).toBeTruthy();
+    historyView.unmount();
+
+    // Repeated snapshot with same arrival and 65s timer advance MUST NOT loop auto-accept!
+    act(() => {
+      listeners["incoming-files-changed"]?.({ payload: [failedFile] });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(65_000);
+    });
+    expect(invokeMock.mock.calls.filter((c) => c[0] === "accept_file")).toHaveLength(1);
+    expect(result.current.incomingFiles).toEqual([failedFile]);
+
+    // Turning off auto-accept keeps the file visible immediately (not hidden behind a 30s suppression).
+    rerender({ autoAccept: false, saveDirectory: "/full-disk" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(result.current.incomingFiles).toEqual([failedFile]);
+
+    // Re-enabling auto-accept with a fixed saveDirectory clears failure backoff and succeeds!
+    shouldFailAccept = false;
+    rerender({ autoAccept: true, saveDirectory: "/healthy-disk" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(invokeMock.mock.calls.filter((c) => c[0] === "accept_file")).toHaveLength(2);
+    expect(result.current.incomingFiles).toEqual([]);
+  });
+});

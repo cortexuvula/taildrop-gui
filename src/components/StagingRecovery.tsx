@@ -69,6 +69,10 @@ export function StagingRecovery({
   // errors are owned by useReceipts (props above), so closing this dialog
   // dismisses the UI without resetting them (TD-UI-06).
   const [confirmingDiscard, setConfirmingDiscard] = useState<string | null>(null);
+  const activeConfirmingDiscard =
+    confirmingDiscard && dirs.some((d) => d.path === confirmingDiscard)
+      ? confirmingDiscard
+      : null;
   // Group whose "Discard…" trigger should regain focus after its confirmation
   // is dismissed (set before re-render; consumed in an effect once the button
   // has remounted).
@@ -88,10 +92,17 @@ export function StagingRecovery({
     else discardBtnRefs.current.delete(path);
   };
 
+  // Clear stale confirmation state once its group leaves `dirs`.
+  useEffect(() => {
+    if (confirmingDiscard && !activeConfirmingDiscard) {
+      setConfirmingDiscard(null);
+    }
+  }, [confirmingDiscard, activeConfirmingDiscard]);
+
   // The confirmation's safe default: focus Cancel when it opens.
   useEffect(() => {
-    if (confirmingDiscard) cancelBtnRefs.current.get(confirmingDiscard)?.focus();
-  }, [confirmingDiscard]);
+    if (activeConfirmingDiscard) cancelBtnRefs.current.get(activeConfirmingDiscard)?.focus();
+  }, [activeConfirmingDiscard]);
 
   // After dismissing a confirmation, return focus to that group's Discard… trigger.
   useEffect(() => {
@@ -123,6 +134,7 @@ export function StagingRecovery({
   };
 
   const cancelConfirmDiscard = (path: string) => {
+    if (busy[path] === "discarding") return;
     setConfirmingDiscard(null);
     setFocusDiscardPath(path);
   };
@@ -150,11 +162,17 @@ export function StagingRecovery({
   };
 
   // Escape first dismisses an open discard confirmation (never discards);
-  // a second Escape falls through to useModal's close-on-Escape.
+  // while a discard is actively in flight (Cancel disabled) or after the
+  // confirmed group has left `dirs`, Escape falls through to useModal's
+  // close-on-Escape.
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Escape" && confirmingDiscard) {
+    if (
+      e.key === "Escape" &&
+      activeConfirmingDiscard &&
+      busy[activeConfirmingDiscard] !== "discarding"
+    ) {
       e.stopPropagation();
-      cancelConfirmDiscard(confirmingDiscard);
+      cancelConfirmDiscard(activeConfirmingDiscard);
     }
   };
 
@@ -196,7 +214,7 @@ export function StagingRecovery({
           {dirs.map((dir) => {
             const busyState = busy[dir.path];
             const error = errors[dir.path];
-            const confirming = confirmingDiscard === dir.path;
+            const confirming = activeConfirmingDiscard === dir.path;
             const slug = idSlug(dir.path);
             const confirmTextId = `staging-confirm-text-${slug}`;
             return (

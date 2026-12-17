@@ -98,4 +98,97 @@ describe("DropZone file picker error handling", () => {
       expect(onSendFiles).toHaveBeenCalledWith(onlinePeer, ["/tmp/report.pdf"]);
     });
   });
+
+  it("uses latest peer state after await open(...) instead of stale closure (#44)", async () => {
+    let resolveOpen!: (paths: string[]) => void;
+    mockOpen.mockReturnValueOnce(new Promise<string[]>((resolve) => { resolveOpen = resolve; }));
+    const onSendFiles = vi.fn();
+
+    const { rerender } = render(
+      <ToastProvider>
+        <DropZone selectedPeer={onlinePeer} onSendFiles={onSendFiles} peers={[onlinePeer]} />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Drop files here/i }));
+    expect(mockOpen).toHaveBeenCalledTimes(1);
+
+    // While the OS file dialog is open, the selected peer goes offline.
+    const offlinePeer: Peer = { ...onlinePeer, online: false };
+    rerender(
+      <ToastProvider>
+        <DropZone selectedPeer={offlinePeer} onSendFiles={onSendFiles} peers={[offlinePeer]} />
+      </ToastProvider>,
+    );
+
+    resolveOpen(["/tmp/late.pdf"]);
+
+    await waitFor(() => {
+      expect(screen.getByRole("dialog")).toBeTruthy();
+      expect(screen.getByText("Send 1 file(s) to:")).toBeTruthy();
+    });
+    expect(onSendFiles).not.toHaveBeenCalled();
+  });
+
+  it("prevents concurrent file pickers on rapid double-clicks and re-enables after settlement (#44)", async () => {
+    let resolveFirst!: (paths: string[] | null) => void;
+    mockOpen
+      .mockReturnValueOnce(new Promise<string[] | null>((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce(["/tmp/second.pdf"]);
+    const onSendFiles = vi.fn();
+
+    render(
+      <ToastProvider>
+        <DropZone selectedPeer={onlinePeer} onSendFiles={onSendFiles} peers={[onlinePeer]} />
+      </ToastProvider>,
+    );
+
+    const dropzone = screen.getByRole("button", { name: /Drop files here/i });
+    fireEvent.click(dropzone);
+    fireEvent.click(dropzone);
+    fireEvent.keyDown(dropzone, { key: "Enter" });
+    expect(mockOpen).toHaveBeenCalledTimes(1);
+
+    resolveFirst(null);
+    await waitFor(() => {
+      fireEvent.click(dropzone);
+      expect(mockOpen).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(onSendFiles).toHaveBeenCalledWith(onlinePeer, ["/tmp/second.pdf"]);
+    });
+  });
+
+  it("ignores file picker resolution and rejection after unmount (#44)", async () => {
+    let resolveOpen!: (paths: string[]) => void;
+    mockOpen.mockReturnValueOnce(new Promise<string[]>((resolve) => { resolveOpen = resolve; }));
+    const onSendFiles = vi.fn();
+
+    const first = render(
+      <ToastProvider>
+        <DropZone selectedPeer={onlinePeer} onSendFiles={onSendFiles} peers={[onlinePeer]} />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Drop files here/i }));
+    first.unmount();
+
+    resolveOpen(["/tmp/after-unmount.pdf"]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onSendFiles).not.toHaveBeenCalled();
+
+    let rejectOpen!: (err: Error) => void;
+    mockOpen.mockReturnValueOnce(new Promise<string[]>((_, reject) => { rejectOpen = reject; }));
+    const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const second = render(
+      <ToastProvider>
+        <DropZone selectedPeer={onlinePeer} onSendFiles={onSendFiles} peers={[onlinePeer]} />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Drop files here/i }));
+    second.unmount();
+
+    rejectOpen(new Error("late failure"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
 });

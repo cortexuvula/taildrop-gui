@@ -479,3 +479,85 @@ describe("A3: staging reconciliation on refocus", () => {
     expect(screen.queryByRole("button", { name: "Retry report.pdf" })).toBeNull();
   });
 });
+
+describe("Audit #41: expired live receipts are pruned after 24h when app launched with an empty store", () => {
+  it("prunes expired live receipts when sinceSeq=0 replay returns empty with reset:false", async () => {
+    const { result } = renderHook(() => useReceipts({ settings: settings() }));
+    await waitFor(() => {
+      expect(listeners["transfer-receipt"]).toBeDefined();
+      expect(focusHandler).toBeDefined();
+    });
+
+    // Receive live receipts after empty-store launch (highestSeqRef stays 0).
+    act(() => {
+      listeners["transfer-receipt"]?.({ payload: receipt(1, "old-1.txt") });
+      listeners["transfer-receipt"]?.({ payload: receipt(2, "old-2.txt") });
+    });
+    expect(result.current.receipts.map((r) => r.seq)).toEqual([1, 2]);
+
+    // 24h later, backend has pruned both receipts and returns empty with reset:false for sinceSeq=0.
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_recent_receipts") {
+        return Promise.resolve({ receipts: [], nextSinceSeq: 0, hasMore: false, reset: false });
+      }
+      if (cmd === "staging_recovery_scan") return Promise.resolve({ dirs: [] });
+      return Promise.resolve(undefined);
+    });
+
+    act(() => {
+      focusHandler?.({ payload: true });
+    });
+    await waitFor(() => {
+      expect(result.current.receipts).toEqual([]);
+    });
+  });
+
+  it("prunes expired live receipts when sinceSeq=0 replay returns only newer retained receipts and keeps mid-replay live arrivals", async () => {
+    const { result } = renderHook(() => useReceipts({ settings: settings() }));
+    await waitFor(() => {
+      expect(listeners["transfer-receipt"]).toBeDefined();
+      expect(focusHandler).toBeDefined();
+    });
+
+    act(() => {
+      listeners["transfer-receipt"]?.({ payload: receipt(1, "expired.txt") });
+    });
+    expect(result.current.receipts.map((r) => r.seq)).toEqual([1]);
+
+    let resolveReplay!: (v: unknown) => void;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_recent_receipts") {
+        return new Promise((resolve) => {
+          resolveReplay = resolve;
+        });
+      }
+      if (cmd === "staging_recovery_scan") return Promise.resolve({ dirs: [] });
+      return Promise.resolve(undefined);
+    });
+
+    act(() => {
+      focusHandler?.({ payload: true });
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    // A brand-new live receipt arrives while the sinceSeq=0 replay is in flight.
+    act(() => {
+      listeners["transfer-receipt"]?.({ payload: receipt(5, "live-during-replay.txt") });
+    });
+
+    await act(async () => {
+      resolveReplay({
+        receipts: [receipt(4, "retained-new.txt")],
+        nextSinceSeq: 4,
+        hasMore: false,
+        reset: false,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    // Pre-replay expired seq 1 is pruned; retained seq 4 and mid-replay live seq 5 survive.
+    expect(result.current.receipts.map((r) => r.seq)).toEqual([4, 5]);
+  });
+});

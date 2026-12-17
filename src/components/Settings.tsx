@@ -54,7 +54,7 @@ function deviceMatches(peer: Peer, query: string): boolean {
   );
 }
 
-const ABSOLUTE_SAVE_DIR_RE = /^(?:\/|~(?:\/|$)|[A-Za-z]:[\\/]|\\\\)/;
+const ABSOLUTE_SAVE_DIR_RE = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 
 function validateSaveDirDraft(draft: string, hasCustomSaveDir: boolean): string | null {
   const trimmed = draft.trim();

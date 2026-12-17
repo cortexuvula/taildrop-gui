@@ -472,7 +472,9 @@ body {
   border-radius: var(--radius-lg);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
   width: min(680px, calc(100vw - 32px));
-  max-height: calc(100dvh - 32px);
+  /* vh, not dvh: WebKitGTK 2.36 (Ubuntu 22.04) lacks dvh, and a desktop
+     window has no dynamic toolbars — the two units are identical here. */
+  max-height: calc(100vh - 32px);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -2052,6 +2054,13 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   direction: rtl; /* keep the tail of long paths visible */
+  unicode-bidi: plaintext; /* keep leading '/' on the left instead of flipping to the right end */
+}
+
+.path-display > bdi,
+.path-display > span {
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .path-input {

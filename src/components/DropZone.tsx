@@ -22,6 +22,8 @@ export function DropZone({ selectedPeer, onSendFiles, peers }: DropZoneProps) {
   const [dragUnavailable, setDragUnavailable] = useState(false);
   const dropzoneRef = useRef<HTMLDivElement>(null);
   const processRef = useRef<((paths: string[]) => void) | undefined>(undefined);
+  const mountedRef = useRef(true);
+  const browseBusyRef = useRef(false);
   const toast = useToast();
   // Keep the latest toast in a ref so the event listener (registered once on
   // mount) always calls the current one without re-registering.
@@ -29,6 +31,13 @@ export function DropZone({ selectedPeer, onSendFiles, peers }: DropZoneProps) {
   useEffect(() => {
     toastRef.current = toast;
   }, [toast]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const processFiles = useCallback(
     (paths: string[]) => {
@@ -133,20 +142,26 @@ export function DropZone({ selectedPeer, onSendFiles, peers }: DropZoneProps) {
 
   // File picker using Tauri dialog plugin — returns file paths
   const handleBrowse = useCallback(async () => {
+    if (browseBusyRef.current) return;
+    browseBusyRef.current = true;
     try {
       const selected = await open({ multiple: true });
+      if (!mountedRef.current) return;
       if (selected) {
         const paths = Array.isArray(selected) ? selected : [selected];
         if (paths.length > 0) {
-          processFiles(paths);
+          processRef.current?.(paths);
         }
       }
     } catch (e) {
+      if (!mountedRef.current) return;
       const msg = toErrorMsg(e);
       logger.warn("DropZone", "file picker failed:", msg);
-      toast.error("Couldn't open file picker", msg);
+      toastRef.current.error("Couldn't open file picker", msg);
+    } finally {
+      browseBusyRef.current = false;
     }
-  }, [processFiles, toast]);
+  }, []);
 
   const handlePeerSelect = useCallback(
     (peer: Peer) => {

@@ -83,6 +83,12 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
   // stamps itself with the newest generation at start; only the replay whose
   // generation still matches at completion may touch receipts or the cursor.
   const replayGenerationRef = useRef(0);
+  // Track live `transfer-receipt` events that arrive while each replay is in
+  // flight, keyed by replay generation. When a replay reconciles a full
+  // retained snapshot (either `reset: true` or `initialSinceSeq === 0`), only
+  // mid-replay live receipts beyond `sinceSeq` are preserved alongside `allNew`
+  // — pre-replay expired receipts are cleanly pruned even when `sinceSeq === 0`.
+  const activeReplayLiveRef = useRef(new Map<number, TransferReceipt[]>());
   // Synchronous source of truth for the one-op-per-path dispatch guard
   // (TD-UI-06). Maps a staging path to its in-flight promise so racing
   // callers — double-clicks, Review close/reopen, TransferHistory — JOIN the
@@ -108,8 +114,11 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
     // replay that completes later is discarded (see the completion guard) so
     // it can neither resurrect pruned rows nor regress highestSeqRef.
     const generation = ++replayGenerationRef.current;
+    const liveDuringReplay: TransferReceipt[] = [];
+    activeReplayLiveRef.current.set(generation, liveDuringReplay);
     try {
-      let sinceSeq = highestSeqRef.current;
+      const initialSinceSeq = highestSeqRef.current;
+      let sinceSeq = initialSinceSeq;
       let allNew: TransferReceipt[] = [];
       // A5: the reset indication accumulates across EVERY page of one replay
       // — with a stale cursor, only the first page(s) report reset:true (the
@@ -133,20 +142,20 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
       if (!mountedRef.current) return; // never update state after unmount
       if (generation !== replayGenerationRef.current) return; // superseded — never touch state or cursor
       highestSeqRef.current = sinceSeq;
-      if (resetSeen) {
-        // Cursor predated retained history — replace all receipts, keeping
-        // only legitimately LIVE receipts that arrived while this replay was
-        // paging (seq beyond the final cursor) so a real-time event is never
-        // clobbered by the stale-async overwrite.
-        setReceipts((prev) => {
-          const live: TransferReceipt[] = prev.filter((r) => r.seq > sinceSeq);
-          return mergeReceipts(live, {
+      if (resetSeen || initialSinceSeq === 0) {
+        // Cursor predated retained history OR started from 0 (full authoritative
+        // snapshot of retained history) — replace receipts with `allNew`,
+        // preserving only live receipts that arrived while this replay was
+        // paging (seq beyond the final cursor).
+        const live = liveDuringReplay.filter((r) => r.seq > sinceSeq);
+        setReceipts(
+          mergeReceipts(live, {
             receipts: allNew,
             nextSinceSeq: sinceSeq,
             hasMore: false,
             reset: true,
-          });
-        });
+          }),
+        );
       } else if (allNew.length > 0) {
         setReceipts((prev) =>
           mergeReceipts(prev, {
@@ -159,6 +168,8 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
       }
     } catch (e) {
       logger.warn("useReceipts", "replay failed:", toErrorMsg(e));
+    } finally {
+      activeReplayLiveRef.current.delete(generation);
     }
   }, []);
 
@@ -194,6 +205,9 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
         return;
       }
       const receipt = event.payload;
+      for (const bucket of activeReplayLiveRef.current.values()) {
+        bucket.push(receipt);
+      }
       setReceipts((prev) => mergeReceipts(prev, {
         receipts: [receipt], nextSinceSeq: receipt.seq, hasMore: false, reset: false,
       }));

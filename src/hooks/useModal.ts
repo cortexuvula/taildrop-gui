@@ -60,7 +60,12 @@ export function useModal(onClose: () => void, enabled: boolean = true, restoreFo
       const parent: HTMLElement | null = scope.parentElement;
       if (!parent) break;
       for (const child of Array.from(parent.children)) {
-        if (child !== scope && !child.contains(overlay)) {
+        if (
+          child !== scope &&
+          !child.contains(overlay) &&
+          !child.hasAttribute("data-modal-exempt") &&
+          !child.hasAttribute("inert")
+        ) {
           child.setAttribute("inert", "");
           inerted.push(child);
         }

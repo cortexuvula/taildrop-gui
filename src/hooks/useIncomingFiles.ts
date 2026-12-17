@@ -85,10 +85,17 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
   const batchFilesRef = useRef(new Set<string>());
   const seenIncomingRef = useRef(new Set<string>());
   const recentlyAcceptedRef = useRef(new Map<string, { identity: string | undefined; expires: number }>());
+  // Separate backoff for failed auto-accepts: checked ONLY by autoAcceptFiles
+  // so failed items stay visible in Incoming Files (and keep "Retry from inbox"
+  // available in TransferHistory) without looping auto-retries. Cleared when
+  // saveDirectory or autoAccept changes, or when the arrival disappears.
+  const autoAcceptFailedRef = useRef(new Map<string, string | undefined>());
   const claimsRef = useRef(new Map<string, { promise: Promise<string>; identity: string | undefined; disappeared: boolean }>());
   const incomingFilesRef = useRef<IncomingFile[]>([]);
   const authoritativeFilesRef = useRef<IncomingFile[]>([]);
   const incomingVersionRef = useRef(0);
+  const settingsSyncSeqRef = useRef(0);
+  const prevSettingsRef = useRef<{ saveDirectory: string; autoAccept: boolean } | null>(null);
   const expiryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const refreshRef = useRef<() => void | Promise<void>>(() => {});
   const reconcileRef = useRef<() => void>(() => {});
@@ -133,6 +140,12 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
       (entry.identity === undefined || entry.identity === incomingIdentity(file));
   }, []);
 
+  const isAutoAcceptFailed = useCallback((file: IncomingFile) => {
+    if (!autoAcceptFailedRef.current.has(file.name)) return false;
+    const failedIdentity = autoAcceptFailedRef.current.get(file.name);
+    return failedIdentity === undefined || failedIdentity === incomingIdentity(file);
+  }, []);
+
   const runAccept = useCallback((name: string, run: () => Promise<string>) => {
     const active = claimsRef.current.get(name);
     if (active) return active.promise;
@@ -150,22 +163,34 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
       return res;
     }).finally(() => {
       claimsRef.current.delete(name);
-      if ((succeeded || settingsRef.current.autoAccept) && !claim.disappeared) {
-        recentlyAcceptedRef.current.set(name, { identity, expires: Date.now() + ACCEPT_SUPPRESSION_MS });
+      if (succeeded) {
+        autoAcceptFailedRef.current.delete(name);
+        if (!claim.disappeared) {
+          recentlyAcceptedRef.current.set(name, { identity, expires: Date.now() + ACCEPT_SUPPRESSION_MS });
+        }
+      } else if (settingsRef.current.autoAccept && !claim.disappeared) {
+        autoAcceptFailedRef.current.set(name, identity);
       }
       scheduleExpiry();
       if (!mountedRef.current) return;
       // A distinct arrival may have been hidden behind the filename claim,
-      // or a failed manual accept should restore the file for immediate retry.
+      // or a failed accept should restore the file immediately for manual retry.
       if (claim.disappeared && authoritativeFilesRef.current.some((entry) => entry.name === name)) {
         reconcileRef.current();
-      } else if (!succeeded && !settingsRef.current.autoAccept) {
-        showIncoming(authoritativeFilesRef.current.filter((entry) => !claimsRef.current.has(entry.name) && !suppressed(entry)));
+      } else if (!succeeded) {
+        showIncoming(
+          authoritativeFilesRef.current.filter(
+            (entry) =>
+              !claimsRef.current.has(entry.name) &&
+              !suppressed(entry) &&
+              !batchFilesRef.current.has(entry.name),
+          ),
+        );
       }
     });
     claimsRef.current.set(name, claim);
     return claim.promise;
-  }, [scheduleExpiry, showIncoming]);
+  }, [scheduleExpiry, settingsRef, showIncoming, suppressed]);
 
   const autoAcceptFiles = useCallback(async (files: IncomingFile[]) => {
     autoQueueRef.current = files;
@@ -176,7 +201,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
       while (mountedRef.current && !drainingRef.current && settingsRef.current.autoAccept && autoQueueRef.current.length > 0) {
         const file = autoQueueRef.current.shift()!;
         // Every dispatch revalidates the latest snapshot and shared ownership.
-        if (claimsRef.current.has(file.name) || suppressed(file) ||
+        if (claimsRef.current.has(file.name) || suppressed(file) || isAutoAcceptFailed(file) ||
             !authoritativeFilesRef.current.some((entry) => incomingIdentity(entry) === incomingIdentity(file))) continue;
         const receiveId = newId();
         const record: TransferRecord = {
@@ -192,7 +217,18 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
           }));
           if (mountedRef.current) appendTransfersRef.current([{ ...record, status: "success", savedPath }]);
         } catch (e) {
-          if (mountedRef.current) appendTransfersRef.current([{ ...record, status: "error", error: `Auto-accept failed: ${toErrorMsg(e)}` }]);
+          batchFilesRef.current.delete(file.name);
+          if (mountedRef.current) {
+            appendTransfersRef.current([{ ...record, status: "error", error: `Auto-accept failed: ${toErrorMsg(e)}` }]);
+            showIncoming(
+              authoritativeFilesRef.current.filter(
+                (entry) =>
+                  !claimsRef.current.has(entry.name) &&
+                  !suppressed(entry) &&
+                  !batchFilesRef.current.has(entry.name),
+              ),
+            );
+          }
         }
       }
     } finally {
@@ -202,7 +238,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
         showIncoming(authoritativeFilesRef.current.filter((file) => !claimsRef.current.has(file.name) && !suppressed(file)));
       }
     }
-  }, [runAccept, settingsRef, showIncoming, suppressed]);
+  }, [isAutoAcceptFailed, runAccept, settingsRef, showIncoming, suppressed]);
 
   // Send desktop notification for new incoming files.
   const notifyIncoming = useCallback(async (files: IncomingFile[]) => {
@@ -270,8 +306,15 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
         if (entry.expires <= Date.now() || !files.some((file) => file.name === name &&
             (entry.identity === undefined || incomingIdentity(file) === entry.identity))) recentlyAcceptedRef.current.delete(name);
       }
+      for (const [name, failedIdentity] of autoAcceptFailedRef.current) {
+        if (!files.some((file) => file.name === name &&
+            (failedIdentity === undefined || incomingIdentity(file) === failedIdentity))) {
+          autoAcceptFailedRef.current.delete(name);
+        }
+      }
       scheduleExpiry();
       const filtered = files.filter((file) => !claimsRef.current.has(file.name) && !suppressed(file));
+      const autoEligible = filtered.filter((file) => !isAutoAcceptFailed(file));
       // Only notify for non-auto-accept mode — when auto-accept is on,
       // files are handled silently and a desktop notification would be
       // noisy for something the user doesn't need to act on. Called for
@@ -280,16 +323,17 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
         void notifyIncoming(filtered);
       }
       if (autoAcceptingRef.current) {
-        autoQueueRef.current = filtered;
+        autoQueueRef.current = autoEligible;
         showIncoming(filtered.filter((file) => !batchFilesRef.current.has(file.name)));
-      } else if (!drainingRef.current && settingsRef.current.autoAccept && filtered.length > 0) {
-        showIncoming([]);
-        autoPromiseRef.current = autoAcceptFiles(filtered);
+      } else if (!drainingRef.current && settingsRef.current.autoAccept && autoEligible.length > 0) {
+        const autoNames = new Set(autoEligible.map((file) => file.name));
+        showIncoming(filtered.filter((file) => !autoNames.has(file.name)));
+        autoPromiseRef.current = autoAcceptFiles(autoEligible);
       } else {
         showIncoming(filtered);
       }
     },
-    [autoAcceptFiles, notifyIncoming, scheduleExpiry, settingsRef, showIncoming, suppressed],
+    [autoAcceptFiles, isAutoAcceptFailed, notifyIncoming, scheduleExpiry, settingsRef, showIncoming, suppressed],
   );
 
   useEffect(() => {
@@ -326,20 +370,41 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
   // draining into the default Downloads dir before hydration lands.
   useEffect(() => {
     if (!hydrated) return;
+    const prev = prevSettingsRef.current;
+    const settingsChanged =
+      prev !== null &&
+      (prev.saveDirectory !== settings.saveDirectory || prev.autoAccept !== settings.autoAccept);
+    const autoAcceptTurnedOn = settings.autoAccept && (!prev || !prev.autoAccept);
+    prevSettingsRef.current = {
+      saveDirectory: settings.saveDirectory,
+      autoAccept: settings.autoAccept,
+    };
+    if (settingsChanged) {
+      autoAcceptFailedRef.current.clear();
+    }
     ++incomingVersionRef.current;
+    const syncSeq = ++settingsSyncSeqRef.current;
     invoke("set_receive_settings", {
       saveDir: settings.saveDirectory,
       autoAccept: settings.autoAccept,
-    }).catch((e) => {
-      logger.warn("useIncomingFiles", "set_receive_settings failed:", toErrorMsg(e));
-    });
+    }).then(
+      () => {
+        if (!mountedRef.current || syncSeq !== settingsSyncSeqRef.current) return;
+        // Clear any stale pollError immediately (e.g. invalid saveDirectory fixed
+        // within the backend's 8s idle sleep) and reconcile pending files.
+        void refreshRef.current();
+      },
+      (e) => {
+        logger.warn("useIncomingFiles", "set_receive_settings failed:", toErrorMsg(e));
+      },
+    );
     // TD-06 (reopen): when auto-accept turns on, files ALREADY sitting in the
     // pending list must be reconciled immediately. On list-only backends an
     // unchanged inbox produces no new `incoming-files-changed` event, so
     // without this the file waits for refocus/another trigger before being
     // accepted. Re-feed the current list through applyIncoming, which runs
     // the auto-accept path when the setting is enabled.
-    if (settings.autoAccept && incomingFilesRef.current.length > 0) {
+    if (autoAcceptTurnedOn && incomingFilesRef.current.length > 0) {
       applyIncoming(authoritativeFilesRef.current);
     }
   }, [hydrated, settings.saveDirectory, settings.autoAccept, applyIncoming]);

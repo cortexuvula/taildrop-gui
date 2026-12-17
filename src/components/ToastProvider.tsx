@@ -103,7 +103,7 @@ function ToastViewport({
   onDismiss: (id: string) => void;
 }) {
   return (
-    <div className="toast-viewport" aria-live="polite">
+    <div className="toast-viewport" aria-live="polite" data-modal-exempt="">
       {/* Newest first: render reversed so the newest appears on top. */}
       {[...toasts].reverse().map((t) => (
         <ToastCard key={t.id} toast={t} onDismiss={onDismiss} />

@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, fireEvent, cleanup } from "@testing-library/react";
 import { useModalWithLabel } from "../useModal";
+import { ToastProvider, useToast } from "../../components/ToastProvider";
 
 /**
  * These tests exercise the actual useModal hook (not a static HTML fixture)
@@ -160,6 +161,61 @@ describe("useModal background inertness", () => {
 
     rerender(<App open={false} />);
     expect(sidebar.hasAttribute("inert")).toBe(false);
+  });
+
+  it("exempts ToastProvider's .toast-viewport from inertness while inerting other siblings (#16)", () => {
+    const onAction = vi.fn();
+
+    function ModalWithToast({ open }: { open: boolean }) {
+      const toast = useToast();
+      return (
+        <div className="app" data-testid="app-shell">
+          <aside data-testid="sidebar">
+            <button
+              data-testid="push-toast"
+              onClick={() =>
+                toast.info("Update ready", "Relaunch to install", {
+                  durationMs: 0,
+                  action: { label: "Relaunch now", onClick: onAction },
+                })
+              }
+            >
+              Push Toast
+            </button>
+          </aside>
+          <main data-testid="main-area">
+            {open && <TestDialog onClose={() => {}} />}
+          </main>
+        </div>
+      );
+    }
+
+    const { rerender } = render(
+      <ToastProvider>
+        <ModalWithToast open={false} />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(document.querySelector('[data-testid="push-toast"]') as HTMLElement);
+    rerender(
+      <ToastProvider>
+        <ModalWithToast open />
+      </ToastProvider>,
+    );
+
+    const sidebar = document.querySelector('[data-testid="sidebar"]') as HTMLElement;
+    const viewport = document.querySelector(".toast-viewport") as HTMLElement;
+    expect(sidebar.hasAttribute("inert")).toBe(true);
+    expect(viewport).not.toBeNull();
+    expect(viewport.hasAttribute("data-modal-exempt")).toBe(true);
+    expect(viewport.hasAttribute("inert")).toBe(false);
+    expect(viewport.closest("[inert]")).toBeNull();
+
+    // Toast action and dismiss remain interactive above the open modal.
+    fireEvent.click(viewport.querySelector(".toast-action") as HTMLElement);
+    expect(onAction).toHaveBeenCalledOnce();
+    fireEvent.click(viewport.querySelector(".toast-close") as HTMLElement);
+    expect(viewport.querySelectorAll(".toast")).toHaveLength(0);
   });
 });
 
