@@ -951,14 +951,19 @@ async fn u3_audit_bug21_csharp_long_paths_over_260_chars_in_top_and_cmd_delete()
     // Build nested subdirectories until the directory path itself exceeds 260 chars.
     let mut deep = f.dst.clone();
     let seg = "long_directory_segment_1234567890_abcdef";
+    let top_nested = f.dst.join(seg);
     while deep.to_string_lossy().len() <= 270 {
         deep.push(seg);
     }
-    let ext_deep = format!("\\\\?\\{}", deep.to_string_lossy());
+    let clean_deep = deep
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    let ext_deep = format!(r"\\?\{clean_deep}");
     std::fs::create_dir_all(&ext_deep).expect("create >260-char dir via extended path");
 
-    let deep_unix = format!("/{}", deep.to_string_lossy().replace('\\', "/"));
-    assert!(deep.to_string_lossy().len() > 260);
+    let deep_unix = format!("/{}", clean_deep.replace('\\', "/"));
+    assert!(clean_deep.len() > 260);
 
     // 1. Top() opens >260-char directory for recv and writes a file inside it.
     let mut s = WinAgentSink::open_with_cancel(
@@ -980,8 +985,7 @@ async fn u3_audit_bug21_csharp_long_paths_over_260_chars_in_top_and_cmd_delete()
     .await;
     placed(&mut s).await;
 
-    let deep_file = deep.join("deep-file.txt");
-    let ext_file = format!("\\\\?\\{}", deep_file.to_string_lossy());
+    let ext_file = format!(r"{ext_deep}\deep-file.txt");
     assert_eq!(std::fs::read(&ext_file).unwrap(), b"beyond-max-path");
 
     // 2. CmdDelete() deletes the >260-char file cleanly without PathTooLongException.
@@ -992,6 +996,22 @@ async fn u3_audit_bug21_csharp_long_paths_over_260_chars_in_top_and_cmd_delete()
     assert!(
         !std::path::Path::new(&ext_file).exists(),
         "deleted >260-char file must be gone"
+    );
+
+    // 3. Also delete the >260-char nested directory tree via CmdDelete so
+    //    Fixture::drop's standard std::fs::remove_dir_all(&self.root) never
+    //    encounters MAX_PATH paths during teardown.
+    let clean_top_nested = top_nested
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    let top_nested_unix = format!("/{}", clean_top_nested.replace('\\', "/"));
+    delete(&f.t, &[top_nested_unix])
+        .await
+        .expect("CmdDelete() must recursively delete >260-char directory tree");
+    assert!(
+        !top_nested.exists(),
+        "deleted >260-char directory tree must be gone"
     );
     f.assert_zero_sftp();
 }
