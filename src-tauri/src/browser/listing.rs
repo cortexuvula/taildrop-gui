@@ -275,13 +275,19 @@ async fn list_remote_with_cap(
     let nodes = t.read_dir_limited(&resolved, max_entries).await?;
     let cap = nodes.len().min(max_entries);
     let mut entries = Vec::with_capacity(cap);
-    let mut skipped = 0u32;
+    // The transport appends its skipped-count sentinel after cap + 1 valid
+    // nodes. Read that count before truncation stops the presentation loop.
+    let mut skipped = nodes
+        .iter()
+        .filter(|node| node.name == SKIPPED_COUNT_SENTINEL)
+        .fold(0u32, |count, node| {
+            count.saturating_add(node.size.min(u32::MAX as u64) as u32)
+        });
     let mut link_probes = 0usize;
     let mut seen = std::collections::HashSet::with_capacity(cap);
     let mut truncated = false;
     for node in nodes {
         if node.name == SKIPPED_COUNT_SENTINEL {
-            skipped = skipped.saturating_add(node.size.min(u32::MAX as u64) as u32);
             continue;
         }
         if !safe_remote_name(&node.name) {
@@ -673,6 +679,30 @@ mod tests {
             .unwrap();
         assert_eq!(exact.entries.len(), 9);
         assert!(!exact.truncated);
+    }
+
+    #[tokio::test]
+    async fn oracle_truncated_listing_keeps_transport_skipped_count() {
+        let mut sentinel = stub_file_node(SKIPPED_COUNT_SENTINEL.into(), false);
+        sentinel.size = 499;
+        let t = StubListingTransport {
+            nodes: vec![
+                stub_file_node("dup.txt".into(), false),
+                stub_file_node("one.txt".into(), false),
+                sentinel,
+            ],
+            stat_calls: std::sync::atomic::AtomicUsize::new(0),
+            exts: Default::default(),
+        };
+        let listing = list_remote_with_cap(&t, "/dir", "/home", "alice", 1)
+            .await
+            .unwrap();
+        assert!(listing.truncated);
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(
+            listing.skipped, 499,
+            "truncation must not discard the transport's trailing count"
+        );
     }
 
     #[tokio::test]

@@ -641,6 +641,18 @@ impl ReceiptStore {
     pub fn reconcile_inbox_arrivals(items: &mut [crate::tailscale::IncomingFile]) {
         static ARRIVAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // A lost DELETE response can leave pending state after the daemon
+        // removed the file. Once an authoritative poll observes its absence
+        // (or replacement), retire the DELETE permission along with its ID.
+        // Otherwise a later same-name/same-size arrival inherits the old ID
+        // and can be deleted without ever downloading its new contents.
+        inner.pending_inbox_acks.retain(|pending| {
+            items.iter().any(|item| {
+                item.name == pending.filename
+                    && item.size == pending.size
+                    && (item.landing_id.is_none() || item.landing_id == pending.arrival_id)
+            })
+        });
         let mut prev = std::mem::take(&mut inner.active_inbox_arrivals);
         let mut next = Vec::new();
         for item in items.iter_mut() {
@@ -1000,6 +1012,46 @@ pub fn validate_staging_path(path: &str) -> Result<std::path::PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oracle_pending_ack_does_not_revive_a_disappeared_arrival() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        fresh();
+        let mut original = vec![crate::tailscale::IncomingFile {
+            name: "report.txt".into(),
+            size: 5,
+            peer_name: None,
+            landing_id: None,
+        }];
+        ReceiptStore::reconcile_inbox_arrivals(&mut original);
+        let old_id = original[0].landing_id.clone().unwrap();
+        ReceiptStore::record_pending_inbox_ack(
+            "report.txt",
+            5,
+            "/saved/report.txt",
+            None,
+            Some(old_id.clone()),
+        );
+        // DELETE reached the daemon but its response was lost. A subsequent
+        // authoritative empty poll proves that this pending arrival is gone.
+        ReceiptStore::reconcile_inbox_arrivals(&mut []);
+        let mut replacement = vec![crate::tailscale::IncomingFile {
+            name: "report.txt".into(),
+            size: 5,
+            peer_name: None,
+            landing_id: None,
+        }];
+        ReceiptStore::reconcile_inbox_arrivals(&mut replacement);
+        assert_ne!(
+            replacement[0].landing_id.as_ref(),
+            Some(&old_id),
+            "a fresh same-name/same-size file must not inherit a pending DELETE"
+        );
+        assert!(
+            ReceiptStore::pending_inbox_acks_for_tests().is_empty(),
+            "a disappeared arrival must never remain eligible for DELETE-only retry"
+        );
+    }
 
     // Receipts-module tests use the SHARED TEST_STORE_LOCK: tailscale-module
     // tests also record into the global store, and a separate lock here let

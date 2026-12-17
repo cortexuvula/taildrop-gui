@@ -1971,75 +1971,78 @@ fn run_command_stdout_to_file_capped(
         String::from_utf8_lossy(&buf).to_string()
     });
 
+    let child = std::sync::Mutex::new(child);
     let deadline = std::time::Instant::now() + cap;
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let kill_pid = child.id();
-    let cancel_flag = cancel.map(|c| c as *const std::sync::atomic::AtomicBool as usize);
-    let watchdog = std::thread::spawn(move || {
-        let _ = kill_pid;
-        while std::time::Instant::now() < deadline {
+    let (written, io_err, timed_out, status) = std::thread::scope(|scope| {
+        // The stdout read can block indefinitely. Keep the child accessible to
+        // a scoped watchdog so expiry/cancellation closes its pipe even while
+        // the reader is blocked. Scope also keeps the borrowed cancel flag live.
+        let child_ref = &child;
+        let watchdog = scope.spawn(move || loop {
             if done_rx
-                .recv_timeout(std::time::Duration::from_millis(50))
+                .recv_timeout(std::time::Duration::from_millis(25))
                 .is_ok()
             {
                 return false;
             }
-            if let Some(ptr) = cancel_flag {
-                // Safety: `watchdog` is joined before `run_command_stdout_to_file_capped` returns,
-                // while `cancel` remains borrowed for the entire call.
-                let flag = unsafe { &*(ptr as *const std::sync::atomic::AtomicBool) };
-                if flag.load(Ordering::Acquire) {
-                    return true;
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || std::time::Instant::now() >= deadline
+            {
+                let _ = child_ref.lock().unwrap_or_else(|p| p.into_inner()).kill();
+                return true;
+            }
+        });
+
+        let mut written: u64 = 0;
+        let mut buf = [0u8; 64 * 1024];
+        let io_err = loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break None,
+                Ok(n) => {
+                    if let Err(e) = dest_file.write_all(&buf[..n]) {
+                        let _ = child.lock().unwrap_or_else(|p| p.into_inner()).kill();
+                        break Some(format!("Failed to write temporary receive file: {}", e));
+                    }
+                    written += n as u64;
+                }
+                Err(e) => {
+                    let _ = child.lock().unwrap_or_else(|p| p.into_inner()).kill();
+                    break Some(format!(
+                        "Failed to read tailscale debug localapi output: {}",
+                        e
+                    ));
                 }
             }
-        }
-        true
+        };
+
+        // EOF does not imply exit. Poll without holding the mutex between
+        // calls, allowing the watchdog to terminate a child that closed stdout.
+        let status = loop {
+            let polled = child.lock().unwrap_or_else(|p| p.into_inner()).try_wait();
+            match polled {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(e) => {
+                    let _ = child.lock().unwrap_or_else(|p| p.into_inner()).kill();
+                    break Err(format!("Failed to wait for command: {}", e));
+                }
+            }
+        };
+        let _ = done_tx.send(());
+        let timed_out = watchdog.join().unwrap_or(false);
+        (written, io_err, timed_out, status)
     });
-
-    let mut written: u64 = 0;
-    let mut buf = [0u8; 64 * 1024];
-    let mut io_err: Option<String> = None;
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            let _ = child.kill();
-            io_err = Some("accept_file timed out".to_string());
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            io_err = Some("tailscale debug localapi timed out".to_string());
-            break;
-        }
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Err(e) = dest_file.write_all(&buf[..n]) {
-                    let _ = child.kill();
-                    io_err = Some(format!("Failed to write temporary receive file: {}", e));
-                    break;
-                }
-                written += n as u64;
-            }
-            Err(e) => {
-                let _ = child.kill();
-                io_err = Some(format!(
-                    "Failed to read tailscale debug localapi output: {}",
-                    e
-                ));
-                break;
-            }
-        }
-    }
-
-    let _ = done_tx.send(());
-    let _timed_out = watchdog.join().unwrap_or(false);
-    let status = child
-        .wait()
-        .map_err(|e| format!("Failed to wait for command: {}", e))?;
     let stderr = stderr_handle.join().unwrap_or_default();
     if let Some(err) = io_err {
         return Err(err);
     }
+    if timed_out {
+        return Err(
+            "tailscale debug localapi timed out or was cancelled (process terminated)".to_string(),
+        );
+    }
+    let status = status?;
     Ok((written, status, stderr))
 }
 
@@ -2802,7 +2805,7 @@ mod platform {
         .map_err(|_| format!("Tailscale API GET '{}' timed out", path))?
     }
 
-    async fn delete_request(path: &str) -> Result<Vec<u8>, String> {
+    async fn delete_request(path: &str) -> Result<(), String> {
         let url: hyper::Uri = hyperlocal::Uri::new(SOCKET_PATH, path).into();
         let req = Request::builder()
             .method(hyper::Method::DELETE)
@@ -2815,7 +2818,7 @@ mod platform {
                 .request(req)
                 .await
                 .map_err(|e| format!("Failed to connect to Tailscale daemon: {}", e))?;
-            read_body(resp).await
+            read_body(resp).await.map(|_| ())
         })
         .await
         .map_err(|_| format!("Tailscale API DELETE '{}' timed out", path))?
@@ -4563,6 +4566,162 @@ pub async fn accept_incoming_file_with_ids(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn oracle_cli_download_stalled_stdout_honors_deadline() {
+        let dir = temp_test_dir("oracle_cli_deadline");
+        let mut out = std::fs::File::create(dir.join("partial")).unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 2"]);
+        let start = std::time::Instant::now();
+        let result = run_command_stdout_to_file_capped(
+            cmd,
+            &mut out,
+            std::time::Duration::from_millis(100),
+            None,
+        );
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(result.is_err(), "stalled command must time out: {result:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "deadline did not stop stdout read: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oracle_cli_download_closed_stdout_honors_deadline() {
+        let dir = temp_test_dir("oracle_cli_closed_stdout");
+        let mut out = std::fs::File::create(dir.join("partial")).unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec 1>&-; exec sleep 2"]);
+        let start = std::time::Instant::now();
+        let result = run_command_stdout_to_file_capped(
+            cmd,
+            &mut out,
+            std::time::Duration::from_millis(100),
+            None,
+        );
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            result.is_err(),
+            "live child with closed stdout must time out: {result:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "deadline did not stop wait: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oracle_cli_download_stalled_stdout_honors_cancellation() {
+        let dir = temp_test_dir("oracle_cli_cancel");
+        let mut out = std::fs::File::create(dir.join("partial")).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 2"]);
+        let start = std::time::Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            });
+            run_command_stdout_to_file_capped(
+                cmd,
+                &mut out,
+                std::time::Duration::from_secs(10),
+                Some(&cancel),
+            )
+        });
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            result.is_err(),
+            "stalled command must be cancelled: {result:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "cancel did not stop stdout read: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oracle_cli_download_preserves_output_and_exit_status() {
+        let dir = temp_test_dir("oracle_cli_output");
+        let path = dir.join("download");
+        let mut out = std::fs::File::create(&path).unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf payload; printf warning >&2; exit 7"]);
+        let (written, status, stderr) = run_command_stdout_to_file_capped(
+            cmd,
+            &mut out,
+            std::time::Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(written, 7);
+        assert_eq!(std::fs::read(path).unwrap(), b"payload");
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(stderr, "warning");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oracle_lost_delete_response_does_not_discard_next_arrival() {
+        use std::io::Write;
+        let _g = crate::receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::receipts::ReceiptStore::reset_for_tests();
+        let dir = temp_test_dir("oracle_next_arrival");
+        let listing = br#"[{"Name":"report.txt","Size":5}]"#;
+        let first = parse_and_correlate_incoming_files(listing).unwrap();
+        let first_id = first[0].landing_id.as_deref().unwrap();
+        let old_path = cli_localapi_accept_durable_with(
+            "report.txt",
+            dir.to_str().unwrap(),
+            None,
+            Some(first_id),
+            None,
+            || Ok(listing.to_vec()),
+            |_, out| {
+                out.write_all(b"first").unwrap();
+                Ok(5)
+            },
+            |src, dst, dir| publish_file_durable_sync(src, dst, dir).map_err(|e| e.to_string()),
+            |_| Err("DELETE succeeded but its response was lost".into()),
+        )
+        .unwrap();
+        parse_and_correlate_incoming_files(b"[]").unwrap();
+        let next = parse_and_correlate_incoming_files(listing).unwrap();
+        let mut downloaded = false;
+        let new_path = cli_localapi_accept_durable_with(
+            "report.txt",
+            dir.to_str().unwrap(),
+            None,
+            next[0].landing_id.as_deref(),
+            None,
+            || Ok(listing.to_vec()),
+            |_, out| {
+                downloaded = true;
+                out.write_all(b"other").unwrap();
+                Ok(5)
+            },
+            |src, dst, dir| publish_file_durable_sync(src, dst, dir).map_err(|e| e.to_string()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(downloaded, "a replacement arrival must GET before DELETE");
+        assert_ne!(new_path, old_path);
+        assert_eq!(std::fs::read(old_path).unwrap(), b"first");
+        assert_eq!(std::fs::read(new_path).unwrap(), b"other");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
 
     // --- TD-07: run_command_with_cap ---
