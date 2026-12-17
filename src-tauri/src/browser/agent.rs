@@ -2030,10 +2030,10 @@ mod tests {
         let hash = Sha256::digest(plugin_form.as_bytes());
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            hex, "159a6514b0abc3482d80e2776c635a1b06280482760938542e7d73c86e7921d6",
+            hex, "0fa8da4af322a2f3b980c8e3c029c438f2375e124c5226b680058f61e3286b39",
             "the vendored body must match the pinned patched AGENT_PL"
         );
-        assert_eq!(plugin_form.len(), 19469);
+        assert_eq!(plugin_form.len(), 19753);
         assert_eq!(
             body.lines().next().unwrap(),
             "use strict; use warnings;",
@@ -3691,5 +3691,45 @@ mod loopback_tests {
             "provisional $UNDO_RAW must remove stage created before $UNDO assignment"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oracle_perl_provisional_changed_stage_is_disclosed() {
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-oracle-stage-{}",
+            crate::browser::transfer::new_stage_tag()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage =
+            crate::browser::transfer::stage_dir_name(&crate::browser::transfer::new_stage_tag());
+        let harness = AGENT_PL.replace(
+            "my $S = open_dir_at($D, $stage)",
+            "chmod(0500, $stage) or die $!; bail(\"post-mkdir failure\", 6); my $S = open_dir_at($D, $stage)",
+        );
+        let mut payload = format!("{}\n{}", harness.len(), harness).into_bytes();
+        for field in ["recv", dir.to_str().unwrap(), &stage, "keep"] {
+            payload.extend_from_slice(field.as_bytes());
+            payload.push(0);
+        }
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(loopback::loopback_perl())
+            .arg("-e").arg("my $n = <STDIN>; defined $n or exit 2; read(STDIN, my $c, $n) == $n or exit 2; eval $c; die $@ if $@; exit 0")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .kill_on_drop(true).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&payload).await.unwrap();
+        drop(stdin);
+        let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(7), "{stderr}");
+        assert!(
+            stderr.contains(dir.join(&stage).to_str().unwrap()),
+            "{stderr}"
+        );
+        assert!(dir.join(&stage).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

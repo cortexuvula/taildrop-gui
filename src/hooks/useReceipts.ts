@@ -373,6 +373,9 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
         const currentReceipts = receiptsRef.current;
         const failed = currentReceipts.find((r) => r.id === receiptId);
         const expectedLandingId = landingId ?? failed?.landingId;
+        if (!expectedLandingId) {
+          throw new Error("Original file arrival identity is missing; use the current inbox entry");
+        }
         const alreadySaved = currentReceipts.some(
           (r) =>
             r.status === "saved" &&
@@ -396,10 +399,6 @@ export function useReceipts({ settings, incomingBridgeRef }: UseReceiptsOptions)
                 "Original file arrival is no longer in the inbox or was superseded by a newer file",
               );
             }
-          } else if (!currentIncoming || currentIncoming.landingId !== undefined) {
-            throw new Error(
-              "Original file arrival is no longer in the inbox or was superseded by a newer file",
-            );
           }
         }
         // Use the configured save directory, not the default Downloads fallback.

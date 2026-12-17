@@ -180,6 +180,8 @@ sub drop_stage {
             } else {
                 $ok = 0;
             }
+        } elsif ($! + 0 != ENOENT) {
+            $ok = 0;
         }
     }
     if (!$ok) {
@@ -202,8 +204,13 @@ sub drop_raw_stage {
         return 0;
     }
     my @l = lstat($name);
-    return 1 unless @l;
-    return 1 unless S_ISDIR($l[2]) && $l[4] == $> && ($l[2] & 07777) == 0700;
+    return 1 if !@l && $! + 0 == ENOENT;
+    if (!@l || !S_ISDIR($l[2]) || $l[4] != $> || ($l[2] & 07777) != 0700) {
+        $CLEANUP_FAILED = 1;
+        my $loc = defined($dst_path) ? "$dst_path/$name" : $name;
+        print STDERR "staging cleanup refused after stage changed; retained stage: $loc\n";
+        return 0;
+    }
     if (!rmdir($name) && $! + 0 != ENOENT) {
         $CLEANUP_FAILED = 1;
         my $loc = defined($dst_path) ? "$dst_path/$name" : $name;

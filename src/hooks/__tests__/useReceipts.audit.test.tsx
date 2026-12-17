@@ -306,6 +306,33 @@ describe("A5 rework (terminal R3): overlapping replays must never resurrect prun
 });
 
 describe("A3: staging reconciliation on refocus", () => {
+  it("oracle: refuses an inbox retry without its original landing identity", async () => {
+    const { render, screen } = await import("@testing-library/react");
+    const { TransferHistory } = await import("../../components/TransferHistory");
+    const failed = { ...receipt(1, "legacy.txt", "failed"), recovery: { kind: "inbox" as const } };
+    const incoming = { name: "legacy.txt", size: 10 };
+    const bridgeRef = { current: {
+      peerNameFor: () => undefined,
+      incomingFor: () => incoming,
+      removeIncoming: () => {},
+      markRecentlyAccepted: () => {},
+      refreshIncoming: () => {},
+      runAccept: (_name: string, run: () => Promise<string>) => run(),
+    } };
+    const h = renderHook(() => useReceipts({ settings: settings(), incomingBridgeRef: bridgeRef }));
+    await waitFor(() => expect(listeners["transfer-receipt"]).toBeDefined());
+    act(() => listeners["transfer-receipt"]({ payload: failed }));
+    await waitFor(() => expect(h.result.current.receipts).toHaveLength(1));
+    await expect(h.result.current.retryInbox({ receiptId: failed.id, filename: failed.filename }))
+      .rejects.toThrow(/original.*identity/i);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === "accept_file")).toHaveLength(0);
+    const view = render(<TransferHistory transfers={[]} incomingFiles={[incoming]} receipts={[failed]}
+      onAcceptFile={vi.fn()} onRetryInbox={h.result.current.retryInbox} />);
+    expect(screen.queryByRole("button", { name: "Retry legacy.txt" })).toBeNull();
+    view.unmount();
+    h.unmount();
+  });
+
   it("re-scans preserved staging on window focus (fallback), not only at mount", async () => {
     const { result } = renderHook(() => useReceipts({ settings: settings() }));
 

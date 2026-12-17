@@ -389,7 +389,16 @@ async fn accept_file(
     landing_id: Option<String>,
 ) -> Result<String, String> {
     let _drain_permit = update_drain_gate().try_admit()?;
-    let dir = require_valid_save_dir(&save_dir, None).await?;
+    let dir = require_valid_save_dir(&save_dir, None)
+        .await
+        .map_err(|message| {
+            tailscale::record_inbox_receive_error(
+                &name,
+                message,
+                receive_id.as_deref(),
+                landing_id.as_deref(),
+            )
+        })?;
     tailscale::accept_incoming_file_with_ids(
         &name,
         &dir,

@@ -790,15 +790,16 @@ impl LocalSink {
                 self.armed = false;
                 if let Some(sfd) = self.sfd.take() {
                     // Identity-verified handle cleanup.
-                    let st_sfd = fstat_fd(sfd.as_raw_fd()).ok();
-                    let _ = LocalSink::remove_at(sfd.as_raw_fd(), 0);
+                    let st_orig = fstat_fd(sfd.as_raw_fd()).map_err(|e| e.to_string())?;
+                    LocalSink::remove_at(sfd.as_raw_fd(), 0).map_err(|e| e.to_string())?;
                     drop(sfd);
-                    if let (Some(st_orig), Ok(st_cur)) =
-                        (st_sfd, statat(self.dfd, self.stage_name, false))
-                    {
-                        if st_cur.st_dev != st_orig.st_dev || st_cur.st_ino != st_orig.st_ino {
-                            return Err("staging directory identity changed before removal".into());
-                        }
+                    let st_cur = match statat(self.dfd, self.stage_name, false) {
+                        Ok(st) => st,
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    if st_cur.st_dev != st_orig.st_dev || st_cur.st_ino != st_orig.st_ino {
+                        return Err("staging directory identity changed before removal".into());
                     }
                     let rc = unsafe {
                         libc::unlinkat(self.dfd, self.stage_name.as_ptr(), libc::AT_REMOVEDIR)
@@ -814,13 +815,15 @@ impl LocalSink {
                 // Pre-verification: non-recursive empty-directory removal only
                 // (never recursively deletes an unverified/swapped directory),
                 // and only if owned by euid + mode 0700.
-                let Ok(st) = statat(self.dfd, self.stage_name, false) else {
-                    return Ok(());
+                let st = match statat(self.dfd, self.stage_name, false) {
+                    Ok(st) => st,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+                    Err(e) => return Err(e.to_string()),
                 };
                 let euid = unsafe { libc::geteuid() };
                 let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
                 if !is_dir || st.st_uid != euid || (st.st_mode & 0o777) != 0o700 {
-                    return Ok(());
+                    return Err("staging directory changed before cleanup; removal refused".into());
                 }
                 let rc = unsafe {
                     libc::unlinkat(self.dfd, self.stage_name.as_ptr(), libc::AT_REMOVEDIR)
@@ -2089,6 +2092,31 @@ mod tests {
             !dst.0.join(stage_dir_name(&tag)).exists(),
             "unplaced staged entries must be cleaned on remove"
         );
+    }
+
+    #[test]
+    fn oracle_provisional_stage_with_changed_mode_is_disclosed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dst = TmpDir::new("oracle-provisional-mode");
+        let tag = crate::browser::transfer::new_stage_tag();
+        let stage = dst.0.join(stage_dir_name(&tag));
+        let changed_stage = stage.clone();
+        let err = match LocalSink::open_with_post_mkdir_hook(
+            dst.0.to_str().unwrap(),
+            &tag,
+            Box::new(RealRename),
+            Some(Box::new(move || {
+                std::fs::set_permissions(changed_stage, std::fs::Permissions::from_mode(0o500))
+                    .unwrap();
+                Err(BrowserError::other("post-mkdir failure"))
+            })),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("injected failure must abort construction"),
+        };
+        assert!(stage.exists());
+        assert_eq!(err.destination_changed, Some(true), "{err:?}");
+        assert!(err.message.contains(stage.to_str().unwrap()), "{err:?}");
     }
 
     /// Audit Bug #19: `LocalSink::open` installs a provisional RAII cleanup

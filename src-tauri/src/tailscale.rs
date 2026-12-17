@@ -1753,6 +1753,23 @@ async fn reserve_unique_file_async(
     }
 }
 
+/// Record setup failures before the platform stream pipeline owns the receive.
+pub(crate) fn record_inbox_receive_error(
+    name: &str,
+    message: String,
+    receive_id: Option<&str>,
+    landing_id: Option<&str>,
+) -> String {
+    crate::receipts::ReceiptStore::record_failed_with_landing(
+        name,
+        &message,
+        crate::receipts::ReceiptStore::classify_recovery(&message),
+        receive_id.map(str::to_string),
+        crate::receipts::ReceiptStore::resolve_arrival_id_for_failure(name, landing_id),
+    );
+    message
+}
+
 /// Audit Bug #10: record durable local publication separately from daemon inbox
 /// `DELETE` acknowledgement. When `DELETE` succeeds, consumes the arrival and
 /// records a clean `"saved"` receipt. When `DELETE` fails, retains a
@@ -3116,10 +3133,15 @@ mod platform {
 
         let dir_path = std::path::PathBuf::from(save_dir);
         tokio::fs::create_dir_all(&dir_path).await.map_err(|e| {
-            format!(
-                "Cannot create save directory '{}': {}",
-                dir_path.display(),
-                e
+            super::record_inbox_receive_error(
+                &safe_name,
+                format!(
+                    "Cannot create save directory '{}': {}",
+                    dir_path.display(),
+                    e
+                ),
+                receive_id,
+                landing_id,
             )
         })?;
 
@@ -3129,8 +3151,22 @@ mod platform {
             UnixStream::connect(SOCKET_PATH),
         )
         .await
-        .map_err(|_| "Timeout connecting to Tailscale daemon".to_string())?
-        .map_err(|e| format!("Failed to connect to Tailscale daemon: {}", e))?;
+        .map_err(|_| {
+            super::record_inbox_receive_error(
+                &safe_name,
+                "Timeout connecting to Tailscale daemon".to_string(),
+                receive_id,
+                landing_id,
+            )
+        })?
+        .map_err(|e| {
+            super::record_inbox_receive_error(
+                &safe_name,
+                format!("Failed to connect to Tailscale daemon: {}", e),
+                receive_id,
+                landing_id,
+            )
+        })?;
 
         let request = format!(
             "GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -3142,8 +3178,22 @@ mod platform {
             stream.write_all(request.as_bytes()),
         )
         .await
-        .map_err(|_| "Timeout writing GET request to Tailscale daemon".to_string())?
-        .map_err(|e| format!("Failed to write request: {}", e))?;
+        .map_err(|_| {
+            super::record_inbox_receive_error(
+                &safe_name,
+                "Timeout writing GET request to Tailscale daemon".to_string(),
+                receive_id,
+                landing_id,
+            )
+        })?
+        .map_err(|e| {
+            super::record_inbox_receive_error(
+                &safe_name,
+                format!("Failed to write request: {}", e),
+                receive_id,
+                landing_id,
+            )
+        })?;
 
         let res = super::receive_http_stream_durable_async_with_landing(
             &dir_path,
@@ -3678,10 +3728,15 @@ mod platform {
             }
             let dir_path = std::path::Path::new(&save_dir);
             std::fs::create_dir_all(dir_path).map_err(|e| {
-                format!(
-                    "Cannot create save directory '{}': {}",
-                    dir_path.display(),
-                    e
+                super::record_inbox_receive_error(
+                    safe_name,
+                    format!(
+                        "Cannot create save directory '{}': {}",
+                        dir_path.display(),
+                        e
+                    ),
+                    receive_id.as_deref(),
+                    landing_id.as_deref(),
                 )
             })?;
             let tmp_path = dir_path.join(format!(".taildrop-recv-{:016x}", super::timestamp_tag()));
@@ -3691,10 +3746,15 @@ mod platform {
                 .mode(0o600)
                 .open(&tmp_path)
                 .map_err(|e| {
-                    format!(
-                        "Failed to create temporary receive file '{}': {}",
-                        tmp_path.display(),
-                        e
+                    super::record_inbox_receive_error(
+                        safe_name,
+                        format!(
+                            "Failed to create temporary receive file '{}': {}",
+                            tmp_path.display(),
+                            e
+                        ),
+                        receive_id.as_deref(),
+                        landing_id.as_deref(),
                     )
                 })?;
 
@@ -4270,10 +4330,15 @@ mod platform {
 
         let dir_path = std::path::PathBuf::from(save_dir);
         tokio::fs::create_dir_all(&dir_path).await.map_err(|e| {
-            format!(
-                "Cannot create save directory '{}': {}",
-                dir_path.display(),
-                e
+            super::record_inbox_receive_error(
+                &safe_name,
+                format!(
+                    "Cannot create save directory '{}': {}",
+                    dir_path.display(),
+                    e
+                ),
+                receive_id,
+                landing_id,
             )
         })?;
 
@@ -4566,6 +4631,37 @@ pub async fn accept_incoming_file_with_ids(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn oracle_receive_setup_failure_records_original_landing() {
+        let _g = crate::receipts::TEST_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::receipts::ReceiptStore::reset_for_tests();
+        let dir = temp_test_dir("oracle-receive-setup");
+        let blocked = dir.join("not-a-directory");
+        std::fs::write(&blocked, b"keep").unwrap();
+        let result = platform::accept_file_with_socket_and_deadline_and_landing(
+            "/nonexistent/oracle.sock",
+            "report.txt",
+            blocked.to_str().unwrap(),
+            Some("receive-setup"),
+            Some("original-arrival"),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(result.is_err());
+        let receipts = crate::receipts::ReceiptStore::snapshot_for_tests();
+        let failed = receipts
+            .iter()
+            .find(|r| r.status == "failed")
+            .expect("setup failure needs a receipt");
+        assert_eq!(failed.landing_id.as_deref(), Some("original-arrival"));
+        assert_eq!(failed.receive_id.as_deref(), Some("receive-setup"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn oracle_cli_download_stalled_stdout_honors_deadline() {

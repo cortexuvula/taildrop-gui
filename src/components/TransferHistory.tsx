@@ -236,7 +236,7 @@ function canRetryInboxReceipt(
   receipts: TransferReceipt[],
   incomingFiles: IncomingFile[],
 ): boolean {
-  if (r.status !== "failed" || r.recovery?.kind !== "inbox") return false;
+  if (r.status !== "failed" || r.recovery?.kind !== "inbox" || !r.landingId) return false;
   const resolved = receipts.some(
     (other) =>
       other.status === "saved" &&
@@ -247,6 +247,5 @@ function canRetryInboxReceipt(
   if (resolved) return false;
   const match = incomingFiles.find((f) => f.name === r.filename);
   if (!match) return false;
-  if (r.landingId) return match.landingId === r.landingId;
-  return match.landingId === undefined;
+  return match.landingId === r.landingId;
 }
