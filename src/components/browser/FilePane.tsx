@@ -10,7 +10,7 @@
  * Windows peers remain browse + pull only until this pane's host/account
  * has proven agent capability. The server independently revalidates writes.
  */
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BrowserPeer, BrowserError } from "../../types/browser";
 import type { BrowserPane, PaneEndpoint, PaneRow } from "../../hooks/useBrowserPane";
 import { MachinePicker } from "./MachinePicker";
@@ -154,9 +154,9 @@ function FilePaneImpl({
   }, [activeCursor, totalRows, virtualized, viewportHeight]);
 
   // Keep keyboard focus inside the active pane when entering/leaving ErrorPane
-  // (unmounting .pane-list or ErrorPane otherwise drops focus to document.body).
+  // synchronously on DOM commit so focus never drops transiently to document.body.
   const prevHadError = useRef(Boolean(pane.error));
-  useEffect(() => {
+  useLayoutEffect(() => {
     const hasError = Boolean(pane.error);
     const transitioned = prevHadError.current !== hasError;
     prevHadError.current = hasError;
