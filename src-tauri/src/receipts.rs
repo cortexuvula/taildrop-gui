@@ -222,6 +222,7 @@ impl ReceiptStore {
     }
 
     /// Record a successful receive with an optional client receive correlation ID.
+    #[allow(dead_code)] // used on macOS/Linux receive paths and tests
     pub fn record_saved_with_receive_id(
         filename: &str,
         saved_path: &str,
@@ -597,6 +598,7 @@ impl ReceiptStore {
     /// Fallback string classifier for legacy/generic error strings. Uses
     /// `rfind('\'')` after the marker so paths containing apostrophes
     /// (e.g. `C:\Users\O'Brien\...`) are not truncated at the first quote.
+    #[allow(dead_code)] // used on macOS/Linux socket paths and tests
     pub fn classify_recovery(error: &str) -> Recovery {
         const MARKER: &str = "preserved for recovery in '";
         if let Some(start) = error.find(MARKER) {

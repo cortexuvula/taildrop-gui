@@ -535,6 +535,7 @@ async fn raw_recv_replace(
         match reply {
             AgentReply::Conflict(p) => conflicts.push(p),
             AgentReply::Error(p) => errors.push(p),
+            AgentReply::Cancelled => panic!("unexpected cancel reply in raw_recv"),
             AgentReply::Done => {
                 done = true;
                 break;
