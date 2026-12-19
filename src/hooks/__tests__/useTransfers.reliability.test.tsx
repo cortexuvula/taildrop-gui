@@ -402,4 +402,109 @@ describe("useTransfers Phase 1 & 2 reliability features", () => {
     });
     expect(invokeMock).not.toHaveBeenCalledWith("send_file", expect.anything());
   });
+
+  it("superseded send_file settling after cancelSend -> immediate retrySend cannot clobber the active retry", async () => {
+    const firstGate = deferred<string>();
+    const secondGate = deferred<string>();
+    const thirdGate = deferred<string>();
+    const fourthGate = deferred<string>();
+    let callNum = 0;
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "send_file") {
+        callNum += 1;
+        if (callNum === 1) return firstGate.promise;
+        if (callNum === 2) return secondGate.promise;
+        if (callNum === 3) return thirdGate.promise;
+        return fourthGate.promise;
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const settingsRef = { current: makeSettings() };
+    const onSendErrorRef = { current: vi.fn() };
+    const incomingBridgeRef = { current: null };
+
+    const { result } = renderHook(() =>
+      useTransfers({
+        settingsRef: settingsRef as never,
+        onSendErrorRef: onSendErrorRef as never,
+        incomingBridgeRef,
+      }),
+    );
+
+    // Case A: superseded run REJECTS after cancelSend -> immediate retrySend
+    let firstSend!: Promise<void>;
+    act(() => {
+      firstSend = result.current.sendFile(makePeer(), ["/tmp/race-reject.bin"]);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const idA = result.current.transfers[0].id;
+    expect(callNum).toBe(1);
+
+    // Cancel while firstGate is still pending, then immediately retry before firstGate settles.
+    let retryA!: Promise<void>;
+    await act(async () => {
+      await result.current.cancelSend(idA);
+      retryA = result.current.retrySend(idA);
+      await Promise.resolve();
+    });
+    expect(callNum).toBe(2);
+    expect(result.current.transfers.find((t) => t.id === idA)?.status).toBe("sending");
+
+    // Superseded firstGate rejects with a permanent error -> MUST NOT overwrite retryA or fire onSendError!
+    await act(async () => {
+      firstGate.reject(new Error("permission denied"));
+      await firstSend;
+      await Promise.resolve();
+    });
+    expect(result.current.transfers.find((t) => t.id === idA)?.status).toBe("sending");
+    expect(result.current.transfers.find((t) => t.id === idA)?.error).toBeUndefined();
+    expect(onSendErrorRef.current).not.toHaveBeenCalled();
+
+    // Retry A resolves cleanly.
+    await act(async () => {
+      secondGate.resolve("ok");
+      await retryA;
+    });
+    expect(result.current.transfers.find((t) => t.id === idA)?.status).toBe("success");
+
+    // Case B: superseded run RESOLVES after cancelSend -> immediate retrySend
+    let thirdSend!: Promise<void>;
+    act(() => {
+      thirdSend = result.current.sendFile(makePeer(), ["/tmp/race-resolve.bin"]);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const idB = result.current.transfers[0].id;
+    expect(callNum).toBe(3);
+
+    let retryB!: Promise<void>;
+    await act(async () => {
+      await result.current.cancelSend(idB);
+      retryB = result.current.retrySend(idB);
+      await Promise.resolve();
+    });
+    expect(callNum).toBe(4);
+    expect(result.current.transfers.find((t) => t.id === idB)?.status).toBe("sending");
+
+    // Superseded thirdGate resolves -> MUST NOT prematurely mark retryB as success!
+    await act(async () => {
+      thirdGate.resolve("stale ok");
+      await thirdSend;
+      await Promise.resolve();
+    });
+    expect(result.current.transfers.find((t) => t.id === idB)?.status).toBe("sending");
+
+    // Only when fourthGate resolves does retryB settle to success.
+    await act(async () => {
+      fourthGate.resolve("fresh ok");
+      await retryB;
+    });
+    expect(result.current.transfers.find((t) => t.id === idB)?.status).toBe("success");
+    expect(onSendErrorRef.current).not.toHaveBeenCalled();
+  });
 });

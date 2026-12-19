@@ -214,17 +214,18 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
   // Lifecycle guard: send/accept callbacks settle asynchronously and must not
   // touch state after unmount.
   const mountedRef = useRef(true);
-  const sendQueueRef = useRef<Array<{ id: string; run: () => Promise<void>; finish: () => void }>>([]);
+  const sendQueueRef = useRef<Array<{ id: string; token: number; run: () => Promise<void>; finish: () => void }>>([]);
   const activeSendsRef = useRef(0);
   const cancelledSendsRef = useRef(new Set<string>());
-  const retryWaitCancelsRef = useRef(new Map<string, () => void>());
+  const runTokenRef = useRef(new Map<string, number>());
+  const retryWaitCancelsRef = useRef(new Map<string, { token: number; wake: () => void }>());
   const realProgressIdsRef = useRef(new Set<string>());
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      for (const wake of retryWaitCancelsRef.current.values()) wake();
+      for (const entry of retryWaitCancelsRef.current.values()) entry.wake();
       retryWaitCancelsRef.current.clear();
       for (const queued of sendQueueRef.current.splice(0)) queued.finish();
     };
@@ -245,6 +246,12 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
     const unlistenSendProgress = listen<unknown>("send-progress", (event) => {
       const parsed = sanitizeSendProgress(event.payload);
       if (!parsed) return;
+      if (
+        cancelledSendsRef.current.has(parsed.transferId) ||
+        retryWaitCancelsRef.current.has(parsed.transferId)
+      ) {
+        return;
+      }
       realProgressIdsRef.current.add(parsed.transferId);
       setTransfers((prev) =>
         prev.map((t) =>
@@ -268,6 +275,12 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
           typeof payload.transferId !== "string" ||
           typeof payload.progress !== "number" ||
           !Number.isFinite(payload.progress)
+        ) {
+          return;
+        }
+        if (
+          cancelledSendsRef.current.has(payload.transferId) ||
+          retryWaitCancelsRef.current.has(payload.transferId)
         ) {
           return;
         }
@@ -301,15 +314,17 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
     }
   }, []);
 
-  const waitForRetry = useCallback((transferId: string, delayMs: number): Promise<void> => {
+  const waitForRetry = useCallback((transferId: string, token: number, delayMs: number): Promise<void> => {
     return new Promise<void>((resolve) => {
-      const finish = () => {
+      const wake = () => {
         clearTimeout(timer);
-        retryWaitCancelsRef.current.delete(transferId);
+        if (retryWaitCancelsRef.current.get(transferId)?.token === token) {
+          retryWaitCancelsRef.current.delete(transferId);
+        }
         resolve();
       };
-      const timer = setTimeout(finish, delayMs);
-      retryWaitCancelsRef.current.set(transferId, finish);
+      const timer = setTimeout(wake, delayMs);
+      retryWaitCancelsRef.current.set(transferId, { token, wake });
     });
   }, []);
 
@@ -319,14 +334,19 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
       filePath,
       peerId,
       peerMachineName,
+      token,
     }: {
       record: TransferRecord;
       filePath: string;
       peerId: string;
       peerMachineName: string;
+      token: number;
     }) => {
+      const isSuperseded = () =>
+        !mountedRef.current || runTokenRef.current.get(record.id) !== token;
+
       for (let attempt = 1; attempt <= MAX_SEND_ATTEMPTS; attempt++) {
-        if (!mountedRef.current) return;
+        if (isSuperseded()) return;
         if (cancelledSendsRef.current.has(record.id)) {
           realProgressIdsRef.current.delete(record.id);
           setTransfers((prev) =>
@@ -358,7 +378,7 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
             peerName: peerMachineName,
             filePath,
           });
-          if (!mountedRef.current) return;
+          if (isSuperseded()) return;
           realProgressIdsRef.current.delete(record.id);
           if (cancelledSendsRef.current.has(record.id)) {
             setTransfers((prev) =>
@@ -382,7 +402,7 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
           );
           return;
         } catch (e) {
-          if (!mountedRef.current) return;
+          if (isSuperseded()) return;
           if (cancelledSendsRef.current.has(record.id)) {
             realProgressIdsRef.current.delete(record.id);
             setTransfers((prev) =>
@@ -422,7 +442,8 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
                   : entry,
               ),
             );
-            await waitForRetry(record.id, delayMs);
+            await waitForRetry(record.id, token, delayMs);
+            if (isSuperseded()) return;
             continue;
           }
           realProgressIdsRef.current.delete(record.id);
@@ -457,6 +478,8 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
       const records = filePaths.map((filePath) => {
         const filename = filePath.split(/[\\/]/).pop() || "file";
         const id = newId();
+        const token = (runTokenRef.current.get(id) ?? 0) + 1;
+        runTokenRef.current.set(id, token);
         return {
           record: {
             id,
@@ -472,6 +495,7 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
           filePath,
           peerId: peer.id,
           peerMachineName: peer.machine_name,
+          token,
         };
       });
       setTransfers((prev) =>
@@ -483,6 +507,7 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
           new Promise<void>((finish) => {
             sendQueueRef.current.push({
               id: entry.record.id,
+              token: entry.token,
               run: () => executeSend(entry),
               finish,
             });
@@ -508,6 +533,8 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
       ) {
         return;
       }
+      const token = (runTokenRef.current.get(id) ?? 0) + 1;
+      runTokenRef.current.set(id, token);
       cancelledSendsRef.current.delete(id);
       realProgressIdsRef.current.delete(id);
       const retryRecord: TransferRecord = {
@@ -528,12 +555,14 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
       const completion = new Promise<void>((finish) => {
         sendQueueRef.current.push({
           id: retryRecord.id,
+          token,
           run: () =>
             executeSend({
               record: retryRecord,
               filePath: existing.filePath!,
               peerId: existing.peerId!,
               peerMachineName: existing.peerMachineName ?? existing.peerName,
+              token,
             }),
           finish,
         });
@@ -558,7 +587,7 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
       }
 
       // Abort any pending automatic-retry backoff timer immediately.
-      retryWaitCancelsRef.current.get(id)?.();
+      retryWaitCancelsRef.current.get(id)?.wake();
 
       const existing = transfersRef.current.find((t) => t.id === id);
       if (existing && isActive(existing)) {
