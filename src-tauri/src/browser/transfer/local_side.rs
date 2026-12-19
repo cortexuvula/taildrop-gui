@@ -694,6 +694,11 @@ fn stat_mtime_pair(st: &libc::stat) -> (i64, i64) {
     (st.st_mtime as i64, st.st_mtime_nsec as i64)
 }
 
+#[allow(clippy::unnecessary_cast)]
+fn stat_mode_u32(mode: libc::mode_t) -> u32 {
+    mode as u32
+}
+
 /// Boxed return: recursive async walk (E0733) + provably Send for the
 /// spawned copy task.
 #[allow(clippy::too_many_arguments)]
@@ -814,7 +819,7 @@ fn walk_at<'a>(
                 }
                 Err(err) => return Err(err),
             };
-            sink.dir_begin(rel, st.st_mode as u32 & 0o7777, st.st_mtime as i64)
+            sink.dir_begin(rel, stat_mode_u32(st.st_mode) & 0o7777, st.st_mtime as i64)
                 .await?;
             for entry in entries {
                 let text = match &entry.text {
@@ -897,7 +902,7 @@ fn walk_at<'a>(
             let orig_mtime_pair = stat_mtime_pair(&fst);
             let meta = FileMeta {
                 size: orig_size,
-                mode: u32::from(fst.st_mode) & 0o7777,
+                mode: stat_mode_u32(fst.st_mode) & 0o7777,
                 mtime: orig_mtime_pair.0,
             };
 
