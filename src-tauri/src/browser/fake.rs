@@ -40,13 +40,16 @@ use russh::keys::{decode_secret_key, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, SshId};
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
+    Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status,
+    StatusCode, Version,
 };
+use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use crate::browser::session::{sniff_banner, ConnectParams, RusshTransport};
+use crate::browser::session::{connect_with_banner_snoop, ConnectParams, RusshTransport};
 use crate::browser::trust::TrustStore;
+use crate::browser::ServerFlavor;
 
 // ---------------------------------------------------------------------------
 // Test-only key material. Generated specifically for this fixture with
@@ -172,6 +175,22 @@ pub struct FakeConfig {
     /// Bug #9: optional SSH_MSG_USERAUTH_BANNER sent before auth finishes
     /// (exercises Tailscale SSH check-mode URL & policy refusal overrides).
     pub auth_banner: Option<String>,
+    /// Advertise and serve `statvfs@openssh.com` (returning `statvfs_avail_bytes`
+    /// or a default 1 GiB free if `None`).
+    pub advertise_statvfs: bool,
+    pub statvfs_avail_bytes: Option<u64>,
+    /// Advertise and serve SFTP `check-file` (`sha256`).
+    pub advertise_check_file: bool,
+    /// When true alongside `advertise_check_file`, reject `check-file-name`
+    /// with `OpUnsupported` so the client exercises the `check-file-handle` fallback.
+    pub check_file_handle_only: bool,
+    /// Advertise and serve `limits@openssh.com`: `(max_packet_len, max_read_len, max_write_len)`.
+    pub advertise_limits: Option<(u64, u64, u64)>,
+    /// Cap every `SSH_FXP_READ` reply to at most this many bytes (exercises
+    /// short-read handling in the pipelined `RusshReader`).
+    pub max_read_reply_bytes: Option<usize>,
+    /// Instrumentation: total TCP connections accepted by this fake server.
+    pub tcp_connections: Arc<AtomicU64>,
 }
 
 impl FakeConfig {
@@ -202,6 +221,13 @@ impl FakeConfig {
             infinite_dup_readdir: false,
             dup_readdir_count: 0,
             auth_banner: None,
+            advertise_statvfs: false,
+            statvfs_avail_bytes: None,
+            advertise_check_file: false,
+            check_file_handle_only: false,
+            advertise_limits: None,
+            max_read_reply_bytes: None,
+            tcp_connections: Arc::new(AtomicU64::new(0)),
         }
     }
     /// macOS/Windows OpenSSH-like defaults (M0: refused replacing renames).
@@ -231,6 +257,13 @@ impl FakeConfig {
             infinite_dup_readdir: false,
             dup_readdir_count: 0,
             auth_banner: None,
+            advertise_statvfs: false,
+            statvfs_avail_bytes: None,
+            advertise_check_file: false,
+            check_file_handle_only: false,
+            advertise_limits: None,
+            max_read_reply_bytes: None,
+            tcp_connections: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -316,8 +349,8 @@ impl FakeServer {
     }
 
     /// Fallible connect for refusal-path tests (host-key change, cross-check
-    /// mismatch, auth failure). Sniffs the banner, then runs the production
-    /// `session::connect` end to end.
+    /// mismatch, auth failure). Uses the production single-TCP banner-snoop
+    /// `connect_with_banner_snoop` path end to end.
     pub async fn try_connect(
         &self,
         trust_dir: &Path,
@@ -325,19 +358,40 @@ impl FakeServer {
         key_files: &[PathBuf],
         tailscale_host_keys: Vec<String>,
     ) -> Result<RusshTransport, crate::browser::BrowserError> {
-        let (flavor, _banner) = sniff_banner("127.0.0.1", self.addr.port())
-            .await
-            .expect("fake server banner");
         let params = ConnectParams {
             host: "127.0.0.1".to_string(),
+            dial_host: None,
             port: self.addr.port(),
             user: user.to_string(),
-            flavor,
+            flavor: ServerFlavor::Openssh, // determined by single-TCP banner snoop
             trust: Arc::new(TrustStore::new(trust_dir)),
             tailscale_host_keys,
             key_files: key_files.to_vec(),
         };
-        crate::browser::session::connect(params).await
+        connect_with_banner_snoop(params).await
+    }
+
+    /// Connect while pinning `TrustStore` under `host` (e.g. peer DNS name)
+    /// and dialing `dial_host` (e.g. Tailscale IP / loopback).
+    pub async fn try_connect_with_host_and_dial(
+        &self,
+        host: &str,
+        dial_host: Option<&str>,
+        trust_dir: &Path,
+        user: &str,
+        key_files: &[PathBuf],
+    ) -> Result<RusshTransport, crate::browser::BrowserError> {
+        let params = ConnectParams {
+            host: host.to_string(),
+            dial_host: dial_host.map(str::to_string),
+            port: self.addr.port(),
+            user: user.to_string(),
+            flavor: ServerFlavor::Openssh,
+            trust: Arc::new(TrustStore::new(trust_dir)),
+            tailscale_host_keys: Vec::new(),
+            key_files: key_files.to_vec(),
+        };
+        connect_with_banner_snoop(params).await
     }
 }
 
@@ -390,6 +444,7 @@ struct FakeFactory(Arc<FakeConfig>);
 impl russh::server::Server for FakeFactory {
     type Handler = FakeSession;
     fn new_client(&mut self, _: Option<SocketAddr>) -> FakeSession {
+        self.0.tcp_connections.fetch_add(1, Ordering::SeqCst);
         FakeSession {
             cfg: self.0.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
@@ -716,6 +771,15 @@ impl russh_sftp::server::Handler for SftpHandler {
         if self.cfg.advertise_posix_rename {
             extensions.insert("posix-rename@openssh.com".to_string(), "1".to_string());
         }
+        if self.cfg.advertise_statvfs {
+            extensions.insert("statvfs@openssh.com".to_string(), "2".to_string());
+        }
+        if self.cfg.advertise_check_file {
+            extensions.insert("check-file".to_string(), "md5,sha1,sha256".to_string());
+        }
+        if self.cfg.advertise_limits.is_some() {
+            extensions.insert("limits@openssh.com".to_string(), "1".to_string());
+        }
         // A name russh-sftp's high-level client drops — proves the RAW
         // VERSION capture in session.rs keeps unknown extensions (M0).
         extensions.insert("fake-vendor@taildrop.test".to_string(), "7".to_string());
@@ -794,7 +858,10 @@ impl russh_sftp::server::Handler for SftpHandler {
         if offset >= size {
             return Err(StatusCode::Eof);
         }
-        let want = std::cmp::min(len as u64, size - offset) as usize;
+        let mut want = std::cmp::min(len as u64, size - offset) as usize;
+        if let Some(cap) = self.cfg.max_read_reply_bytes {
+            want = want.min(cap);
+        }
         let mut buf = vec![0u8; want];
         let n = pread(&f, &mut buf, offset).map_err(map_io)?;
         buf.truncate(n);
@@ -1190,6 +1257,82 @@ impl russh_sftp::server::Handler for SftpHandler {
                 // rename on OpenSSH flavors.
                 std::fs::rename(self.resolve(&old), self.resolve(&new)).map_err(map_io)?;
                 Ok(Packet::Status(ok(id)))
+            }
+            "limits@openssh.com" => {
+                let Some((max_packet_len, max_read_len, max_write_len)) = self.cfg.advertise_limits
+                else {
+                    return Err(StatusCode::OpUnsupported);
+                };
+                let mut out = Vec::with_capacity(32);
+                out.extend_from_slice(&max_packet_len.to_be_bytes());
+                out.extend_from_slice(&max_read_len.to_be_bytes());
+                out.extend_from_slice(&max_write_len.to_be_bytes());
+                out.extend_from_slice(&0u64.to_be_bytes()); // max_open_handles (0 = unspecified)
+                Ok(Packet::ExtendedReply(ExtendedReply { id, data: out }))
+            }
+            "statvfs@openssh.com" => {
+                if !self.cfg.advertise_statvfs {
+                    return Err(StatusCode::OpUnsupported);
+                }
+                let (_path, _) = ext_string(&data).ok_or(StatusCode::BadMessage)?;
+                let avail_bytes = self.cfg.statvfs_avail_bytes.unwrap_or(1024 * 1024 * 1024);
+                let frsize: u64 = 4096;
+                let bavail = avail_bytes / frsize;
+                let mut out = Vec::with_capacity(88);
+                for v in [
+                    frsize,     // block_size
+                    frsize,     // fragment_size
+                    bavail * 2, // blocks
+                    bavail,     // blocks_free
+                    bavail,     // blocks_avail
+                    1_000_000,  // inodes
+                    500_000,    // inodes_free
+                    500_000,    // inodes_avail
+                    1,          // fs_id
+                    0,          // flags
+                    255,        // name_max
+                ] {
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+                Ok(Packet::ExtendedReply(ExtendedReply { id, data: out }))
+            }
+            "check-file-name" => {
+                if !self.cfg.advertise_check_file || self.cfg.check_file_handle_only {
+                    return Err(StatusCode::OpUnsupported);
+                }
+                let (filename, rest) = ext_string(&data).ok_or(StatusCode::BadMessage)?;
+                let (algs, _) = ext_string(rest).ok_or(StatusCode::BadMessage)?;
+                if !algs.to_lowercase().contains("sha256") {
+                    return Err(StatusCode::OpUnsupported);
+                }
+                let bytes = std::fs::read(self.resolve(&filename)).map_err(map_io)?;
+                let digest = Sha256::digest(&bytes);
+                let mut out = Vec::with_capacity(4 + 6 + 32);
+                out.extend_from_slice(&6u32.to_be_bytes());
+                out.extend_from_slice(b"sha256");
+                out.extend_from_slice(&digest);
+                Ok(Packet::ExtendedReply(ExtendedReply { id, data: out }))
+            }
+            "check-file-handle" => {
+                if !self.cfg.advertise_check_file {
+                    return Err(StatusCode::OpUnsupported);
+                }
+                let (handle, rest) = ext_string(&data).ok_or(StatusCode::BadMessage)?;
+                let (algs, _) = ext_string(rest).ok_or(StatusCode::BadMessage)?;
+                if !algs.to_lowercase().contains("sha256") {
+                    return Err(StatusCode::OpUnsupported);
+                }
+                let path = match self.handles.get(&handle) {
+                    Some(HEntry::File(p)) => p.clone(),
+                    _ => return Err(StatusCode::Failure),
+                };
+                let bytes = std::fs::read(&path).map_err(map_io)?;
+                let digest = Sha256::digest(&bytes);
+                let mut out = Vec::with_capacity(4 + 6 + 32);
+                out.extend_from_slice(&6u32.to_be_bytes());
+                out.extend_from_slice(b"sha256");
+                out.extend_from_slice(&digest);
+                Ok(Packet::ExtendedReply(ExtendedReply { id, data: out }))
             }
             _ => Err(StatusCode::OpUnsupported),
         }
@@ -4801,6 +4944,339 @@ mod tests {
         );
 
         Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust);
+    }
+
+    // ---- Phase 1 & Phase 2 reliability & pipelining integration tests ----
+
+    #[tokio::test]
+    async fn single_tcp_banner_snoop_eliminates_throwaway_probe_socket() {
+        // Tailscale SSH flavor
+        let cfg_ts = FakeConfig::tailscale(temp_root("p2-single-tcp-ts"));
+        let ts_conns = Arc::clone(&cfg_ts.tcp_connections);
+        let srv_ts = FakeServer::start(cfg_ts).await;
+        let trust_ts = temp_root("p2-single-tcp-ts-trust");
+        let t_ts = srv_ts.connect(&trust_ts).await;
+        assert_eq!(t_ts.flavor(), ServerFlavor::TailscaleSsh);
+        assert_eq!(
+            ts_conns.load(Ordering::SeqCst),
+            1,
+            "banner snoop + SSH handshake must use exactly 1 TCP connection (no [preauth] probe)"
+        );
+        Box::new(t_ts).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust_ts);
+
+        // OpenSSH flavor (explicit temp key for keyless CI runners)
+        let cfg_os = FakeConfig::openssh(temp_root("p2-single-tcp-os"));
+        let os_conns = Arc::clone(&cfg_os.tcp_connections);
+        let srv_os = FakeServer::start(cfg_os).await;
+        let trust_os = temp_root("p2-single-tcp-os-trust");
+        let (key, _guard) = write_temp_key("p2-single-tcp-os");
+        let t_os = srv_os.connect_as(&trust_os, "fakeuser", &[key]).await;
+        assert_eq!(t_os.flavor(), ServerFlavor::Openssh);
+        assert_eq!(
+            os_conns.load(Ordering::SeqCst),
+            1,
+            "OpenSSH connect must also use exactly 1 TCP connection"
+        );
+        Box::new(t_os).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust_os);
+    }
+
+    #[tokio::test]
+    async fn dial_ip_uses_direct_addr_while_keying_trust_store_by_peer_name() {
+        let srv = FakeServer::start(FakeConfig::openssh(temp_root("p2-dial-ip"))).await;
+        let trust = temp_root("p2-dial-ip-trust");
+        let (key, _guard) = write_temp_key("p2-dial-ip");
+
+        // Dial 127.0.0.1 while canonical peer host is a MagicDNS name.
+        let t = srv
+            .try_connect_with_host_and_dial(
+                "studio.tailnet.ts.net",
+                Some("127.0.0.1"),
+                &trust,
+                "fakeuser",
+                std::slice::from_ref(&key),
+            )
+            .await
+            .expect("connect via dial_host succeeds");
+        assert_eq!(t.realpath(".").await.unwrap(), "/");
+        Box::new(t).close().await.unwrap();
+
+        // Trust pin must be stored under the peer DNS name, NOT the dialed IP.
+        let store = TrustStore::new(&trust);
+        let pins = store.all_pins().expect("list pins");
+        assert!(
+            pins.iter()
+                .any(|(_, host, _)| host == "studio.tailnet.ts.net"),
+            "TrustStore must pin canonical peer name: {pins:?}"
+        );
+        assert!(
+            !pins.iter().any(|(_, host, _)| host == "127.0.0.1"),
+            "TrustStore must not pin dialed IP when canonical host is DNS name: {pins:?}"
+        );
+
+        // Fallback test: unreachable dial_host falls back cleanly to `host`.
+        let trust_fb = temp_root("p2-dial-fb-trust");
+        let t_fb = srv
+            .try_connect_with_host_and_dial(
+                "127.0.0.1",
+                Some("nonexistent.invalid"),
+                &trust_fb,
+                "fakeuser",
+                &[key],
+            )
+            .await
+            .expect("unreachable dial_host must fall back to host");
+        assert_eq!(t_fb.realpath(".").await.unwrap(), "/");
+        Box::new(t_fb).close().await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&trust);
+        let _ = std::fs::remove_dir_all(&trust_fb);
+    }
+
+    #[tokio::test]
+    async fn sliding_window_pipelining_preserves_exact_data_with_short_reads_and_limits() {
+        // Deterministic 1.5 MiB pattern (non-repeating across chunk boundaries).
+        let total_len = 1_536 * 1024 + 317;
+        let expected: Vec<u8> = (0..total_len)
+            .map(|i| ((i * 31 + (i >> 8) * 17 + (i >> 16) * 7) & 0xFF) as u8)
+            .collect();
+
+        // Case 1: standard server (full 64 KiB read chunks, 32 KiB write chunks)
+        let srv1 = FakeServer::start(FakeConfig::openssh(temp_root("p2-pipe-std"))).await;
+        let trust1 = temp_root("p2-pipe-std-trust");
+        let (key1, _g1) = write_temp_key("p2-pipe-std");
+        let t1 = srv1.connect_as(&trust1, "fakeuser", &[key1]).await;
+        write_remote_file(&t1, "/big.bin", &expected).await;
+
+        let mut rd1 = t1.open_read("/big.bin").await.unwrap();
+        let mut got1 = Vec::with_capacity(total_len);
+        // Intentionally odd buffer size (37 KiB) to exercise ready-buffer slicing.
+        let mut buf = vec![0u8; 37 * 1024 + 13];
+        loop {
+            let n = rd1.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got1.extend_from_slice(&buf[..n]);
+        }
+        rd1.close().await.unwrap();
+        assert_eq!(got1.len(), expected.len());
+        assert_eq!(
+            got1, expected,
+            "pipelined read/write must match byte-for-byte"
+        );
+        Box::new(t1).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust1);
+
+        // Case 2: limits@openssh.com + awkward non-aligned short reads (13,000 bytes)
+        let mut cfg2 = FakeConfig::openssh(temp_root("p2-pipe-short"));
+        cfg2.advertise_limits = Some((65536, 24576, 20480));
+        cfg2.max_read_reply_bytes = Some(13_000);
+        let srv2 = FakeServer::start(cfg2).await;
+        let trust2 = temp_root("p2-pipe-short-trust");
+        let (key2, _g2) = write_temp_key("p2-pipe-short");
+        let t2 = srv2.connect_as(&trust2, "fakeuser", &[key2]).await;
+        write_remote_file(&t2, "/short.bin", &expected).await;
+
+        let mut rd2 = t2.open_read("/short.bin").await.unwrap();
+        let mut got2 = Vec::with_capacity(total_len);
+        let mut buf2 = vec![0u8; 64 * 1024];
+        loop {
+            let n = rd2.read(&mut buf2).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got2.extend_from_slice(&buf2[..n]);
+        }
+        rd2.close().await.unwrap();
+        assert_eq!(got2.len(), expected.len());
+        assert_eq!(
+            got2, expected,
+            "short-read adaptation + limits@openssh.com must preserve exact byte fidelity"
+        );
+        Box::new(t2).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust2);
+    }
+
+    #[tokio::test]
+    async fn open_read_at_and_open_write_resume_round_trip() {
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("p2-resume"))).await;
+        let trust = temp_root("p2-resume-trust");
+        let t = srv.connect(&trust).await;
+
+        let full: Vec<u8> = (0..(250 * 1024 + 99))
+            .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+            .collect();
+        let split = 100 * 1024 + 17;
+
+        // 1. Write first prefix exclusively.
+        let mut w1 = t.create_exclusive("/staged.part", 0o644).await.unwrap();
+        w1.write_all(&full[..split]).await.unwrap();
+        w1.flush().await.unwrap();
+        w1.close().await.unwrap();
+
+        // 2. Resume at `split` without O_EXCL or O_TRUNC.
+        let mut w2 = t
+            .open_write_resume("/staged.part", split as u64)
+            .await
+            .unwrap();
+        w2.write_all(&full[split..]).await.unwrap();
+        w2.flush().await.unwrap();
+        w2.close().await.unwrap();
+
+        assert_eq!(
+            std::fs::read(srv.root.join("staged.part")).unwrap(),
+            full,
+            "resumed write must preserve prefix and append exact tail"
+        );
+
+        // 3. open_read_at from mid-file offset.
+        let offset = 123_456usize;
+        let mut rd = t.open_read_at("/staged.part", offset as u64).await.unwrap();
+        let mut tail = Vec::new();
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let n = rd.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..n]);
+        }
+        rd.close().await.unwrap();
+        assert_eq!(tail, &full[offset..]);
+
+        // 4. open_read_at past EOF returns 0 immediately.
+        let mut rd_eof = t
+            .open_read_at("/staged.part", full.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(rd_eof.read(&mut buf).await.unwrap(), 0);
+        rd_eof.close().await.unwrap();
+
+        // 5. open_write_resume on a missing file fails with Notfound (never creates).
+        let err = t
+            .open_write_resume("/does-not-exist.part", 0)
+            .await
+            .err()
+            .expect("open_write_resume must not silently create a missing file");
+        assert_eq!(err.kind, ErrorKind::Notfound, "{err:?}");
+
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust);
+    }
+
+    #[tokio::test]
+    async fn statvfs_avail_and_check_file_sha256_extensions() {
+        // 1. Unsupported extensions return Ok(None).
+        let srv_plain = FakeServer::start(FakeConfig::tailscale(temp_root("p2-ext-plain"))).await;
+        std::fs::write(srv_plain.root.join("a.bin"), b"hello world").unwrap();
+        let trust_plain = temp_root("p2-ext-plain-trust");
+        let t_plain = srv_plain.connect(&trust_plain).await;
+        assert_eq!(t_plain.statvfs_avail("/").await.unwrap(), None);
+        assert_eq!(t_plain.check_file_sha256("/a.bin").await.unwrap(), None);
+        Box::new(t_plain).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust_plain);
+
+        // 2. Advertised statvfs@openssh.com + check-file-name.
+        let mut cfg = FakeConfig::openssh(temp_root("p2-ext-full"));
+        cfg.advertise_statvfs = true;
+        cfg.statvfs_avail_bytes = Some(4096 * 123_456);
+        cfg.advertise_check_file = true;
+        let srv = FakeServer::start(cfg).await;
+        let data = b"taildrop-100x-reliability-payload";
+        std::fs::write(srv.root.join("payload.bin"), data).unwrap();
+        let expected_hex = {
+            let digest = Sha256::digest(data);
+            let mut s = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        };
+
+        let trust = temp_root("p2-ext-full-trust");
+        let (key, _g) = write_temp_key("p2-ext-full");
+        let t = srv.connect_as(&trust, "fakeuser", &[key]).await;
+        assert_eq!(t.statvfs_avail("/").await.unwrap(), Some(4096 * 123_456));
+        assert_eq!(
+            t.check_file_sha256("/payload.bin")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(expected_hex.as_str())
+        );
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust);
+
+        // 3. Fallback to check-file-handle when check-file-name returns OpUnsupported.
+        let mut cfg_h = FakeConfig::tailscale(temp_root("p2-ext-handle"));
+        cfg_h.advertise_check_file = true;
+        cfg_h.check_file_handle_only = true;
+        let srv_h = FakeServer::start(cfg_h).await;
+        std::fs::write(srv_h.root.join("payload.bin"), data).unwrap();
+        let trust_h = temp_root("p2-ext-handle-trust");
+        let t_h = srv_h.connect(&trust_h).await;
+        assert_eq!(
+            t_h.check_file_sha256("/payload.bin")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(expected_hex.as_str())
+        );
+        Box::new(t_h).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&trust_h);
+    }
+
+    #[tokio::test]
+    async fn session_pool_caches_healthy_and_evicts_dead_transport() {
+        use crate::browser::session::SessionPool;
+
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("p2-pool"))).await;
+        let trust = temp_root("p2-pool-trust");
+        let pool = SessionPool::with_probe_timeout(Duration::from_secs(2));
+        assert!(pool.is_empty());
+
+        // First call opens and caches a live transport.
+        let t1 = pool
+            .get_or_connect("peer-a", "alice", || async {
+                srv.try_connect(&trust, "alice", &[], Vec::new()).await
+            })
+            .await
+            .expect("initial pooled connect");
+        assert_eq!(pool.len(), 1);
+
+        // Second lookup passes liveness probe and returns the exact cached Arc.
+        let t1_again = pool
+            .get("peer-a", "alice")
+            .await
+            .expect("healthy cached transport");
+        assert!(Arc::ptr_eq(&t1, &t1_again));
+
+        // Kill the cached transport -> pool detects dead session & auto-evicts.
+        t1.disconnect().await;
+        assert!(
+            pool.get("peer-a", "alice").await.is_none(),
+            "dead transport must fail liveness probe and be evicted"
+        );
+        assert!(pool.is_empty(), "evicted dead entry must leave pool empty");
+
+        // Next get_or_connect seamlessly replaces it with a fresh healthy session.
+        let t2 = pool
+            .get_or_connect("peer-a", "alice", || async {
+                srv.try_connect(&trust, "alice", &[], Vec::new()).await
+            })
+            .await
+            .expect("reconnected pooled session");
+        assert!(!Arc::ptr_eq(&t1, &t2));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(t2.realpath(".").await.unwrap(), "/");
+
+        t2.disconnect().await;
+        pool.clear();
+        assert!(pool.is_empty());
         let _ = std::fs::remove_dir_all(&trust);
     }
 }

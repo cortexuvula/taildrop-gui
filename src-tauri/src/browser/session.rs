@@ -12,10 +12,12 @@
 //! into, with the exact non-interactive ssh options recorded in m0-report
 //! §7 if it is ever needed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,9 +27,10 @@ use russh::keys::{self, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{client, ChannelMsg, Disconnect};
 use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::RawSftpSession;
-use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, Packet, StatusCode};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch, Notify};
 
 use crate::browser::transport::{
     classify_message, RemoteNode, RemoteReader, RemoteWriter, SftpTransport,
@@ -57,13 +60,31 @@ const SFTP_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const EXEC_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Process deadline for `ssh -G` config lookup (Finding #27).
 const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded `fsync@openssh.com` timeout on close (slow HDD/NAS flush tolerance).
+const FSYNC_TIMEOUT_SECS: u64 = 180;
+const FSYNC_TIMEOUT: Duration = Duration::from_secs(FSYNC_TIMEOUT_SECS);
+/// Bounded SSH disconnect teardown timeout so dead peers never stall close.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default liveness probe timeout for pooled sessions.
+const SESSION_POOL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// SSH channel receive window size (8 MiB) to sustain pipelined WAN/DERP transfers.
+const SFTP_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
+/// Maximum single SSH packet payload size (safe russh upper bound).
+const SFTP_MAX_PACKET_SIZE: u32 = 65535;
+/// Soft backpressure threshold for queued exec stdout bytes before pausing
+/// the background channel pump (well above russh's 100-packet buffer so
+/// concurrent stdin writes + stdout/stderr replies never deadlock).
+const EXEC_STDOUT_BACKPRESSURE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Everything needed to open one transport. One connection per session —
-/// no multiplexing, so the Windows sshd shared-session stall class cannot
-/// occur (report §6.6.1).
+/// Everything needed to open one transport.
 #[derive(Clone)]
 pub struct ConnectParams {
+    /// Canonical peer host / DNS name (also the `TrustStore` key).
     pub host: String,
+    /// Optional direct dial address (e.g. Tailscale IP `100.x.y.z`). When set,
+    /// tried first with automatic fallback to `host` while `TrustStore` remains
+    /// keyed by `host`.
+    pub dial_host: Option<String>,
     pub port: u16,
     pub user: String,
     pub flavor: ServerFlavor,
@@ -80,28 +101,243 @@ pub struct ConnectParams {
     pub key_files: Vec<PathBuf>,
 }
 
-/// Read the server's SSH identification string over a bare TCP connection
-/// and classify the flavor. M0: capability hints cannot classify the
-/// serving endpoint (this Mac advertises cap/ssh but serves OpenSSH), and
-/// the trust store is per flavor — so the banner decides which pin file
-/// applies. The sniff connection is discarded; russh then makes its own
-/// connection, where the pinned host key (not the banner) is the trust
-/// anchor. The residual sniff-vs-connect window is inside one tailnet hop
-/// to the same pinned IP/name.
-/// Parse an SSH identification banner from `rd`, skipping RFC 4253 §4.2
-/// preliminary informational lines until a valid `SSH-` line appears
-/// (Finding #35), bounded by one overall deadline, line count, line length,
-/// and total byte cap.
-pub(crate) async fn read_ssh_banner<R: tokio::io::AsyncRead + Unpin>(
+/// Build the production russh client configuration:
+/// - `inactivity_timeout: None` (russh 0.65.2 does not reset inactivity_timer
+///   on outbound keepalives; keepalive_interval + keepalive_max govern liveness)
+/// - `keepalive_interval: Some(10s)`, `keepalive_max: 6` (60s stall tolerance)
+/// - `window_size: 8 MiB`, `maximum_packet_size: 65535`, `nodelay: true`
+pub(crate) fn build_ssh_client_config() -> client::Config {
+    client::Config {
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(10)),
+        keepalive_max: 6,
+        window_size: SFTP_WINDOW_SIZE,
+        maximum_packet_size: SFTP_MAX_PACKET_SIZE,
+        nodelay: true,
+        ..Default::default()
+    }
+}
+
+/// Apply TCP_NODELAY, OS SO_KEEPALIVE, and Linux TCP_USER_TIMEOUT=60s via
+/// `socket2` before handing the connected socket to russh.
+pub(crate) fn configure_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = socket2::SockRef::from(stream);
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_keepalive(true);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(10));
+    let _ = sock.set_tcp_keepalive(&ka);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let timeout_ms: libc::c_uint = 60_000;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&timeout_ms as *const libc::c_uint).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+fn is_tailscale_ipv4(ip: std::net::IpAddr) -> bool {
+    matches!(
+        ip,
+        std::net::IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64
+    )
+}
+
+async fn connect_tcp_target(
+    target: &str,
+    port: u16,
+    budget: Duration,
+) -> Result<TcpStream, BrowserError> {
+    if let Ok(ip) = target.parse::<std::net::IpAddr>() {
+        let addr = std::net::SocketAddr::new(ip, port);
+        let stream = tokio::time::timeout(budget, TcpStream::connect(addr))
+            .await
+            .map_err(|_| {
+                BrowserError::new(
+                    ErrorKind::Unreachable,
+                    format!("unreachable: {target}:{port} did not answer (TCP timeout)"),
+                )
+            })?
+            .map_err(|e| {
+                BrowserError::new(
+                    ErrorKind::Unreachable,
+                    format!("unreachable: {target}:{port}: {e}"),
+                )
+            })?;
+        configure_tcp_socket(&stream);
+        return Ok(stream);
+    }
+
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut addrs: Vec<std::net::SocketAddr> =
+        tokio::time::timeout_at(deadline, tokio::net::lookup_host((target, port)))
+            .await
+            .map_err(|_| {
+                BrowserError::new(
+                    ErrorKind::Unreachable,
+                    format!("unreachable: DNS lookup for {target}:{port} timed out"),
+                )
+            })?
+            .map_err(|e| {
+                BrowserError::new(
+                    ErrorKind::Unreachable,
+                    format!("unreachable: {target}:{port}: {e}"),
+                )
+            })?
+            .collect();
+
+    if addrs.is_empty() {
+        return Err(BrowserError::new(
+            ErrorKind::Unreachable,
+            format!("unreachable: {target}:{port} resolved to no addresses"),
+        ));
+    }
+
+    // Prefer Tailscale CGNAT IPv4 (100.64.0.0/10) first with automatic fallback
+    // to any remaining resolved addresses.
+    addrs.sort_by_key(|a| if is_tailscale_ipv4(a.ip()) { 0u8 } else { 1u8 });
+
+    let mut last_err: Option<BrowserError> = None;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                configure_tcp_socket(&stream);
+                return Ok(stream);
+            }
+            Ok(Err(e)) => {
+                last_err = Some(BrowserError::new(
+                    ErrorKind::Unreachable,
+                    format!("unreachable: {target}:{port} ({addr}): {e}"),
+                ));
+            }
+            Err(_) => {
+                last_err = Some(BrowserError::new(
+                    ErrorKind::Unreachable,
+                    format!("unreachable: {target}:{port} ({addr}) timed out"),
+                ));
+                break;
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        BrowserError::new(
+            ErrorKind::Unreachable,
+            format!("unreachable: {target}:{port} did not answer (TCP timeout)"),
+        )
+    }))
+}
+
+async fn dial_tcp(
+    host: &str,
+    dial_host: Option<&str>,
+    port: u16,
+) -> Result<TcpStream, BrowserError> {
+    if let Some(dh) = dial_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != host)
+    {
+        let primary_budget = CONNECT_TIMEOUT / 2;
+        match connect_tcp_target(dh, port, primary_budget).await {
+            Ok(stream) => return Ok(stream),
+            Err(primary_err) => {
+                log::debug!(
+                    "browser session: dial IP {dh}:{port} failed ({primary_err}); falling back to {host}:{port}"
+                );
+            }
+        }
+    }
+    connect_tcp_target(host, port, CONNECT_TIMEOUT).await
+}
+
+/// Async stream wrapper that replays the already-snooped SSH server banner
+/// bytes before reading from the underlying `TcpStream`, allowing flavor
+/// detection and SSH handshake on a single TCP connection (zero throwaway
+/// `[preauth]` probe sockets).
+pub(crate) struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    pub(crate) fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.pos < this.prefix.len() {
+            let avail = &this.prefix[this.pos..];
+            let take = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..take]);
+            this.pos += take;
+            if this.pos >= this.prefix.len() {
+                this.prefix.clear();
+                this.prefix.shrink_to_fit();
+                this.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Parse an SSH identification banner from `rd`, returning `(flavor, banner,
+/// raw_bytes_to_replay)` so the same TCP stream can be wrapped in a
+/// [`PrefixedStream`] and handed straight to `russh::client::connect_stream`.
+pub(crate) async fn snoop_ssh_banner<R: AsyncRead + Unpin>(
     rd: &mut R,
     host: &str,
     port: u16,
     timeout: Duration,
-) -> Result<(ServerFlavor, String), BrowserError> {
+) -> Result<(ServerFlavor, String, Vec<u8>), BrowserError> {
     let read = async {
         let mut total_bytes = 0usize;
         let mut lines = 0usize;
         let mut last_line = String::new();
+        let mut raw_all = Vec::new();
         let mut byte = [0u8; 1];
 
         loop {
@@ -113,11 +349,12 @@ pub(crate) async fn read_ssh_banner<R: tokio::io::AsyncRead + Unpin>(
                 }
                 total_bytes += 1;
                 if total_bytes > BANNER_MAX_TOTAL_BYTES {
-                    return Ok::<Result<String, String>, std::io::Error>(Err(
+                    return Ok::<Result<(String, Vec<u8>), String>, std::io::Error>(Err(
                         "banner exceeded total byte limit".to_string(),
                     ));
                 }
                 line.push(byte[0]);
+                raw_all.push(byte[0]);
                 if byte[0] == b'\n' {
                     break;
                 }
@@ -136,7 +373,11 @@ pub(crate) async fn read_ssh_banner<R: tokio::io::AsyncRead + Unpin>(
                 .trim_end_matches(&['\r', '\n'][..])
                 .to_string();
             if text.starts_with("SSH-") {
-                return Ok(Ok(text));
+                // russh's SshRead skips up to 20 preliminary lines; if the
+                // server sent more (allowed up to BANNER_MAX_LINES here),
+                // replay just the SSH- identification line itself.
+                let replay = if lines > 20 { line } else { raw_all };
+                return Ok(Ok((text, replay)));
             }
             last_line = text;
             lines += 1;
@@ -163,8 +404,8 @@ pub(crate) async fn read_ssh_banner<R: tokio::io::AsyncRead + Unpin>(
             )
         })?;
 
-    let banner = match banner_res {
-        Ok(b) => b,
+    let (banner, replay) = match banner_res {
+        Ok(pair) => pair,
         Err(detail) => {
             return Err(BrowserError::new(
                 ErrorKind::Unsupported,
@@ -178,26 +419,42 @@ pub(crate) async fn read_ssh_banner<R: tokio::io::AsyncRead + Unpin>(
             format!("{host}:{port} is not an SSH server (banner: {banner:?})"),
         )
     })?;
+    Ok((flavor, banner, replay))
+}
+
+/// Parse an SSH identification banner from `rd`, skipping RFC 4253 §4.2
+/// preliminary informational lines until a valid `SSH-` line appears
+/// (Finding #35), bounded by one overall deadline, line count, line length,
+/// and total byte cap.
+#[allow(dead_code)]
+pub(crate) async fn read_ssh_banner<R: AsyncRead + Unpin>(
+    rd: &mut R,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<(ServerFlavor, String), BrowserError> {
+    let (flavor, banner, _replay) = snoop_ssh_banner(rd, host, port, timeout).await?;
     Ok((flavor, banner))
 }
 
+/// Dial a single TCP socket (preferring `dial_host` / Tailscale IP with FQDN
+/// fallback), configure socket options, snoop the SSH banner on that same
+/// socket, and wrap it in a [`PrefixedStream`] ready for `russh::client::connect_stream`.
+pub(crate) async fn dial_and_snoop_banner(
+    host: &str,
+    dial_host: Option<&str>,
+    port: u16,
+) -> Result<(ServerFlavor, String, PrefixedStream<TcpStream>), BrowserError> {
+    let mut stream = dial_tcp(host, dial_host, port).await?;
+    let (flavor, banner, replay) =
+        snoop_ssh_banner(&mut stream, host, port, BANNER_TIMEOUT).await?;
+    Ok((flavor, banner, PrefixedStream::new(replay, stream)))
+}
+
+#[allow(dead_code)]
 pub async fn sniff_banner(host: &str, port: u16) -> Result<(ServerFlavor, String), BrowserError> {
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| {
-            BrowserError::new(
-                ErrorKind::Unreachable,
-                format!("unreachable: {host}:{port} did not answer (TCP timeout)"),
-            )
-        })?
-        .map_err(|e| {
-            BrowserError::new(
-                ErrorKind::Unreachable,
-                format!("unreachable: {host}:{port}: {e}"),
-            )
-        })?;
-    let (mut rd, _) = stream.into_split();
-    read_ssh_banner(&mut rd, host, port, BANNER_TIMEOUT).await
+    let mut stream = dial_tcp(host, None, port).await?;
+    read_ssh_banner(&mut stream, host, port, BANNER_TIMEOUT).await
 }
 
 fn local_env_user() -> Option<String> {
@@ -217,6 +474,11 @@ pub(crate) async fn ssh_config_user_with_cmd(
     timeout: Duration,
 ) -> Option<String> {
     let mut cmd = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -456,13 +718,17 @@ async fn agent_connect() -> Option<DynAgent> {
 /// unaffected.
 #[cfg(windows)]
 async fn agent_connect() -> Option<DynAgent> {
-    // russh retries ERROR_PIPE_BUSY every 50 ms with no limit of its own,
-    // but the whole auth phase runs inside tokio::time::timeout(AUTH_TIMEOUT
-    // = 25 s) — a permanently busy pipe ends in the typed auth-timeout
-    // error, never a hang.
-    match AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
-        Ok(a) => Some(a.dynamic()),
-        Err(_) => None, // ssh-agent service not running / pipe absent
+    // russh retries ERROR_PIPE_BUSY every 50 ms with no limit of its own;
+    // bound named-pipe connect to 2 s so a busy/stalled service never burns
+    // the entire 25 s AUTH_TIMEOUT budget.
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent"),
+    )
+    .await
+    {
+        Ok(Ok(a)) => Some(a.dynamic()),
+        _ => None, // ssh-agent service not running / pipe busy
     }
 }
 
@@ -535,11 +801,14 @@ async fn agent_auth(
             }
             Err(e) => {
                 // Per-identity failures fall through unless the server already
-                // recorded a banner refusal (Bug #9); a dead connection
-                // surfaces in the final typed auth error.
+                // recorded a banner refusal (Bug #9) OR the underlying SSH
+                // transport dropped (must classify as Unreachable, never Auth).
                 log::debug!("browser auth: agent identity rejected: {e}");
                 if recorded_failure(failure).is_some() {
                     return Ok(AgentAuthOutcome::NotAuthenticated { tried_any });
+                }
+                if matches!(e, russh::AgentAuthError::Send(_)) || ssh.is_closed() {
+                    return Err(russh::Error::Disconnect);
                 }
             }
         }
@@ -560,12 +829,60 @@ impl std::fmt::Debug for RusshTransport {
     }
 }
 
+/// Negotiated SFTP packet/chunk limits (honoring `limits@openssh.com` when
+/// advertised, else conservative defaults).
+#[derive(Debug, Clone, Copy)]
+struct SftpLimits {
+    read_chunk: usize,
+    write_chunk: usize,
+}
+
+impl Default for SftpLimits {
+    fn default() -> Self {
+        Self {
+            read_chunk: SFTP_READ_CHUNK,
+            write_chunk: SFTP_WRITE_CHUNK,
+        }
+    }
+}
+
+impl SftpLimits {
+    fn from_extension(ext: &russh_sftp::extensions::LimitsExtension) -> Self {
+        let max_payload = if ext.max_packet_len > 256 {
+            usize::try_from(ext.max_packet_len - 256).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        let read_chunk = if ext.max_read_len > 0 {
+            usize::try_from(ext.max_read_len)
+                .unwrap_or(SFTP_READ_CHUNK)
+                .min(max_payload)
+                .clamp(4096, SFTP_READ_CHUNK)
+        } else {
+            SFTP_READ_CHUNK.min(max_payload).max(4096)
+        };
+        let write_chunk = if ext.max_write_len > 0 {
+            usize::try_from(ext.max_write_len)
+                .unwrap_or(SFTP_WRITE_CHUNK)
+                .min(max_payload)
+                .clamp(4096, 64 * 1024)
+        } else {
+            SFTP_WRITE_CHUNK.min(max_payload).max(4096)
+        };
+        Self {
+            read_chunk,
+            write_chunk,
+        }
+    }
+}
+
 pub struct RusshTransport {
     ssh: client::Handle<ClientHandler>,
     /// Single initialized raw SFTP session (Audit Bug #15): serves ALL SFTP
     /// operations on ONE SSH session channel so `MaxSessions=1` servers work.
     raw: Arc<RawSftpSession>,
     extensions: BTreeMap<String, String>,
+    sftp_limits: SftpLimits,
     flavor: ServerFlavor,
     user: String,
     /// Saved connect parameters for opening a dedicated exec-only SSH
@@ -605,6 +922,91 @@ impl RusshTransport {
             *slot = Some(cap);
         }
     }
+    /// Fast non-blocking check for whether the underlying SSH handle is already closed.
+    #[allow(dead_code)]
+    pub fn is_closed(&self) -> bool {
+        self.ssh.is_closed()
+    }
+    /// Active liveness probe for `SessionPool`: verifies both the SSH session
+    /// (via `send_ping`) and the SFTP subsystem (via `realpath(".")`) respond
+    /// within `timeout`.
+    #[allow(dead_code)]
+    pub async fn check_alive(&self, timeout: Duration) -> bool {
+        if self.ssh.is_closed() {
+            return false;
+        }
+        let probe = async {
+            self.ssh.send_ping().await.map_err(|_| ())?;
+            if self.ssh.is_closed() {
+                return Err(());
+            }
+            match self.raw.realpath(".").await {
+                Ok(_) => Ok(()),
+                Err(SftpClientError::Status(s))
+                    if !matches!(
+                        s.status_code,
+                        StatusCode::NoConnection | StatusCode::ConnectionLost
+                    ) =>
+                {
+                    Ok(())
+                }
+                Err(_) => Err(()),
+            }
+        };
+        matches!(tokio::time::timeout(timeout, probe).await, Ok(Ok(())))
+    }
+    /// Best-effort bounded disconnect (for shared `Arc<RusshTransport>` teardown).
+    #[allow(dead_code)]
+    pub async fn disconnect(&self) {
+        let _ = self.raw.close_session();
+        let _ = tokio::time::timeout(
+            DISCONNECT_TIMEOUT,
+            self.ssh
+                .disconnect(Disconnect::ByApplication, "browser session done", "en"),
+        )
+        .await;
+    }
+}
+
+/// True when a `russh::Error` represents a dropped/timed-out transport rather
+/// than an authentication, policy, or protocol capability refusal.
+pub(crate) fn is_russh_transport_drop(e: &russh::Error) -> bool {
+    matches!(
+        e,
+        russh::Error::Disconnect
+            | russh::Error::HUP
+            | russh::Error::ConnectionTimeout
+            | russh::Error::KeepaliveTimeout
+            | russh::Error::InactivityTimeout
+            | russh::Error::SendError
+            | russh::Error::RecvError
+            | russh::Error::Elapsed(_)
+            | russh::Error::IO(_)
+    )
+}
+
+/// Classify a `russh::Error` returned while opening or invoking an exec channel:
+/// explicit server refusals (`ChannelOpenFailure`, `RequestDenied`) map to
+/// `Unsupported`, whereas transport drops map to `Unreachable` (never
+/// `Unsupported` or `Other`).
+pub(crate) fn classify_exec_open_err(stage: &str, e: russh::Error) -> BrowserError {
+    match e {
+        russh::Error::ChannelOpenFailure(_) | russh::Error::RequestDenied => {
+            BrowserError::unsupported(format!("denied: {stage}: {e}"))
+        }
+        other => BrowserError::new(
+            ErrorKind::Unreachable,
+            format!("unreachable: {stage}: {other}"),
+        ),
+    }
+}
+
+async fn disconnect_bounded(ssh: &client::Handle<ClientHandler>, reason: &str) {
+    let _ = tokio::time::timeout(
+        DISCONNECT_TIMEOUT,
+        ssh.disconnect(Disconnect::ByApplication, reason, "en"),
+    )
+    .await;
 }
 
 fn recorded_failure(failure: &Arc<Mutex<Option<String>>>) -> Option<BrowserError> {
@@ -654,10 +1056,12 @@ fn typed_or_recorded<E: std::fmt::Display>(
     }
 }
 
-/// Open an authenticated SSH handle (no SFTP subsystem yet). Used both by
-/// `connect_with_setup_timeout` and by the `MaxSessions=1` exec fallback.
-async fn connect_ssh_only(
+/// Open an authenticated SSH handle over an already-connected stream
+/// (either a fresh `TcpStream` or a `PrefixedStream<TcpStream>` carrying a
+/// snooped SSH banner).
+async fn connect_ssh_on_stream<S>(
     params: &ConnectParams,
+    stream: S,
 ) -> Result<
     (
         client::Handle<ClientHandler>,
@@ -665,18 +1069,16 @@ async fn connect_ssh_only(
         Arc<Mutex<Option<String>>>,
     ),
     BrowserError,
-> {
+>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let host = &params.host;
     let port = params.port;
     let user = &params.user;
     let flavor = params.flavor;
     let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let cfg = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(20)),
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 3,
-        ..Default::default()
-    });
+    let cfg = Arc::new(build_ssh_client_config());
     let handler = ClientHandler {
         host: host.clone(),
         flavor,
@@ -686,7 +1088,7 @@ async fn connect_ssh_only(
     };
     let mut ssh = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        client::connect(cfg, (host.as_str(), port), handler),
+        client::connect_stream(cfg, stream, handler),
     )
     .await
     .map_err(|_| {
@@ -705,7 +1107,8 @@ async fn connect_ssh_only(
 
     // Auth phase, bounded overall. Each method is non-interactive; failures
     // fall through to the next method, and any recorded banner refusal wins
-    // immediately and overrides fallback/timeout errors (Bug #9).
+    // immediately and overrides fallback/timeout errors (Bug #9). Transport
+    // drops classify as Unreachable (never Auth).
     let auth_res = tokio::time::timeout(AUTH_TIMEOUT, async {
         // 1. Tailscale SSH: tailnet identity via `none` (M0-proven).
         if flavor == ServerFlavor::TailscaleSsh {
@@ -713,9 +1116,20 @@ async fn connect_ssh_only(
                 Ok(result) if result.success() => {
                     return Ok::<String, BrowserError>("tailnet-identity/none".to_string());
                 }
-                Ok(_) | Err(_) => {
+                Ok(_) => {
                     if let Some(err) = recorded_failure(&failure) {
                         return Err(err);
+                    }
+                }
+                Err(e) => {
+                    if let Some(err) = recorded_failure(&failure) {
+                        return Err(err);
+                    }
+                    if is_russh_transport_drop(&e) {
+                        return Err(BrowserError::new(
+                            ErrorKind::Unreachable,
+                            format!("unreachable: connection dropped during auth: {e}"),
+                        ));
                     }
                 }
             }
@@ -762,11 +1176,20 @@ async fn connect_ssh_only(
                     }
                 }
                 Err(e) => {
+                    if let Some(err) = recorded_failure(&failure) {
+                        return Err(err);
+                    }
+                    if is_russh_transport_drop(&e) {
+                        return Err(BrowserError::new(
+                            ErrorKind::Unreachable,
+                            format!("unreachable: connection dropped during publickey auth: {e}"),
+                        ));
+                    }
                     return Err(typed_or_recorded(
                         &failure,
                         e,
                         "auth: publickey attempt failed",
-                    ))
+                    ));
                 }
             }
         }
@@ -781,7 +1204,18 @@ async fn connect_ssh_only(
                 }
                 tried_any
             }
-            Err(e) => return Err(typed_or_recorded(&failure, e, "auth: agent attempt failed")),
+            Err(e) => {
+                if let Some(err) = recorded_failure(&failure) {
+                    return Err(err);
+                }
+                if is_russh_transport_drop(&e) {
+                    return Err(BrowserError::new(
+                        ErrorKind::Unreachable,
+                        format!("unreachable: connection dropped during agent auth: {e}"),
+                    ));
+                }
+                return Err(typed_or_recorded(&failure, e, "auth: agent attempt failed"));
+            }
         };
         // B7 + Bug #33: only surface the RSA-unsupported error when RSA key
         // files were the ONLY credentials found. If a supported Ed25519/ECDSA
@@ -800,24 +1234,18 @@ async fn connect_ssh_only(
     // Bug #9: A banner refusal recorded during auth ALWAYS wins — inspect
     // `failure` before returning any timeout or fallback auth error.
     if let Some(err) = recorded_failure(&failure) {
-        let _ = ssh
-            .disconnect(Disconnect::ByApplication, "auth refused by banner", "en")
-            .await;
+        disconnect_bounded(&ssh, "auth refused by banner").await;
         return Err(err);
     }
 
     let auth_method = match auth_res {
         Ok(Ok(method)) => method,
         Ok(Err(err)) => {
-            let _ = ssh
-                .disconnect(Disconnect::ByApplication, "auth failed", "en")
-                .await;
+            disconnect_bounded(&ssh, "auth failed").await;
             return Err(err);
         }
         Err(_) => {
-            let _ = ssh
-                .disconnect(Disconnect::ByApplication, "auth timed out", "en")
-                .await;
+            disconnect_bounded(&ssh, "auth timed out").await;
             return Err(BrowserError::new(
                 ErrorKind::Auth,
                 "auth: timed out (possible Tailscale check-mode; see banner in debug log)",
@@ -828,37 +1256,88 @@ async fn connect_ssh_only(
     Ok((ssh, auth_method, failure))
 }
 
-/// Open an authenticated SFTP transport. Never prompts: tailscale-ssh tries
-/// `none` (tailnet identity) first, then unencrypted key files, then
-/// ssh-agent identities. Password / keyboard-interactive are never attempted.
+/// Open an authenticated SSH handle (no SFTP subsystem yet). Used both by
+/// `connect_with_setup_timeout` and by the `MaxSessions=1` exec fallback.
+async fn connect_ssh_only(
+    params: &ConnectParams,
+) -> Result<
+    (
+        client::Handle<ClientHandler>,
+        String,
+        Arc<Mutex<Option<String>>>,
+    ),
+    BrowserError,
+> {
+    let stream = dial_tcp(&params.host, params.dial_host.as_deref(), params.port).await?;
+    connect_ssh_on_stream(params, stream).await
+}
+
+/// Open an authenticated SFTP transport when the server flavor is already known.
+/// Never prompts: tailscale-ssh tries `none` (tailnet identity) first, then
+/// unencrypted key files, then ssh-agent identities.
+#[allow(dead_code)]
 pub async fn connect(params: ConnectParams) -> Result<RusshTransport, BrowserError> {
     connect_with_setup_timeout(params, SFTP_SETUP_TIMEOUT).await
 }
 
+/// Dial TCP once, snoop the server SSH banner on that same socket (eliminating
+/// the throwaway `[preauth]` probe socket), classify `ServerFlavor`, and finish
+/// the SSH + SFTP handshake on the exact same TCP connection.
+pub async fn connect_with_banner_snoop(
+    mut params: ConnectParams,
+) -> Result<RusshTransport, BrowserError> {
+    let (flavor, _banner, prefixed) =
+        dial_and_snoop_banner(&params.host, params.dial_host.as_deref(), params.port).await?;
+    params.flavor = flavor;
+    connect_on_stream_with_setup_timeout(params, prefixed, SFTP_SETUP_TIMEOUT).await
+}
+
+#[allow(dead_code)]
 async fn connect_with_setup_timeout(
     params: ConnectParams,
     setup_timeout: Duration,
 ) -> Result<RusshTransport, BrowserError> {
-    let (ssh, auth_method, failure) = connect_ssh_only(&params).await?;
+    let stream = dial_tcp(&params.host, params.dial_host.as_deref(), params.port).await?;
+    connect_on_stream_with_setup_timeout(params, stream, setup_timeout).await
+}
+
+async fn connect_on_stream_with_setup_timeout<S>(
+    params: ConnectParams,
+    stream: S,
+    setup_timeout: Duration,
+) -> Result<RusshTransport, BrowserError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (ssh, auth_method, failure) = connect_ssh_on_stream(&params, stream).await?;
     let host = params.host.clone();
     let port = params.port;
     let user = params.user.clone();
     let flavor = params.flavor;
 
     // Findings #26, #34 & Audit Bug #15: open ONE SFTP session channel, perform
-    // VERSION handshake to capture server extensions, and reuse that single
-    // `RawSftpSession` for ALL operations so `MaxSessions=1` servers work.
+    // VERSION handshake to capture server extensions, query `limits@openssh.com`
+    // if advertised, and reuse that single `RawSftpSession` for ALL operations
+    // so `MaxSessions=1` servers work.
     let setup = tokio::time::timeout(setup_timeout, async {
-        let mut channel = ssh
-            .channel_open_session()
-            .await
-            .map_err(|e| typed_or_recorded(&failure, e, "denied: channel open"))?;
+        let mut channel = ssh.channel_open_session().await.map_err(|e| {
+            if let Some(err) = recorded_failure(&failure) {
+                return err;
+            }
+            if is_russh_transport_drop(&e) {
+                return BrowserError::new(
+                    ErrorKind::Unreachable,
+                    format!("unreachable: channel open failed: {e}"),
+                );
+            }
+            typed_or_recorded(&failure, e, "denied: channel open")
+        })?;
         channel
             .request_subsystem(true, "sftp")
             .await
             .map_err(classify_subsystem_err)?;
         await_channel_confirmation(&mut channel, subsystem_refused(), "SFTP subsystem").await?;
-        let raw = RawSftpSession::new(channel.into_stream());
+        let mut raw = RawSftpSession::new(channel.into_stream());
         raw.set_timeout(RAW_TIMEOUT_SECS);
         let version = raw
             .init()
@@ -868,24 +1347,38 @@ async fn connect_with_setup_timeout(
         for (k, v) in version.extensions {
             extensions.insert(k, v);
         }
+        let mut sftp_limits = SftpLimits::default();
+        if extensions.contains_key("limits@openssh.com") {
+            match raw.limits().await {
+                Ok(ext) => {
+                    sftp_limits = SftpLimits::from_extension(&ext);
+                    raw.set_limits(ext.into());
+                }
+                Err(e) => {
+                    log::debug!(
+                        "browser session: limits@openssh.com query ignored ({e}); using defaults"
+                    );
+                }
+            }
+        }
         raw.set_timeout(OP_TIMEOUT_SECS);
         let raw = Arc::new(raw);
-        Ok::<(Arc<RawSftpSession>, BTreeMap<String, String>), BrowserError>((raw, extensions))
+        Ok::<(Arc<RawSftpSession>, BTreeMap<String, String>, SftpLimits), BrowserError>((
+            raw,
+            extensions,
+            sftp_limits,
+        ))
     })
     .await;
 
-    let (raw, extensions) = match setup {
+    let (raw, extensions, sftp_limits) = match setup {
         Ok(Ok(parts)) => parts,
         Ok(Err(err)) => {
-            let _ = ssh
-                .disconnect(Disconnect::ByApplication, "sftp setup failed", "en")
-                .await;
+            disconnect_bounded(&ssh, "sftp setup failed").await;
             return Err(err);
         }
         Err(_) => {
-            let _ = ssh
-                .disconnect(Disconnect::ByApplication, "sftp setup timed out", "en")
-                .await;
+            disconnect_bounded(&ssh, "sftp setup timed out").await;
             return Err(BrowserError::new(
                 ErrorKind::Unreachable,
                 format!("unreachable: SFTP setup on {host}:{port} timed out"),
@@ -894,15 +1387,18 @@ async fn connect_with_setup_timeout(
     };
 
     log::info!(
-        "browser session: {user}@{host} flavor={} auth={auth_method} extensions={:?}",
+        "browser session: {user}@{host} flavor={} auth={auth_method} extensions={:?} chunks=({}/{})",
         flavor.as_str(),
-        extensions.keys().collect::<Vec<_>>()
+        extensions.keys().collect::<Vec<_>>(),
+        sftp_limits.read_chunk,
+        sftp_limits.write_chunk,
     );
 
     Ok(RusshTransport {
         ssh,
         raw,
         extensions,
+        sftp_limits,
         flavor,
         user,
         connect_params: params,
@@ -998,6 +1494,11 @@ fn sftp_err(op: &str, e: SftpClientError) -> BrowserError {
                     let lower = msg.to_lowercase();
                     if lower.contains("exist") {
                         ErrorKind::Exists
+                    } else if lower.contains("no space")
+                        || lower.contains("disk full")
+                        || lower.contains("enospc")
+                    {
+                        ErrorKind::DiskFull
                     } else {
                         ErrorKind::Other
                     }
@@ -1021,6 +1522,9 @@ fn sftp_err(op: &str, e: SftpClientError) -> BrowserError {
 
 impl From<russh::Error> for BrowserError {
     fn from(e: russh::Error) -> Self {
+        if is_russh_transport_drop(&e) {
+            return BrowserError::new(ErrorKind::Unreachable, e.to_string());
+        }
         let msg = e.to_string();
         BrowserError::new(classify_message(&msg), msg)
     }
@@ -1050,25 +1554,78 @@ fn missing_if_not_found(op: &str, e: SftpClientError) -> Result<Option<RemoteNod
 }
 
 const SFTP_READ_CHUNK: usize = 64 * 1024;
+const INITIAL_IN_FLIGHT_READS: usize = 2;
+const MAX_IN_FLIGHT_READS: usize = 16;
 
+struct InFlightRead {
+    len: usize,
+    task: tokio::task::JoinHandle<Result<Option<Vec<u8>>, BrowserError>>,
+}
+
+/// Adaptive sliding-window pipelined SFTP reader backed directly by
+/// `RawSftpSession`. Starts with a small read-ahead window (avoiding wasted
+/// packets on tiny files), ramps up to `MAX_IN_FLIGHT_READS` (16) concurrent
+/// in-flight `SSH_FXP_READ` requests for full WAN/DERP saturation, preserves
+/// strict offset ordering, adapts chunk size on short-read servers, and
+/// cancels all speculative in-flight reads on EOF, error, close, or drop.
 struct RusshReader {
     raw: Arc<RawSftpSession>,
     handle: Option<String>,
-    offset: u64,
+    logical_offset: u64,
+    next_req_offset: u64,
+    chunk_size: usize,
+    window: usize,
+    eof: bool,
+    ready: Vec<u8>,
+    ready_pos: usize,
+    in_flight: VecDeque<InFlightRead>,
 }
 
 impl RusshReader {
-    fn new(raw: Arc<RawSftpSession>, handle: String) -> Self {
+    fn new_at(raw: Arc<RawSftpSession>, handle: String, offset: u64, chunk_size: usize) -> Self {
+        let chunk_size = chunk_size.max(4096);
         Self {
             raw,
             handle: Some(handle),
-            offset: 0,
+            logical_offset: offset,
+            next_req_offset: offset,
+            chunk_size,
+            window: INITIAL_IN_FLIGHT_READS,
+            eof: false,
+            ready: Vec::new(),
+            ready_pos: 0,
+            in_flight: VecDeque::with_capacity(MAX_IN_FLIGHT_READS),
+        }
+    }
+
+    fn abort_in_flight(&mut self) {
+        while let Some(req) = self.in_flight.pop_front() {
+            req.task.abort();
+        }
+    }
+
+    fn refill_pipeline(&mut self, handle: &str) {
+        while !self.eof && self.in_flight.len() < self.window {
+            let raw = Arc::clone(&self.raw);
+            let h = handle.to_string();
+            let off = self.next_req_offset;
+            let len = self.chunk_size;
+            self.next_req_offset = self.next_req_offset.saturating_add(len as u64);
+            let task = tokio::spawn(async move {
+                match raw.read(h, off, len as u32).await {
+                    Ok(data) => Ok(Some(data.data)),
+                    Err(SftpClientError::Status(s)) if s.status_code == StatusCode::Eof => Ok(None),
+                    Err(e) => Err(sftp_err("read", e)),
+                }
+            });
+            self.in_flight.push_back(InFlightRead { len, task });
         }
     }
 }
 
 impl Drop for RusshReader {
     fn drop(&mut self) {
+        self.abort_in_flight();
         if let Some(h) = self.handle.take() {
             let raw = Arc::clone(&self.raw);
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -1086,20 +1643,68 @@ impl RemoteReader for RusshReader {
         if buf.is_empty() {
             return Ok(0);
         }
+        if self.ready_pos < self.ready.len() {
+            let avail = &self.ready[self.ready_pos..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.ready_pos += n;
+            if self.ready_pos >= self.ready.len() {
+                self.ready.clear();
+                self.ready_pos = 0;
+            }
+            return Ok(n);
+        }
+        if self.eof {
+            return Ok(0);
+        }
         let handle = self
             .handle
             .as_ref()
-            .ok_or_else(|| BrowserError::other("read: file handle closed"))?;
-        let to_read = buf.len().min(SFTP_READ_CHUNK) as u32;
-        match self.raw.read(handle, self.offset, to_read).await {
-            Ok(data) => {
-                let n = data.data.len().min(buf.len());
-                buf[..n].copy_from_slice(&data.data[..n]);
-                self.offset += n as u64;
+            .ok_or_else(|| BrowserError::other("read: file handle closed"))?
+            .clone();
+
+        self.refill_pipeline(&handle);
+        let Some(req) = self.in_flight.pop_front() else {
+            return Ok(0);
+        };
+        let result = req
+            .task
+            .await
+            .map_err(|e| BrowserError::other(format!("read task failed: {e}")))?;
+        match result {
+            Ok(Some(data)) if !data.is_empty() => {
+                let got = data.len();
+                self.logical_offset = self.logical_offset.saturating_add(got as u64);
+                if got < req.len {
+                    // Short read: discard speculative reads issued past the
+                    // true next offset, and adapt chunk size if the server
+                    // caps read replies below our current chunk size.
+                    self.abort_in_flight();
+                    self.next_req_offset = self.logical_offset;
+                    if got >= 4096 && got < self.chunk_size {
+                        self.chunk_size = got;
+                    }
+                } else {
+                    self.window = (self.window * 2).min(MAX_IN_FLIGHT_READS);
+                    self.refill_pipeline(&handle);
+                }
+                let n = got.min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                if n < got {
+                    self.ready = data;
+                    self.ready_pos = n;
+                }
                 Ok(n)
             }
-            Err(SftpClientError::Status(s)) if s.status_code == StatusCode::Eof => Ok(0),
-            Err(e) => Err(sftp_err("read", e)),
+            Ok(_) => {
+                self.eof = true;
+                self.abort_in_flight();
+                Ok(0)
+            }
+            Err(e) => {
+                self.abort_in_flight();
+                Err(e)
+            }
         }
     }
     async fn stat(&self) -> Result<Option<RemoteNode>, BrowserError> {
@@ -1115,6 +1720,7 @@ impl RemoteReader for RusshReader {
         Ok(Some(node_from(String::new(), &meta.attrs)))
     }
     async fn close(mut self: Box<Self>) -> Result<(), BrowserError> {
+        self.abort_in_flight();
         let Some(handle) = self.handle.take() else {
             return Ok(());
         };
@@ -1126,30 +1732,65 @@ impl RemoteReader for RusshReader {
     }
 }
 
+/// RAII guard that temporarily adjusts `RawSftpSession`'s per-request timeout
+/// (e.g. to `FSYNC_TIMEOUT_SECS = 180` during `fsync@openssh.com`) and always
+/// restores `OP_TIMEOUT_SECS` on completion or cancellation.
+struct RawTimeoutGuard<'a> {
+    raw: &'a RawSftpSession,
+    restore_secs: u64,
+}
+
+impl<'a> RawTimeoutGuard<'a> {
+    fn new(raw: &'a RawSftpSession, temp_secs: u64, restore_secs: u64) -> Self {
+        raw.set_timeout(temp_secs);
+        Self { raw, restore_secs }
+    }
+}
+
+impl Drop for RawTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        self.raw.set_timeout(self.restore_secs);
+    }
+}
+
 /// Bounded pipelined SFTP writer backed directly by `RawSftpSession`
 /// (Holistic Finding #20): streams up to `MAX_IN_FLIGHT_WRITES` concurrent
 /// `SSH_FXP_WRITE` packets, drains server write acknowledgements on `flush()`
 /// for accurate progress reporting WITHOUT triggering per-chunk `fsync`, and
-/// reserves optional `fsync@openssh.com` strictly for `close()`.
+/// reserves optional `fsync@openssh.com` strictly for `close()` (bounded to
+/// `FSYNC_TIMEOUT = 180 s`).
 const SFTP_WRITE_CHUNK: usize = 32 * 1024;
-const MAX_IN_FLIGHT_WRITES: usize = 8;
+const MAX_IN_FLIGHT_WRITES: usize = 16;
 
 struct RusshWriter {
     raw: Arc<RawSftpSession>,
     handle: Option<String>,
     offset: u64,
+    chunk_size: usize,
     fsync_on_close: bool,
-    in_flight: std::collections::VecDeque<tokio::task::JoinHandle<Result<(), BrowserError>>>,
+    in_flight: VecDeque<tokio::task::JoinHandle<Result<(), BrowserError>>>,
 }
 
 impl RusshWriter {
+    #[cfg(test)]
     fn new(raw: Arc<RawSftpSession>, handle: String, fsync_on_close: bool) -> Self {
+        Self::new_at(raw, handle, 0, fsync_on_close, SFTP_WRITE_CHUNK)
+    }
+
+    fn new_at(
+        raw: Arc<RawSftpSession>,
+        handle: String,
+        offset: u64,
+        fsync_on_close: bool,
+        chunk_size: usize,
+    ) -> Self {
         Self {
             raw,
             handle: Some(handle),
-            offset: 0,
+            offset,
+            chunk_size: chunk_size.max(4096),
             fsync_on_close,
-            in_flight: std::collections::VecDeque::with_capacity(MAX_IN_FLIGHT_WRITES),
+            in_flight: VecDeque::with_capacity(MAX_IN_FLIGHT_WRITES),
         }
     }
 
@@ -1205,7 +1846,7 @@ impl RemoteWriter for RusshWriter {
             .as_ref()
             .ok_or_else(|| BrowserError::other("write: file handle closed"))?
             .clone();
-        for piece in data.chunks(SFTP_WRITE_CHUNK) {
+        for piece in data.chunks(self.chunk_size) {
             while self.in_flight.len() >= MAX_IN_FLIGHT_WRITES {
                 self.drain_one().await?;
             }
@@ -1237,12 +1878,19 @@ impl RemoteWriter for RusshWriter {
             return write_res;
         };
         let fsync_res = if write_res.is_ok() && self.fsync_on_close {
-            match self.raw.fsync(handle.clone()).await {
-                Ok(_) => Ok(()),
-                Err(SftpClientError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
+            let _guard = RawTimeoutGuard::new(&self.raw, FSYNC_TIMEOUT_SECS, OP_TIMEOUT_SECS);
+            match tokio::time::timeout(FSYNC_TIMEOUT, self.raw.fsync(handle.clone())).await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(SftpClientError::Status(s)))
+                    if s.status_code == StatusCode::OpUnsupported =>
+                {
                     Ok(())
                 }
-                Err(e) => Err(sftp_err("fsync", e)),
+                Ok(Err(e)) => Err(sftp_err("fsync", e)),
+                Err(_) => Err(BrowserError::timeout(format!(
+                    "fsync: timed out after {}s",
+                    FSYNC_TIMEOUT_SECS
+                ))),
             }
         } else {
             Ok(())
@@ -1598,14 +2246,24 @@ impl SftpTransport for RusshTransport {
     }
 
     async fn open_read(&self, path: &str) -> Result<Box<dyn RemoteReader>, BrowserError> {
+        self.open_read_at(path, 0).await
+    }
+
+    async fn open_read_at(
+        &self,
+        path: &str,
+        offset: u64,
+    ) -> Result<Box<dyn RemoteReader>, BrowserError> {
         let opened = self
             .raw
             .open(path, OpenFlags::READ, FileAttributes::empty())
             .await
             .map_err(|e| sftp_err("open", e))?;
-        Ok(Box::new(RusshReader::new(
+        Ok(Box::new(RusshReader::new_at(
             Arc::clone(&self.raw),
             opened.handle,
+            offset,
+            self.sftp_limits.read_chunk,
         )))
     }
 
@@ -1627,11 +2285,100 @@ impl SftpTransport for RusshTransport {
             .await
             .map_err(|e| sftp_err("create", e))?;
         let fsync_on_close = self.extensions.contains_key("fsync@openssh.com");
-        Ok(Box::new(RusshWriter::new(
+        Ok(Box::new(RusshWriter::new_at(
             Arc::clone(&self.raw),
             opened.handle,
+            0,
             fsync_on_close,
+            self.sftp_limits.write_chunk,
         )))
+    }
+
+    async fn open_write_resume(
+        &self,
+        path: &str,
+        offset: u64,
+    ) -> Result<Box<dyn RemoteWriter>, BrowserError> {
+        // Open existing staged file without CREATE/EXCLUDE/TRUNCATE so bytes
+        // `[0..offset)` remain intact and missing files fail cleanly.
+        let opened = self
+            .raw
+            .open(path, OpenFlags::WRITE, FileAttributes::empty())
+            .await
+            .map_err(|e| sftp_err("open-resume", e))?;
+        let fsync_on_close = self.extensions.contains_key("fsync@openssh.com");
+        Ok(Box::new(RusshWriter::new_at(
+            Arc::clone(&self.raw),
+            opened.handle,
+            offset,
+            fsync_on_close,
+            self.sftp_limits.write_chunk,
+        )))
+    }
+
+    async fn statvfs_avail(&self, path: &str) -> Result<Option<u64>, BrowserError> {
+        if !self.extensions.contains_key("statvfs@openssh.com") {
+            return Ok(None);
+        }
+        match self.raw.statvfs(path).await {
+            Ok(st) => {
+                let unit = if st.fragment_size > 0 {
+                    st.fragment_size
+                } else {
+                    st.block_size
+                };
+                Ok(Some(st.blocks_avail.saturating_mul(unit)))
+            }
+            Err(SftpClientError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
+                Ok(None)
+            }
+            Err(e) => Err(sftp_err("statvfs", e)),
+        }
+    }
+
+    async fn check_file_sha256(&self, path: &str) -> Result<Option<String>, BrowserError> {
+        if !self.supports_check_file_sha256() {
+            return Ok(None);
+        }
+        // Try `check-file-name` first; if the server only supports
+        // `check-file-handle`, fall back to opening a read handle.
+        let name_payload = encode_check_file_req(path)?;
+        match self.raw.extended("check-file-name", name_payload).await {
+            Ok(Packet::ExtendedReply(reply)) => return parse_check_file_sha256_reply(&reply.data),
+            Ok(Packet::Status(s)) if s.status_code == StatusCode::OpUnsupported => {}
+            Err(SftpClientError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {}
+            Ok(Packet::Status(s)) => {
+                return Err(sftp_err("check-file-name", SftpClientError::Status(s)));
+            }
+            Ok(_) => {
+                return Err(BrowserError::other(
+                    "check-file-name: unexpected SFTP packet reply",
+                ));
+            }
+            Err(e) => return Err(sftp_err("check-file-name", e)),
+        }
+
+        let opened = self
+            .raw
+            .open(path, OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(|e| sftp_err("check-file-handle open", e))?;
+        let handle = opened.handle;
+        let handle_payload = encode_check_file_req(&handle)?;
+        let res = self.raw.extended("check-file-handle", handle_payload).await;
+        let _ = self.raw.close(handle).await;
+        match res {
+            Ok(Packet::ExtendedReply(reply)) => parse_check_file_sha256_reply(&reply.data),
+            Ok(Packet::Status(s)) if s.status_code == StatusCode::OpUnsupported => Ok(None),
+            Err(SftpClientError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
+                Ok(None)
+            }
+            Ok(Packet::Status(s)) => Err(sftp_err("check-file-handle", SftpClientError::Status(s))),
+            Ok(_) => Err(BrowserError::other(
+                "check-file-handle: unexpected SFTP packet reply",
+            )),
+            Err(e) => Err(sftp_err("check-file-handle", e)),
+        }
     }
 
     async fn set_attrs(
@@ -1695,12 +2442,66 @@ impl SftpTransport for RusshTransport {
 
     async fn close(self: Box<Self>) -> Result<(), BrowserError> {
         let _ = self.raw.close_session();
-        let _ = self
-            .ssh
-            .disconnect(Disconnect::ByApplication, "browser session done", "en")
-            .await;
+        disconnect_bounded(&self.ssh, "browser session done").await;
         Ok(())
     }
+}
+
+#[allow(dead_code)]
+fn encode_sftp_string(out: &mut Vec<u8>, s: &str) -> Result<(), BrowserError> {
+    let len = u32::try_from(s.len())
+        .map_err(|_| BrowserError::other("SFTP extension string too long"))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn encode_check_file_req(target: &str) -> Result<Vec<u8>, BrowserError> {
+    // draft-ietf-secsh-filexfer-extensions-00 §3.2:
+    //   string target (filename or handle)
+    //   string hash-algorithm-list ("sha256")
+    //   uint64 start-offset (0)
+    //   uint64 length (0 = entire file)
+    //   uint32 block-size (0 = whole-file single digest)
+    let mut data = Vec::with_capacity(4 + target.len() + 4 + 6 + 8 + 8 + 4);
+    encode_sftp_string(&mut data, target)?;
+    encode_sftp_string(&mut data, "sha256")?;
+    data.extend_from_slice(&0u64.to_be_bytes());
+    data.extend_from_slice(&0u64.to_be_bytes());
+    data.extend_from_slice(&0u32.to_be_bytes());
+    Ok(data)
+}
+
+#[allow(dead_code)]
+fn parse_check_file_sha256_reply(data: &[u8]) -> Result<Option<String>, BrowserError> {
+    if data.len() < 4 {
+        return Err(BrowserError::other("check-file: truncated extended reply"));
+    }
+    let alg_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if data.len() < 4 + alg_len {
+        return Err(BrowserError::other(
+            "check-file: truncated hash algorithm name",
+        ));
+    }
+    let alg = std::str::from_utf8(&data[4..4 + alg_len])
+        .map_err(|_| BrowserError::other("check-file: invalid UTF-8 algorithm name"))?;
+    if !alg.eq_ignore_ascii_case("sha256") && !alg.eq_ignore_ascii_case("sha-256") {
+        return Ok(None);
+    }
+    let hash_bytes = &data[4 + alg_len..];
+    if hash_bytes.len() != 32 {
+        return Err(BrowserError::other(format!(
+            "check-file: expected 32-byte SHA-256 digest, got {} bytes",
+            hash_bytes.len()
+        )));
+    }
+    let mut hex = String::with_capacity(64);
+    for b in hash_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(Some(hex))
 }
 
 fn classify_exhausted_auth(
@@ -1737,6 +2538,20 @@ fn clamp_sftp_time(secs: i64) -> u32 {
 }
 
 impl RusshTransport {
+    #[allow(dead_code)]
+    fn supports_check_file_sha256(&self) -> bool {
+        if let Some(algs) = self.extensions.get("check-file") {
+            if algs.split(',').any(|a| {
+                let a = a.trim();
+                a.eq_ignore_ascii_case("sha256") || a.eq_ignore_ascii_case("sha-256")
+            }) {
+                return true;
+            }
+        }
+        self.extensions.contains_key("check-file-name")
+            || self.extensions.contains_key("check-file-handle")
+    }
+
     async fn open_exec_on_dedicated_ssh(
         &self,
     ) -> Result<(russh::Channel<client::Msg>, client::Handle<ClientHandler>), BrowserError> {
@@ -1744,12 +2559,8 @@ impl RusshTransport {
         match ssh.channel_open_session().await {
             Ok(ch) => Ok((ch, ssh)),
             Err(e) => {
-                let _ = ssh
-                    .disconnect(Disconnect::ByApplication, "exec channel failed", "en")
-                    .await;
-                Err(BrowserError::unsupported(format!(
-                    "denied: exec channel open: {e}"
-                )))
+                disconnect_bounded(&ssh, "exec channel failed").await;
+                Err(classify_exec_open_err("exec channel open", e))
             }
         }
     }
@@ -1779,9 +2590,7 @@ impl RusshTransport {
                         (ch, Some(ssh))
                     }
                     Err(e) => {
-                        return Err(BrowserError::unsupported(format!(
-                            "denied: exec channel open: {e}"
-                        )));
+                        return Err(classify_exec_open_err("exec channel open", e));
                     }
                 }
             };
@@ -1790,7 +2599,7 @@ impl RusshTransport {
                 channel
                     .exec(true, cmd)
                     .await
-                    .map_err(|e| BrowserError::unsupported(format!("denied: exec request: {e}")))?;
+                    .map_err(|e| classify_exec_open_err("exec request", e))?;
                 await_channel_confirmation(
                     &mut channel,
                     BrowserError::unsupported("the server refused the remote exec request"),
@@ -1803,9 +2612,7 @@ impl RusshTransport {
 
             if let Err(err) = exec_res {
                 if let Some(ssh) = aux_ssh.take() {
-                    let _ = ssh
-                        .disconnect(Disconnect::ByApplication, "exec setup failed", "en")
-                        .await;
+                    disconnect_bounded(&ssh, "exec setup failed").await;
                 }
                 return Err(err);
             }
@@ -1828,46 +2635,49 @@ impl RusshTransport {
     }
 }
 
-/// M2b: the real exec-channel adapter — one SSH exec session driven as an
-/// `agent::ExecChannel`. A single internal demux over `channel.wait()`:
-/// Data → stdout buffer, ExtendedData(ext 1) → capped stderr capture,
-/// ExitStatus → exit slot, want_reply Failure → typed "exec refused".
-/// `make_writer()` is 'static (russh 0.65.2, channels/mod.rs:429 — verified
-/// against the vendored source), so writes and reads could interleave; the
-/// agent protocol is strictly request/reply, so no concurrent pumping is
-/// needed and none is done.
-struct SshExecChannel {
-    channel: russh::Channel<client::Msg>,
-    writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
-    /// Dedicated SSH handle opened on `MaxSessions=1` fallback; disconnected
-    /// when this exec channel is dropped.
-    aux_ssh: Option<client::Handle<ClientHandler>>,
-    stdout: std::collections::VecDeque<u8>,
-    stderr: Arc<Mutex<Vec<u8>>>,
+enum ExecReadEvent {
+    Stdout(Vec<u8>),
+    StdoutEof,
+    Failure(BrowserError),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ExecExitState {
     exit: Option<u32>,
-    /// Read-side EOF: no further stdout can arrive on this channel. RFC
-    /// 4254 §5.3 leaves the channel OPEN after EOF — a process status may
-    /// still be delivered afterwards — so EOF must not end the search for
-    /// it. Only the channel's completion (Close per §6.10, or stream
-    /// exhaustion) is terminal for `wait_exit`. The live M3-peer symptom
-    /// (2026-11-23: correct stdout, no observed status) had its wire
-    /// ordering UNMEASURED; the production-seam loopback tests in
-    /// `exec_status_loopback` are what establish the client-side
-    /// EOF-before-status defect.
-    stdout_eof: bool,
-    /// Channel completion: Close received, or the channel's message stream
-    /// is exhausted. Only this ends the search for an exit status.
     closed: bool,
+}
+
+/// M2b / Phase 1: the real exec-channel adapter — one SSH exec session driven
+/// as an `agent::ExecChannel`. Splits `Channel` into `(ChannelReadHalf,
+/// ChannelWriteHalf)` and runs a dedicated background pump task continuously
+/// draining `read_half.wait()` so incoming stdout/stderr/progress frames NEVER
+/// fill russh's 100-packet channel buffer and deadlock the single SSH session
+/// event loop while the caller is writing stdin.
+struct SshExecChannel {
+    write_half: russh::ChannelWriteHalf<client::Msg>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
+    /// Dedicated SSH handle opened on `MaxSessions=1` fallback; disconnected
+    /// (bounded to 3 s) when this exec channel is dropped.
+    aux_ssh: Option<client::Handle<ClientHandler>>,
+    /// Background task continuously draining `ChannelReadHalf::wait()`.
+    pump_task: tokio::task::JoinHandle<()>,
+    stdout_rx: mpsc::UnboundedReceiver<ExecReadEvent>,
+    stdout_queued_bytes: Arc<AtomicUsize>,
+    stdout_space_notify: Arc<Notify>,
+    stdout_buf: Vec<u8>,
+    stdout_pos: usize,
+    stdout_eof: bool,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    exit_rx: watch::Receiver<ExecExitState>,
 }
 
 impl Drop for SshExecChannel {
     fn drop(&mut self) {
+        self.pump_task.abort();
         if let Some(ssh) = self.aux_ssh.take() {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
-                    let _ = ssh
-                        .disconnect(Disconnect::ByApplication, "exec channel done", "en")
-                        .await;
+                    disconnect_bounded(&ssh, "exec channel done").await;
                 });
             }
         }
@@ -1879,52 +2689,101 @@ impl SshExecChannel {
         channel: russh::Channel<client::Msg>,
         aux_ssh: Option<client::Handle<ClientHandler>>,
     ) -> Self {
-        let writer = Box::new(channel.make_writer());
-        Self {
-            channel,
-            writer,
-            aux_ssh,
-            stdout: std::collections::VecDeque::new(),
-            stderr: Arc::new(Mutex::new(Vec::new())),
-            exit: None,
-            stdout_eof: false,
-            closed: false,
-        }
-    }
+        let (mut read_half, write_half) = channel.split();
+        let writer = Box::new(write_half.make_writer());
+        let (stdout_tx, stdout_rx) = mpsc::unbounded_channel();
+        let stdout_queued_bytes = Arc::new(AtomicUsize::new(0));
+        let stdout_space_notify = Arc::new(Notify::new());
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let (exit_tx, exit_rx) = watch::channel(ExecExitState::default());
 
-    /// Consume one channel message. `Ok(true)` = keep pumping;
-    /// `Ok(false)` = channel exhausted (no more messages will arrive).
-    async fn pump(&mut self) -> Result<bool, BrowserError> {
-        let Some(msg) = self.channel.wait().await else {
-            self.stdout_eof = true;
-            self.closed = true;
-            return Ok(false);
-        };
-        match msg {
-            ChannelMsg::Data { data } => self.stdout.extend(data.iter().copied()),
-            ChannelMsg::ExtendedData { data, ext } => {
-                if ext == 1 {
-                    // stderr, capped — diagnostics only, never unbounded.
-                    let mut g = self.stderr.lock().unwrap_or_else(|p| p.into_inner());
-                    let room = crate::browser::agent::STDERR_CAP.saturating_sub(g.len());
-                    g.extend(data.iter().take(room).copied());
+        let pump_queued = Arc::clone(&stdout_queued_bytes);
+        let pump_notify = Arc::clone(&stdout_space_notify);
+        let pump_stderr = Arc::clone(&stderr);
+
+        let pump_task = tokio::spawn(async move {
+            let mut sent_eof = false;
+            while let Some(msg) = read_half.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        let bytes = data.to_vec();
+                        let len = bytes.len();
+                        if len > 0 {
+                            pump_queued.fetch_add(len, Ordering::SeqCst);
+                            if stdout_tx.send(ExecReadEvent::Stdout(bytes)).is_err() {
+                                break;
+                            }
+                            // Apply generous memory backpressure only if >16 MiB
+                            // of unread stdout accumulates (never blocks normal
+                            // agent progress/ACK frames).
+                            while pump_queued.load(Ordering::SeqCst)
+                                >= EXEC_STDOUT_BACKPRESSURE_BYTES
+                            {
+                                if stdout_tx.is_closed() {
+                                    break;
+                                }
+                                pump_notify.notified().await;
+                            }
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, ext } => {
+                        if ext == 1 {
+                            let mut g = pump_stderr.lock().unwrap_or_else(|p| p.into_inner());
+                            let room = crate::browser::agent::STDERR_CAP.saturating_sub(g.len());
+                            g.extend(data.iter().take(room).copied());
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => {
+                        exit_tx.send_modify(|s| {
+                            s.exit = Some(exit_status);
+                        });
+                    }
+                    ChannelMsg::Eof => {
+                        if !sent_eof {
+                            sent_eof = true;
+                            let _ = stdout_tx.send(ExecReadEvent::StdoutEof);
+                        }
+                    }
+                    ChannelMsg::Close => {
+                        if !sent_eof {
+                            sent_eof = true;
+                            let _ = stdout_tx.send(ExecReadEvent::StdoutEof);
+                        }
+                        exit_tx.send_modify(|s| {
+                            s.closed = true;
+                        });
+                        break;
+                    }
+                    ChannelMsg::Failure => {
+                        let _ = stdout_tx.send(ExecReadEvent::Failure(BrowserError::unsupported(
+                            "the server refused the remote exec request",
+                        )));
+                    }
+                    _ => {}
                 }
             }
-            ChannelMsg::ExitStatus { exit_status } => self.exit = Some(exit_status),
-            ChannelMsg::Eof => self.stdout_eof = true,
-            ChannelMsg::Close => {
-                self.stdout_eof = true;
-                self.closed = true;
+            if !sent_eof {
+                let _ = stdout_tx.send(ExecReadEvent::StdoutEof);
             }
-            // want_reply=true: the server's refusal of the exec request.
-            ChannelMsg::Failure => {
-                return Err(BrowserError::unsupported(
-                    "the server refused the remote exec request",
-                ))
-            }
-            _ => {}
+            exit_tx.send_modify(|s| {
+                s.closed = true;
+            });
+        });
+
+        Self {
+            write_half,
+            writer,
+            aux_ssh,
+            pump_task,
+            stdout_rx,
+            stdout_queued_bytes,
+            stdout_space_notify,
+            stdout_buf: Vec::new(),
+            stdout_pos: 0,
+            stdout_eof: false,
+            stderr,
+            exit_rx,
         }
-        Ok(true)
     }
 }
 
@@ -1948,18 +2807,41 @@ impl crate::browser::agent::ExecChannel for SshExecChannel {
     }
 
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         loop {
-            if !self.stdout.is_empty() {
-                let n = buf.len().min(self.stdout.len());
-                for (slot, b) in buf.iter_mut().zip(self.stdout.drain(..n)) {
-                    *slot = b;
+            if self.stdout_pos < self.stdout_buf.len() {
+                let avail = &self.stdout_buf[self.stdout_pos..];
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.stdout_pos += n;
+                if self.stdout_pos >= self.stdout_buf.len() {
+                    let drained = self.stdout_buf.len();
+                    self.stdout_buf.clear();
+                    self.stdout_pos = 0;
+                    self.stdout_queued_bytes
+                        .fetch_sub(drained, Ordering::SeqCst);
+                    self.stdout_space_notify.notify_one();
                 }
                 return Ok(n);
             }
             if self.stdout_eof {
                 return Ok(0);
             }
-            self.pump().await?;
+            match self.stdout_rx.recv().await {
+                Some(ExecReadEvent::Stdout(bytes)) => {
+                    self.stdout_buf = bytes;
+                    self.stdout_pos = 0;
+                }
+                Some(ExecReadEvent::StdoutEof) | None => {
+                    self.stdout_eof = true;
+                    return Ok(0);
+                }
+                Some(ExecReadEvent::Failure(err)) => {
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -1967,33 +2849,33 @@ impl crate::browser::agent::ExecChannel for SshExecChannel {
         // SSH channel EOF = "no more stdin" for the remote process — the
         // agent's self-clean arming, and the plugin cleanup ordering's
         // first step (close the child's stdin, then wait bounded).
-        self.channel
-            .eof()
-            .await
-            .map_err(|e| BrowserError::other(format!("agent stdin close: {e}")))
+        self.write_half.eof().await.map_err(|e| {
+            let kind = if is_russh_transport_drop(&e) {
+                ErrorKind::Unreachable
+            } else {
+                classify_message(&e.to_string())
+            };
+            BrowserError::new(kind, format!("agent stdin close: {e}"))
+        })
     }
 
     async fn wait_exit(&mut self, timeout: Duration) -> Option<u32> {
         // Wait for the process status until the CHANNEL completes (Close or
         // message-stream exhaustion), not until stdout EOF: a status that
-        // follows EOF must still be observed. A channel that completes
-        // without ever sending a status reports None (unknown), and a
-        // silent channel is bounded by the caller's deadline — never a
-        // guess, never a busy loop (pump pends when nothing arrives).
+        // follows EOF must still be observed.
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if self.exit.is_some() || self.closed {
-                return self.exit;
+            let state = *self.exit_rx.borrow();
+            if state.exit.is_some() || state.closed {
+                return state.exit;
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                // Timeout: report what we have (None = capability/exit
-                // unknown).
-                return self.exit;
+                return state.exit;
             }
-            match tokio::time::timeout(left, self.pump()).await {
-                Ok(Ok(true)) => continue,
-                Ok(Ok(false)) | Ok(Err(_)) | Err(_) => return self.exit,
+            match tokio::time::timeout(left, self.exit_rx.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => return self.exit_rx.borrow().exit,
             }
         }
     }
@@ -2075,8 +2957,9 @@ impl SessionCtx {
         ))
     }
 
-    /// Sniff the banner (flavor), then open an authenticated SFTP transport
-    /// with per-flavor host-key pinning. `tailscale_host_keys` (from
+    /// Open an authenticated SFTP transport over a single TCP connection
+    /// (banner snooped via `PrefixedStream` — zero throwaway `[preauth]` probe
+    /// sockets) with per-flavor host-key pinning. `tailscale_host_keys` (from
     /// `tailscale status`) cross-checks the negotiated key for Tailscale SSH.
     pub async fn open(
         &self,
@@ -2084,12 +2967,26 @@ impl SessionCtx {
         user: &str,
         tailscale_host_keys: Vec<String>,
     ) -> Result<RusshTransport, BrowserError> {
-        let (flavor, _banner) = sniff_banner(host, 22).await?;
-        connect(ConnectParams {
+        self.open_with_dial_ip(host, None, user, tailscale_host_keys)
+            .await
+    }
+
+    /// Open an authenticated SFTP transport dialing `dial_ip` (e.g. Tailscale
+    /// `100.x.y.z`) first with FQDN fallback to `host`, while always keying
+    /// `TrustStore` by the canonical `host` peer ID / DNS name.
+    pub async fn open_with_dial_ip(
+        &self,
+        host: &str,
+        dial_ip: Option<&str>,
+        user: &str,
+        tailscale_host_keys: Vec<String>,
+    ) -> Result<RusshTransport, BrowserError> {
+        connect_with_banner_snoop(ConnectParams {
             host: host.to_string(),
+            dial_host: dial_ip.map(str::to_string),
             port: 22,
             user: user.to_string(),
-            flavor,
+            flavor: ServerFlavor::Openssh, // overwritten by single-TCP banner snoop
             trust: Arc::clone(&self.trust),
             tailscale_host_keys,
             key_files: Vec::new(),
@@ -2098,9 +2995,250 @@ impl SessionCtx {
     }
 }
 
+/// Lightweight, health-checked per-`(host, user)` SSH/SFTP session pool.
+/// Verifies cached transports via an active SSH ping + SFTP liveness probe
+/// before returning them, and automatically evicts dead or dropped transports.
+#[allow(dead_code)]
+pub struct SessionPool {
+    entries: Mutex<HashMap<(String, String), Arc<RusshTransport>>>,
+    probe_timeout: Duration,
+}
+
+#[allow(dead_code)]
+impl Default for SessionPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl SessionPool {
+    pub fn new() -> Self {
+        Self::with_probe_timeout(SESSION_POOL_PROBE_TIMEOUT)
+    }
+
+    pub fn with_probe_timeout(probe_timeout: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            probe_timeout,
+        }
+    }
+
+    /// Return a cached, verified-healthy transport for `(host, user)`, or
+    /// `None` if absent (automatically evicting dead entries on probe failure).
+    pub async fn get(&self, host: &str, user: &str) -> Option<Arc<RusshTransport>> {
+        let key = (host.to_string(), user.to_string());
+        let candidate = {
+            let guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            guard.get(&key).cloned()
+        }?;
+        if candidate.check_alive(self.probe_timeout).await {
+            return Some(candidate);
+        }
+        self.evict_if_same(host, user, &candidate);
+        candidate.disconnect().await;
+        None
+    }
+
+    /// Return a healthy cached transport for `(host, user)`, or open and cache
+    /// a fresh one using `connect_fn`.
+    pub async fn get_or_connect<F, Fut>(
+        &self,
+        host: &str,
+        user: &str,
+        connect_fn: F,
+    ) -> Result<Arc<RusshTransport>, BrowserError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<RusshTransport, BrowserError>>,
+    {
+        if let Some(existing) = self.get(host, user).await {
+            return Ok(existing);
+        }
+        let fresh = Arc::new(connect_fn().await?);
+        self.put(host, user, Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    /// Store a healthy transport under `(host, user)`.
+    pub fn put(&self, host: &str, user: &str, transport: Arc<RusshTransport>) {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.insert((host.to_string(), user.to_string()), transport);
+    }
+
+    /// Explicitly evict `(host, user)` (e.g. after observing a mid-transfer drop).
+    pub fn evict(&self, host: &str, user: &str) -> Option<Arc<RusshTransport>> {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.remove(&(host.to_string(), user.to_string()))
+    }
+
+    /// Evict `(host, user)` only if the cached entry is the exact same `Arc`
+    /// instance, avoiding racing evictions against a freshly reconnected entry.
+    pub fn evict_if_same(&self, host: &str, user: &str, transport: &Arc<RusshTransport>) -> bool {
+        let key = (host.to_string(), user.to_string());
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let same = guard
+            .get(&key)
+            .map(|cur| Arc::ptr_eq(cur, transport))
+            .unwrap_or(false);
+        if same {
+            guard.remove(&key);
+        }
+        same
+    }
+
+    /// Evict all cached sessions.
+    pub fn clear(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keepalive_and_window_config_values() {
+        let cfg = build_ssh_client_config();
+        assert!(
+            cfg.inactivity_timeout.is_none(),
+            "inactivity_timeout must be None so russh keepalives govern liveness"
+        );
+        assert_eq!(cfg.keepalive_interval, Some(Duration::from_secs(10)));
+        assert_eq!(cfg.keepalive_max, 6);
+        assert_eq!(cfg.window_size, 8 * 1024 * 1024);
+        assert_eq!(cfg.maximum_packet_size, 65535);
+        assert!(cfg.nodelay);
+    }
+
+    #[tokio::test]
+    async fn configure_tcp_socket_sets_nodelay_and_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        configure_tcp_socket(&stream);
+        assert!(stream.nodelay().unwrap());
+        let sock = socket2::SockRef::from(&stream);
+        assert!(sock.keepalive().unwrap());
+        let _ = accept.await;
+    }
+
+    #[tokio::test]
+    async fn prefixed_stream_replays_prefix_then_underlying_bytes_and_writes() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let prefix = b"SSH-2.0-OpenSSH_9.6\r\n".to_vec();
+        let mut prefixed = PrefixedStream::new(prefix.clone(), client_io);
+
+        let srv = tokio::spawn(async move {
+            server_io.write_all(b"REST_OF_STREAM").await.unwrap();
+            let mut got = vec![0u8; 10];
+            server_io.read_exact(&mut got).await.unwrap();
+            got
+        });
+
+        // Read in small chunks across the prefix/inner boundary.
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 7];
+        while collected.len() < prefix.len() + b"REST_OF_STREAM".len() {
+            let n = prefixed.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            collected.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(collected, b"SSH-2.0-OpenSSH_9.6\r\nREST_OF_STREAM");
+
+        prefixed.write_all(b"CLIENT_MSG").await.unwrap();
+        prefixed.flush().await.unwrap();
+        assert_eq!(srv.await.unwrap(), b"CLIENT_MSG");
+    }
+
+    #[test]
+    fn transient_transport_drops_classify_as_unreachable() {
+        for msg in [
+            "sender dropped",
+            "session closed",
+            "Disconnected",
+            "Disconnect",
+            "KeepaliveTimeout",
+            "Keepalive timeout",
+            "broken pipe",
+            "BrokenPipe",
+            "unexpected end of file",
+            "UnexpectedEof",
+            "Channel send error",
+            "SendError: channel closed",
+            "RecvError",
+            "Connection closed by the remote side",
+        ] {
+            let kind = classify_message(msg);
+            assert_eq!(
+                kind,
+                ErrorKind::Unreachable,
+                "expected Unreachable for {msg:?}, got {kind:?}"
+            );
+            assert!(BrowserError::new(kind, msg).is_transient());
+        }
+
+        // Disk full classification
+        assert_eq!(
+            classify_message("write: No space left on device"),
+            ErrorKind::DiskFull
+        );
+        assert_eq!(
+            sftp_err(
+                "write",
+                SftpClientError::UnexpectedBehavior("sender dropped".into())
+            )
+            .kind,
+            ErrorKind::Unreachable
+        );
+        assert_eq!(
+            sftp_err(
+                "read",
+                SftpClientError::UnexpectedBehavior("session closed".into())
+            )
+            .kind,
+            ErrorKind::Unreachable
+        );
+
+        // russh::Error conversions & exec open drops
+        for err in [
+            russh::Error::Disconnect,
+            russh::Error::HUP,
+            russh::Error::KeepaliveTimeout,
+            russh::Error::ConnectionTimeout,
+            russh::Error::SendError,
+            russh::Error::RecvError,
+            russh::Error::IO(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            russh::Error::IO(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        ] {
+            assert!(is_russh_transport_drop(&err), "{err:?} must be drop");
+            let berr = BrowserError::from(err);
+            assert_eq!(berr.kind, ErrorKind::Unreachable, "{berr:?}");
+        }
+
+        // open_exec: ChannelOpenFailure / RequestDenied -> Unsupported; drops -> Unreachable
+        let refused = classify_exec_open_err(
+            "exec channel open",
+            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited),
+        );
+        assert_eq!(refused.kind, ErrorKind::Unsupported);
+        let req_denied = classify_exec_open_err("exec request", russh::Error::RequestDenied);
+        assert_eq!(req_denied.kind, ErrorKind::Unsupported);
+        let dropped = classify_exec_open_err("exec channel open", russh::Error::Disconnect);
+        assert_eq!(dropped.kind, ErrorKind::Unreachable);
+        let ka_drop = classify_exec_open_err("exec channel open", russh::Error::KeepaliveTimeout);
+        assert_eq!(ka_drop.kind, ErrorKind::Unreachable);
+    }
 
     #[test]
     fn banner_classification() {
@@ -2487,6 +3625,10 @@ mod exec_status_loopback {
         Refuse,
         Silent,
         NeverConfirm,
+        ChattyBidirectional {
+            stdout_packets: usize,
+            stderr_packets: usize,
+        },
     }
 
     #[derive(Clone, Default)]
@@ -2566,6 +3708,42 @@ mod exec_status_loopback {
                 let _ = ch.eof().await;
                 let _ = ch.exit_status(rc).await;
                 let _ = ch.close().await;
+            }
+            Seq::ChattyBidirectional {
+                stdout_packets,
+                stderr_packets,
+            } => {
+                // Concurrently emit >200 stdout + >200 stderr packets (far
+                // exceeding russh's 100-packet channel buffer) while draining
+                // stdin until EOF so any missing concurrent client drain would
+                // deadlock russh's single session loop.
+                let (mut rd, wr) = ch.split();
+                let emit = tokio::spawn(async move {
+                    for i in 0..stdout_packets {
+                        let line = format!("P:{i:04}\n");
+                        let _ = wr.data_bytes(line.into_bytes()).await;
+                        if i < stderr_packets {
+                            let err = format!("E:{i:04}\n");
+                            let _ = wr.extended_data_bytes(1, err.into_bytes()).await;
+                        }
+                    }
+                    wr
+                });
+                let mut stdin_total = 0usize;
+                while let Some(msg) = rd.wait().await {
+                    match msg {
+                        ChannelMsg::Data { data } => stdin_total += data.len(),
+                        ChannelMsg::Eof | ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+                if let Ok(wr) = emit.await {
+                    let summary = format!("STDIN:{stdin_total}\n");
+                    let _ = wr.data_bytes(summary.into_bytes()).await;
+                    let _ = wr.eof().await;
+                    let _ = wr.exit_status(0).await;
+                    let _ = wr.close().await;
+                }
             }
             Seq::Refuse | Seq::Silent | Seq::NeverConfirm => {}
         }
@@ -2751,6 +3929,7 @@ mod exec_status_loopback {
     async fn connect_loop(port: u16, key: PathBuf, dir: PathBuf) -> RusshTransport {
         connect(ConnectParams {
             host: "127.0.0.1".into(),
+            dial_host: None,
             port,
             user: "u".into(),
             flavor: ServerFlavor::Openssh,
@@ -2893,6 +4072,7 @@ mod exec_status_loopback {
         let err = connect_with_setup_timeout(
             ConnectParams {
                 host: server.addr.ip().to_string(),
+                dial_host: None,
                 port: server.addr.port(),
                 user: "u".into(),
                 flavor: ServerFlavor::TailscaleSsh,
@@ -2920,6 +4100,7 @@ mod exec_status_loopback {
         let err = connect_with_setup_timeout(
             ConnectParams {
                 host: server.addr.ip().to_string(),
+                dial_host: None,
                 port: server.addr.port(),
                 user: "u".into(),
                 flavor: ServerFlavor::TailscaleSsh,
@@ -3379,5 +4560,58 @@ mod exec_status_loopback {
         );
         let _ = std::fs::remove_dir_all(&trust);
         let _ = std::fs::remove_dir_all(&rsa_dir);
+    }
+
+    /// Phase 1: `SshExecChannel` continuously drains stdout/stderr in a
+    /// background task while the caller streams large stdin payloads, so >100
+    /// concurrent incoming packets never deadlock russh's single session loop.
+    #[tokio::test]
+    async fn ssh_exec_channel_concurrent_stdout_stderr_and_stdin_never_deadlocks() {
+        let stdout_packets = 250usize;
+        let stderr_packets = 250usize;
+        let (port, key, dir) = loop_setup(one(
+            "chatty",
+            Seq::ChattyBidirectional {
+                stdout_packets,
+                stderr_packets,
+            },
+        ))
+        .await;
+        let t = connect_loop(port, key, dir.clone()).await;
+
+        let run = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut ch = t.open_exec("chatty").await.expect("open_exec");
+            // Stream 512 KiB of stdin BEFORE calling `read()` once, while the
+            // server is concurrently blasting 500 stdout+stderr packets back.
+            let payload = vec![0x5Au8; 16 * 1024];
+            let mut total_written = 0usize;
+            for _ in 0..32 {
+                ch.write_all(&payload).await.expect("write_all");
+                total_written += payload.len();
+            }
+            let out = drain(ch.as_mut()).await;
+            let exit = ch.wait_exit(Duration::from_secs(5)).await;
+            let stderr = ch.stderr_tail();
+            (total_written, out, exit, stderr)
+        })
+        .await
+        .expect("concurrent bidirectional exec must never deadlock");
+
+        let (total_written, out, exit, stderr) = run;
+        let text = String::from_utf8(out).expect("utf8 stdout");
+        assert_eq!(exit, Some(0));
+        assert!(text.contains("P:0000\n"), "first stdout packet preserved");
+        assert!(text.contains("P:0249\n"), "last stdout packet preserved");
+        assert!(
+            text.contains(&format!("STDIN:{total_written}\n")),
+            "server received all {total_written} stdin bytes: {text:?}"
+        );
+        assert!(
+            stderr.contains("E:0000\n"),
+            "stderr captured concurrently: {stderr:?}"
+        );
+
+        Box::new(t).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

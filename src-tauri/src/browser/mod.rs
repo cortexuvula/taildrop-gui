@@ -60,7 +60,7 @@ pub const MAX_LINK_PROBES: usize = 200;
 /// (bin/tailfiles:221-236) plus `unsupported` for missing
 /// extensions/capabilities (report §7.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     Auth,
     Hostkey,
@@ -70,6 +70,10 @@ pub enum ErrorKind {
     Exists,
     Account,
     Unsupported,
+    DiskFull,
+    Timeout,
+    SourceMutated,
+    ChecksumMismatch,
     Other,
 }
 
@@ -85,6 +89,10 @@ impl ErrorKind {
             ErrorKind::Exists => "exists",
             ErrorKind::Account => "account",
             ErrorKind::Unsupported => "unsupported",
+            ErrorKind::DiskFull => "disk_full",
+            ErrorKind::Timeout => "timeout",
+            ErrorKind::SourceMutated => "source_mutated",
+            ErrorKind::ChecksumMismatch => "checksum_mismatch",
             ErrorKind::Other => "other",
         }
     }
@@ -180,8 +188,35 @@ impl BrowserError {
         Self::new(ErrorKind::Unsupported, message)
     }
 
+    #[allow(dead_code)]
+    pub fn disk_full(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::DiskFull, message)
+    }
+
+    #[allow(dead_code)]
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Timeout, message)
+    }
+
+    #[allow(dead_code)]
+    pub fn source_mutated(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::SourceMutated, message)
+    }
+
+    #[allow(dead_code)]
+    pub fn checksum_mismatch(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::ChecksumMismatch, message)
+    }
+
     pub fn other(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Other, message)
+    }
+
+    /// True when this error represents a transient transport drop or timeout
+    /// that is safe to retry automatically with backoff.
+    #[allow(dead_code)]
+    pub fn is_transient(&self) -> bool {
+        matches!(self.kind, ErrorKind::Unreachable | ErrorKind::Timeout)
     }
 }
 
@@ -199,6 +234,14 @@ impl From<std::io::Error> for BrowserError {
             std::io::ErrorKind::NotFound => ErrorKind::Notfound,
             std::io::ErrorKind::PermissionDenied => ErrorKind::Denied,
             std::io::ErrorKind::AlreadyExists => ErrorKind::Exists,
+            std::io::ErrorKind::TimedOut => ErrorKind::Timeout,
+            std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::NotConnected => ErrorKind::Unreachable,
+            std::io::ErrorKind::StorageFull => ErrorKind::DiskFull,
             _ => ErrorKind::Other,
         };
         BrowserError::new(kind, e.to_string())
@@ -968,5 +1011,54 @@ mod tests {
             "corrupt config bytes must not be overwritten"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn error_taxonomy_serde_and_transient_classification() {
+        for (kind, expected) in [
+            (ErrorKind::Auth, "\"auth\""),
+            (ErrorKind::Hostkey, "\"hostkey\""),
+            (ErrorKind::Unreachable, "\"unreachable\""),
+            (ErrorKind::Notfound, "\"notfound\""),
+            (ErrorKind::Denied, "\"denied\""),
+            (ErrorKind::Exists, "\"exists\""),
+            (ErrorKind::Account, "\"account\""),
+            (ErrorKind::Unsupported, "\"unsupported\""),
+            (ErrorKind::DiskFull, "\"disk_full\""),
+            (ErrorKind::Timeout, "\"timeout\""),
+            (ErrorKind::SourceMutated, "\"source_mutated\""),
+            (ErrorKind::ChecksumMismatch, "\"checksum_mismatch\""),
+            (ErrorKind::Other, "\"other\""),
+        ] {
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded, expected, "snake_case serde mismatch for {kind:?}");
+            let decoded: ErrorKind = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, kind);
+            assert_eq!(format!("\"{}\"", kind.as_str()), expected);
+        }
+
+        assert!(BrowserError::new(ErrorKind::Unreachable, "drop").is_transient());
+        assert!(BrowserError::timeout("stall").is_transient());
+        assert!(!BrowserError::disk_full("enospc").is_transient());
+        assert!(!BrowserError::source_mutated("changed").is_transient());
+        assert!(!BrowserError::checksum_mismatch("bad sha256").is_transient());
+        assert!(!BrowserError::new(ErrorKind::Auth, "denied").is_transient());
+        assert!(!BrowserError::unsupported("nope").is_transient());
+        assert!(!BrowserError::other("misc").is_transient());
+
+        let e_pipe: BrowserError = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
+        assert_eq!(e_pipe.kind, ErrorKind::Unreachable);
+        assert!(e_pipe.is_transient());
+
+        let e_eof: BrowserError = std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into();
+        assert_eq!(e_eof.kind, ErrorKind::Unreachable);
+
+        let e_to: BrowserError = std::io::Error::from(std::io::ErrorKind::TimedOut).into();
+        assert_eq!(e_to.kind, ErrorKind::Timeout);
+        assert!(e_to.is_transient());
+
+        let e_full: BrowserError = std::io::Error::from(std::io::ErrorKind::StorageFull).into();
+        assert_eq!(e_full.kind, ErrorKind::DiskFull);
+        assert!(!e_full.is_transient());
     }
 }

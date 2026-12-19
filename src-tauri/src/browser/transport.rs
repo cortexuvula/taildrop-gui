@@ -143,6 +143,23 @@ pub trait SftpTransport: Send + Sync {
     /// Open an existing file for reading.
     async fn open_read(&self, path: &str) -> Result<Box<dyn RemoteReader>, BrowserError>;
 
+    /// Open an existing file for reading starting at byte `offset` (for
+    /// offset-resumed transfers). Default falls back to `open_read` when
+    /// `offset == 0`, and returns `Unsupported` for non-zero offsets.
+    #[allow(dead_code)]
+    async fn open_read_at(
+        &self,
+        path: &str,
+        offset: u64,
+    ) -> Result<Box<dyn RemoteReader>, BrowserError> {
+        if offset == 0 {
+            return self.open_read(path).await;
+        }
+        Err(BrowserError::unsupported(
+            "this transport does not support offset reads",
+        ))
+    }
+
     /// Create a file exclusively (refuses if it exists) with `perm`, open for
     /// writing. The exclusive create is what makes staging collision-safe.
     async fn create_exclusive(
@@ -150,6 +167,38 @@ pub trait SftpTransport: Send + Sync {
         path: &str,
         perm: u32,
     ) -> Result<Box<dyn RemoteWriter>, BrowserError>;
+
+    /// Open an existing staged file for writing at byte `offset` without
+    /// `O_EXCL` or `O_TRUNC` (for resumable transfers).
+    #[allow(dead_code)]
+    async fn open_write_resume(
+        &self,
+        path: &str,
+        offset: u64,
+    ) -> Result<Box<dyn RemoteWriter>, BrowserError> {
+        let _ = (path, offset);
+        Err(BrowserError::unsupported(
+            "this transport does not support resumable writes",
+        ))
+    }
+
+    /// Query available free bytes for unprivileged users on the filesystem
+    /// containing `path` (e.g. via `statvfs@openssh.com`). Returns `Ok(None)`
+    /// when the server does not support the extension.
+    #[allow(dead_code)]
+    async fn statvfs_avail(&self, path: &str) -> Result<Option<u64>, BrowserError> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /// Compute the lowercase hex SHA-256 digest of `path` remotely via the
+    /// SFTP `check-file-name` / `check-file-handle` extension when supported.
+    /// Returns `Ok(None)` when the server does not support SHA-256 hashing.
+    #[allow(dead_code)]
+    async fn check_file_sha256(&self, path: &str) -> Result<Option<String>, BrowserError> {
+        let _ = path;
+        Ok(None)
+    }
 
     /// Apply source mode/mtime to a path (fidelity: dates and modes kept
     /// both ways, best effort — servers that ignore SETSTAT still work).
@@ -218,6 +267,16 @@ pub fn classify_message(msg: &str) -> crate::browser::ErrorKind {
         || m.contains("permission denied (")
     {
         K::Auth
+    } else if m.contains("no space left")
+        || m.contains("disk full")
+        || m.contains("enospc")
+        || m.contains("storage full")
+    {
+        K::DiskFull
+    } else if m.contains("checksum mismatch") || m.contains("hash mismatch") {
+        K::ChecksumMismatch
+    } else if m.contains("source mutated") || m.contains("file changed while") {
+        K::SourceMutated
     } else if m.contains("no such file") || m.contains("nosuchfile") || m.contains("not found") {
         K::Notfound
     } else if m.contains("permission denied") || m.contains("permissiondenied") {
@@ -227,13 +286,29 @@ pub fn classify_message(msg: &str) -> crate::browser::ErrorKind {
     } else if m.contains("unreachable")
         || m.contains("timed out")
         || m.contains("timeout")
+        || m.contains("keepalivetimeout")
+        || m.contains("keepalive")
         || m.contains("connection refused")
         || m.contains("connection lost")
         || m.contains("no connection")
         || m.contains("connection reset")
         || m.contains("connection closed")
+        || m.contains("connection aborted")
+        || m.contains("not connected")
         || m.contains("no route to host")
         || m.contains("network is unreachable")
+        || m.contains("sender dropped")
+        || m.contains("session closed")
+        || m.contains("disconnected")
+        || m.contains("disconnect")
+        || m.contains("broken pipe")
+        || m.contains("brokenpipe")
+        || m.contains("unexpected eof")
+        || m.contains("unexpected end of file")
+        || m.contains("unexpectedeof")
+        || m.contains("channel send error")
+        || m.contains("senderror")
+        || m.contains("recverror")
     {
         K::Unreachable
     } else if m.contains("already exists") || m.contains("file exists") {
