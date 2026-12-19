@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::browser::agent::{self, AgentCap, AgentCapCache};
@@ -30,13 +30,382 @@ use crate::browser::transfer::{self, Side};
 use crate::browser::transport::SftpTransport;
 use crate::browser::win_agent::{self, WinAgentCache};
 use crate::browser::{
-    valid_host, valid_user, BrowserConfig, BrowserError, BrowserPeer, CopyEvent, CopyJobSnapshot,
-    CopyRequest, DeleteOutcome, ErrorKind, JobState, KnownHostPin, Listing, ProbeInfo,
-    ServerFlavor, LOCAL_TARGET,
+    valid_host, valid_user, BrowserConfig, BrowserError, BrowserPeer, CopyRequest, DeleteOutcome,
+    ErrorKind, KnownHostPin, Listing, ProbeInfo, ServerFlavor, LOCAL_TARGET, STAGE_PREFIX,
+};
+use crate::state_db::{
+    self, StateDb, TransferItemRow, TransferJobRow, ITEM_STATUS_FAILED, JOB_KIND_BROWSER_COPY,
+    JOB_STATUS_CANCELLED, JOB_STATUS_DONE, JOB_STATUS_FAILED, JOB_STATUS_PAUSED, JOB_STATUS_QUEUED,
+    JOB_STATUS_RUNNING, JOB_STATUS_WAITING_RETRY,
 };
 
 /// Event name for copy progress/done (frontend: useBrowserTransfers).
 pub const COPY_EVENT: &str = "browser-copy-event";
+
+/// Default maximum attempts for automatic transient copy retries
+/// (1 initial attempt + 4 backoff retries: 2s, 4s, 8s, 16s with jitter).
+pub const DEFAULT_COPY_MAX_ATTEMPTS: u32 = 5;
+
+const COPY_RETRY_BASE_DELAYS_MS: [u64; 4] = [2_000, 4_000, 8_000, 16_000];
+
+/// Extended job lifecycle states matching `src/types/browser.ts` (`JobState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobState {
+    Queued,
+    Running,
+    Retrying,
+    Paused,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    fn to_db_status(self) -> &'static str {
+        match self {
+            JobState::Queued => JOB_STATUS_QUEUED,
+            JobState::Running => JOB_STATUS_RUNNING,
+            JobState::Retrying => JOB_STATUS_WAITING_RETRY,
+            JobState::Paused => JOB_STATUS_PAUSED,
+            JobState::Done => JOB_STATUS_DONE,
+            JobState::Failed => JOB_STATUS_FAILED,
+            JobState::Cancelled => JOB_STATUS_CANCELLED,
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            JobState::Done | JobState::Failed | JobState::Cancelled
+        )
+    }
+}
+
+/// Per-item failure record for isolated batch errors and `onlyFailed` retries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedItemSnapshot {
+    pub name: String,
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// Queue-row snapshot for `browser_copy_jobs` and `browser_copy_retry`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyJobSnapshot {
+    pub id: u64,
+    pub state: JobState,
+    /// Human label: "3 items → /Downloads @ studio-mac".
+    pub label: String,
+    pub pct: u8,
+    pub rate: String,
+    /// Name of the file currently streaming ("" between files).
+    pub file: String,
+    pub skipped: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ErrorKind>,
+    /// Colliding names when `kind == exists` — drives the row Replace button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<Vec<String>>,
+    /// The original request, kept so a failed row's Replace/Retry can re-enqueue.
+    pub request: CopyRequest,
+    pub created: u64,
+    /// Structured indicator of whether this job may have modified the
+    /// destination folder (Finding #32).
+    #[serde(default)]
+    pub destination_changed: bool,
+    /// Monotonic per-job revision incremented on every state or progress
+    /// mutation in `JobRegistry` (Finding #40).
+    #[serde(default)]
+    pub rev: u64,
+    /// Current retry attempt (1-based).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// Maximum automatic retry attempts before terminal failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    /// Epoch ms when the next automatic retry will fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_ms: Option<i64>,
+    /// Bytes resumed from a prior partial stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_bytes: Option<u64>,
+    /// Bytes transferred so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_transferred: Option<u64>,
+    /// Planned total bytes for this copy job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    /// Verification tier (`"end_to_end"` | `"transport_only"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<String>,
+    /// Isolated per-item failures for `"Retry N failed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_items: Option<Vec<FailedItemSnapshot>>,
+}
+
+/// `browser-copy-event` payload matching `src/types/browser.ts` (`CopyEvent`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyEvent {
+    pub job_id: u64,
+    /// "start" | "progress" | "retrying" | "paused" | "resumed" | "done"
+    pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rev: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<JobState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pct: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ErrorKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumed_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_transferred: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_items: Option<Vec<FailedItemSnapshot>>,
+}
+
+impl CopyEvent {
+    fn base(job_id: u64, event: &str) -> Self {
+        Self {
+            job_id,
+            event: event.to_string(),
+            rev: None,
+            state: None,
+            count: None,
+            pct: None,
+            rate: None,
+            file: None,
+            ok: None,
+            skipped: None,
+            kind: None,
+            names: None,
+            error: None,
+            cancelled: None,
+            destination_changed: None,
+            attempt: None,
+            max_attempts: None,
+            next_retry_at_ms: None,
+            resumed_bytes: None,
+            bytes_transferred: None,
+            total_bytes: None,
+            verified: None,
+            failed_items: None,
+        }
+    }
+
+    pub fn with_rev(mut self, rev: u64) -> Self {
+        self.rev = Some(rev);
+        self
+    }
+
+    pub fn with_attempt(mut self, attempt: u32, max_attempts: u32) -> Self {
+        self.attempt = Some(attempt);
+        self.max_attempts = Some(max_attempts);
+        self
+    }
+
+    pub fn start(job_id: u64, count: u32) -> Self {
+        let mut e = Self::base(job_id, "start");
+        e.state = Some(JobState::Running);
+        e.count = Some(count);
+        e
+    }
+
+    pub fn progress(job_id: u64, pct: u8, rate: String, file: String) -> Self {
+        let mut e = Self::base(job_id, "progress");
+        e.pct = Some(pct);
+        e.rate = Some(rate);
+        e.file = Some(file);
+        e
+    }
+
+    pub fn retrying(
+        job_id: u64,
+        attempt: u32,
+        max_attempts: u32,
+        next_retry_at_ms: i64,
+        err: &BrowserError,
+    ) -> Self {
+        let mut e = Self::base(job_id, "retrying");
+        e.state = Some(JobState::Retrying);
+        e.attempt = Some(attempt);
+        e.max_attempts = Some(max_attempts);
+        e.next_retry_at_ms = Some(next_retry_at_ms);
+        e.error = Some(err.message.clone());
+        e.kind = Some(err.kind);
+        e
+    }
+
+    pub fn paused(job_id: u64) -> Self {
+        let mut e = Self::base(job_id, "paused");
+        e.state = Some(JobState::Paused);
+        e
+    }
+
+    pub fn resumed(job_id: u64, state: JobState) -> Self {
+        let mut e = Self::base(job_id, "resumed");
+        e.state = Some(state);
+        e
+    }
+
+    pub fn done_ok(job_id: u64, skipped: u32) -> Self {
+        let mut e = Self::base(job_id, "done");
+        e.state = Some(JobState::Done);
+        e.ok = Some(true);
+        e.skipped = Some(skipped);
+        e.destination_changed = Some(true);
+        e
+    }
+
+    pub fn done_err(job_id: u64, err: &BrowserError) -> Self {
+        let mut e = Self::base(job_id, "done");
+        e.state = Some(JobState::Failed);
+        e.ok = Some(false);
+        e.error = Some(err.message.clone());
+        e.kind = Some(err.kind);
+        e.names = err.names.clone();
+        e.destination_changed = Some(err.destination_changed.unwrap_or(false));
+        e
+    }
+
+    pub fn done_cancelled(job_id: u64) -> Self {
+        Self::done_cancelled_with_changed(job_id, false)
+    }
+
+    pub fn done_cancelled_with_changed(job_id: u64, destination_changed: bool) -> Self {
+        let mut e = Self::base(job_id, "done");
+        e.state = Some(JobState::Cancelled);
+        e.ok = Some(false);
+        e.cancelled = Some(true);
+        e.error = Some("Cancelled".to_string());
+        e.destination_changed = Some(destination_changed);
+        e
+    }
+
+    /// Holistic Finding #26: preserve real cleanup/rollback/retained-path error
+    /// details on cancelled jobs instead of overwriting them with `"Cancelled"`.
+    pub fn done_cancelled_with_error(job_id: u64, err: &BrowserError) -> Self {
+        let mut e = Self::base(job_id, "done");
+        e.state = Some(JobState::Cancelled);
+        e.ok = Some(false);
+        e.cancelled = Some(true);
+        e.error = Some(err.message.clone());
+        e.kind = Some(err.kind);
+        e.names = err.names.clone();
+        e.destination_changed = Some(err.destination_changed.unwrap_or(false));
+        e
+    }
+}
+
+/// Accepts either numeric (`42`) or string (`"42"`) job IDs over IPC so both
+/// numeric JS callers (`useBrowserTransfers.ts`) and string callers work seamlessly.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum JobIdArg {
+    Num(u64),
+    Str(String),
+}
+
+impl JobIdArg {
+    pub fn parse_id(&self) -> Result<u64, BrowserError> {
+        match self {
+            JobIdArg::Num(n) => Ok(*n),
+            JobIdArg::Str(s) => s
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| BrowserError::other(format!("invalid job id: {s:?}"))),
+        }
+    }
+}
+
+/// Compute jittered exponential backoff delay in milliseconds for retry index `0..`.
+/// Base schedule: 2s, 4s, 8s, 16s with ±20% jitter (`jitter_unit` in `0.0..=1.0`).
+pub(crate) fn copy_retry_backoff_ms(retry_index: u32, jitter_unit: f64) -> u64 {
+    let idx = (retry_index as usize).min(COPY_RETRY_BASE_DELAYS_MS.len() - 1);
+    let base = COPY_RETRY_BASE_DELAYS_MS[idx] as f64;
+    let factor = 0.8 + jitter_unit.clamp(0.0, 1.0) * 0.4;
+    (base * factor).round().max(250.0) as u64
+}
+
+/// True when a browser copy error is transient and eligible for automatic backoff retry.
+pub(crate) fn is_transient_copy_error(err: &BrowserError) -> bool {
+    if transfer::is_cancelled(err) {
+        return false;
+    }
+    if matches!(
+        err.kind,
+        ErrorKind::Auth
+            | ErrorKind::Hostkey
+            | ErrorKind::Notfound
+            | ErrorKind::Denied
+            | ErrorKind::Exists
+            | ErrorKind::Account
+            | ErrorKind::Unsupported
+    ) {
+        return false;
+    }
+    if matches!(
+        err.kind.as_str(),
+        "disk_full"
+            | "diskfull"
+            | "source_mutated"
+            | "sourcemutated"
+            | "checksum_mismatch"
+            | "checksummismatch"
+    ) {
+        return false;
+    }
+    if err.kind == ErrorKind::Unreachable || err.kind.as_str() == "timeout" {
+        return true;
+    }
+    crate::tailscale::is_transient_taildrop_error(&err.message)
+}
+
+/// Queue key for per-destination-host concurrency: jobs to different destination
+/// hosts run in parallel, while jobs to the same destination serialize safely.
+pub(crate) fn destination_queue_key(req: &CopyRequest) -> String {
+    if req.dst_target == LOCAL_TARGET {
+        LOCAL_TARGET.to_string()
+    } else {
+        req.dst_target.clone()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Peer metadata (tailscale status) — OS hint + sshHostKeys for trust
@@ -321,13 +690,18 @@ impl Default for PeerMetaCache {
 }
 
 // ---------------------------------------------------------------------------
-// Job registry (serial queue, survives webview suspension)
+// Job registry (per-destination queues, SQLite WAL durable, survives webview)
 // ---------------------------------------------------------------------------
 
 struct JobSlot {
     snap: CopyJobSnapshot,
     cancel: CancellationToken,
     cancel_emitted: bool,
+    paused: bool,
+    user_paused: bool,
+    explicit_cancel: bool,
+    wake_retry: Arc<Notify>,
+    stage_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,25 +714,251 @@ pub enum BeginResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CancelOutcome {
     pub found: bool,
-    /// True when the job was `Queued` and immediately flipped to `Cancelled`.
+    /// True when the job was `Queued`, `Retrying`, or `Paused` and immediately
+    /// flipped to `Cancelled`.
     pub cancelled_queued: bool,
     pub rev: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseOutcome {
+    pub already_paused: bool,
+    /// True when the job transitioned to `Paused` immediately (was `Queued` or
+    /// `Retrying` rather than actively streaming inside `execute_copy`).
+    pub paused_immediately: bool,
+    pub rev: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    /// A `Paused` job was transitioned back to `Queued` and must be re-enqueued.
+    Requeued { rev: u64 },
+    /// A `Retrying` job's backoff sleep was interrupted so it runs immediately.
+    WokeRetrying { rev: u64 },
+}
+
+struct RegistryInner {
+    jobs: HashMap<u64, JobSlot>,
+    db: Option<Arc<StateDb>>,
+}
+
 pub struct JobRegistry {
-    inner: Mutex<HashMap<u64, JobSlot>>,
+    inner: Mutex<RegistryInner>,
     next: AtomicU64,
 }
 
 /// Finished jobs kept for re-sync before pruning (bounded memory).
 const MAX_FINISHED_JOBS: usize = 50;
 
+fn parse_error_kind(raw: Option<&str>) -> Option<ErrorKind> {
+    match raw? {
+        "auth" => Some(ErrorKind::Auth),
+        "hostkey" => Some(ErrorKind::Hostkey),
+        "unreachable" => Some(ErrorKind::Unreachable),
+        "notfound" => Some(ErrorKind::Notfound),
+        "denied" => Some(ErrorKind::Denied),
+        "exists" => Some(ErrorKind::Exists),
+        "account" => Some(ErrorKind::Account),
+        "unsupported" => Some(ErrorKind::Unsupported),
+        _ => Some(ErrorKind::Other),
+    }
+}
+
+fn slot_to_job_row(slot: &JobSlot) -> TransferJobRow {
+    let now = state_db::now_ms();
+    let created_ms = i64::try_from(slot.snap.created).unwrap_or(now);
+    TransferJobRow {
+        id: slot.snap.id.to_string(),
+        kind: JOB_KIND_BROWSER_COPY.to_string(),
+        request_json: serde_json::to_string(&slot.snap.request).unwrap_or_default(),
+        status: slot.snap.state.to_db_status().to_string(),
+        attempt: slot.snap.attempt.unwrap_or(1),
+        max_attempts: slot.snap.max_attempts.unwrap_or(DEFAULT_COPY_MAX_ATTEMPTS),
+        next_retry_at_ms: slot.snap.next_retry_at_ms,
+        bytes_done: slot.snap.bytes_transferred.unwrap_or(0),
+        bytes_total: slot.snap.total_bytes.unwrap_or(0),
+        resumed_bytes: slot.snap.resumed_bytes.unwrap_or(0),
+        stage_tag: slot.stage_tag.clone(),
+        destination_changed: slot.snap.destination_changed,
+        verified: slot.snap.verified.clone(),
+        error: slot.snap.error.clone(),
+        error_kind: slot.snap.kind.map(|k| k.as_str().to_string()),
+        created_at_ms: created_ms,
+        updated_at_ms: now,
+    }
+}
+
+fn persist_slot(db: Option<&Arc<StateDb>>, slot: &JobSlot) {
+    let Some(db) = db else {
+        return;
+    };
+    let row = slot_to_job_row(slot);
+    if let Err(e) = db.upsert_job(&row) {
+        log::warn!("browser jobs: failed to persist job {}: {e}", slot.snap.id);
+    }
+    if let Some(ref failed) = slot.snap.failed_items {
+        let now = state_db::now_ms();
+        let items: Vec<TransferItemRow> = failed
+            .iter()
+            .map(|f| TransferItemRow {
+                job_id: row.id.clone(),
+                rel_path: f.name.clone(),
+                item_kind: "file".to_string(),
+                size: 0,
+                mtime: 0,
+                bytes_committed: 0,
+                prefix_hash: None,
+                final_sha256: None,
+                status: ITEM_STATUS_FAILED.to_string(),
+                error: Some(f.error.clone()),
+                error_kind: f.kind.clone(),
+                updated_at_ms: now,
+            })
+            .collect();
+        if let Err(e) = db.transaction(|tx| {
+            let _ = tx.delete_job_items(&row.id)?;
+            if !items.is_empty() {
+                tx.upsert_item_checkpoints(&items)?;
+            }
+            Ok(())
+        }) {
+            log::warn!(
+                "browser jobs: failed to persist failed_items for job {}: {e}",
+                slot.snap.id
+            );
+        }
+    }
+}
+
 impl JobRegistry {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(RegistryInner {
+                jobs: HashMap::new(),
+                db: None,
+            }),
             next: AtomicU64::new(1),
         }
+    }
+
+    #[cfg(test)]
+    pub fn new_with_db(db: Arc<StateDb>) -> Self {
+        let reg = Self::new();
+        reg.attach_and_hydrate(db);
+        reg
+    }
+
+    /// Attach a [`StateDb`] and restore persisted browser copy jobs on startup.
+    /// Previously in-flight (`running`, `queued`, `waiting_retry`) jobs are
+    /// restored cleanly as `Paused` (with resume capability) so interrupted
+    /// transfers never silently vanish across restarts.
+    pub fn attach_and_hydrate(&self, db: Arc<StateDb>) -> usize {
+        let rows = match db.list_jobs(Some(JOB_KIND_BROWSER_COPY), Some(MAX_FINISHED_JOBS * 2)) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("browser jobs: failed to load persisted jobs: {e}");
+                Vec::new()
+            }
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.db = Some(Arc::clone(&db));
+        let mut restored = 0usize;
+        let mut max_id = 0u64;
+        for row in rows {
+            let Ok(id) = row.id.parse::<u64>() else {
+                continue;
+            };
+            let Ok(request) = serde_json::from_str::<CopyRequest>(&row.request_json) else {
+                continue;
+            };
+            max_id = max_id.max(id);
+            let (state, paused, user_paused, error, needs_db_update) = match row.status.as_str() {
+                JOB_STATUS_DONE => (JobState::Done, false, false, row.error.clone(), false),
+                JOB_STATUS_FAILED => (JobState::Failed, false, false, row.error.clone(), false),
+                JOB_STATUS_CANCELLED => {
+                    (JobState::Cancelled, false, false, row.error.clone(), false)
+                }
+                JOB_STATUS_PAUSED => (JobState::Paused, true, true, row.error.clone(), false),
+                // Previously active (`running`, `queued`, `waiting_retry`) across a crash/restart:
+                // restore cleanly as resumable `Paused` rather than silently vanishing.
+                _ => (
+                    JobState::Paused,
+                    true,
+                    false,
+                    Some(row.error.clone().unwrap_or_else(|| {
+                        "Interrupted by app restart — click Resume to continue".to_string()
+                    })),
+                    true,
+                ),
+            };
+            let failed_items: Option<Vec<FailedItemSnapshot>> = db
+                .load_job_items(&row.id)
+                .ok()
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .filter(|it| it.status == ITEM_STATUS_FAILED)
+                        .map(|it| FailedItemSnapshot {
+                            name: it.rel_path,
+                            error: it.error.unwrap_or_else(|| "Transfer failed".to_string()),
+                            kind: it.error_kind,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let pct = if state == JobState::Done {
+                100
+            } else {
+                row.bytes_done
+                    .min(row.bytes_total)
+                    .saturating_mul(100)
+                    .checked_div(row.bytes_total)
+                    .unwrap_or(0)
+                    .min(99) as u8
+            };
+            let snap = CopyJobSnapshot {
+                id,
+                state,
+                label: job_label(&request),
+                pct,
+                rate: String::new(),
+                file: String::new(),
+                skipped: 0,
+                error,
+                kind: parse_error_kind(row.error_kind.as_deref()),
+                names: None,
+                request,
+                created: u64::try_from(row.created_at_ms).unwrap_or(0),
+                destination_changed: row.destination_changed,
+                rev: 1,
+                attempt: Some(row.attempt.max(1)),
+                max_attempts: Some(row.max_attempts.max(1)),
+                next_retry_at_ms: None,
+                resumed_bytes: (row.resumed_bytes > 0).then_some(row.resumed_bytes),
+                bytes_transferred: (row.bytes_done > 0).then_some(row.bytes_done),
+                total_bytes: (row.bytes_total > 0).then_some(row.bytes_total),
+                verified: row.verified,
+                failed_items,
+            };
+            let slot = JobSlot {
+                snap,
+                cancel: CancellationToken::new(),
+                cancel_emitted: state == JobState::Cancelled,
+                paused,
+                user_paused,
+                explicit_cancel: state == JobState::Cancelled,
+                wake_retry: Arc::new(Notify::new()),
+                stage_tag: row.stage_tag,
+            };
+            if needs_db_update {
+                persist_slot(Some(&db), &slot);
+            }
+            inner.jobs.insert(id, slot);
+            restored += 1;
+        }
+        let next_needed = max_id.saturating_add(1).max(1);
+        let _ = self.next.fetch_max(next_needed, Ordering::SeqCst);
+        restored
     }
 
     pub fn create(&self, req: CopyRequest) -> (u64, CancellationToken) {
@@ -383,32 +983,44 @@ impl JobRegistry {
                 .unwrap_or(0),
             destination_changed: false,
             rev: 1,
+            attempt: Some(1),
+            max_attempts: Some(DEFAULT_COPY_MAX_ATTEMPTS),
+            next_retry_at_ms: None,
+            resumed_bytes: None,
+            bytes_transferred: None,
+            total_bytes: None,
+            verified: None,
+            failed_items: None,
         };
-        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        map.insert(
-            id,
-            JobSlot {
-                snap,
-                cancel: cancel.clone(),
-                cancel_emitted: false,
-            },
-        );
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let slot = JobSlot {
+            snap,
+            cancel: cancel.clone(),
+            cancel_emitted: false,
+            paused: false,
+            user_paused: false,
+            explicit_cancel: false,
+            wake_retry: Arc::new(Notify::new()),
+            stage_tag: None,
+        };
+        persist_slot(db.as_ref(), &slot);
+        inner.jobs.insert(id, slot);
         // Prune oldest finished jobs beyond the cap.
-        if map.len() > MAX_FINISHED_JOBS * 2 {
-            let mut finished: Vec<(u64, u64)> = map
+        if inner.jobs.len() > MAX_FINISHED_JOBS * 2 {
+            let mut finished: Vec<(u64, u64)> = inner
+                .jobs
                 .iter()
-                .filter(|(_, s)| {
-                    matches!(
-                        s.snap.state,
-                        JobState::Done | JobState::Failed | JobState::Cancelled
-                    )
-                })
+                .filter(|(_, s)| s.snap.state.is_terminal())
                 .map(|(id, s)| (*id, s.snap.created))
                 .collect();
             finished.sort_by_key(|(_, created)| *created);
             let excess = finished.len().saturating_sub(MAX_FINISHED_JOBS);
-            for (id, _) in finished.into_iter().take(excess) {
-                map.remove(&id);
+            for (pruned_id, _) in finished.into_iter().take(excess) {
+                inner.jobs.remove(&pruned_id);
+            }
+            if let Some(ref db) = db {
+                let _ = db.prune_terminal_jobs(Some(JOB_KIND_BROWSER_COPY), MAX_FINISHED_JOBS);
             }
         }
         (id, cancel)
@@ -416,16 +1028,21 @@ impl JobRegistry {
 
     /// Queued → Running. Returns `Err(BeginResult::Cancelled { emit })` when
     /// the job was cancelled while queued (then it never starts — plugin:
-    /// queued jobs are cancelled without starting).
+    /// queued jobs are cancelled without starting). Returns `Err(None)` when
+    /// the job is paused or missing.
     pub fn begin_or_cancelled(
         &self,
         id: u64,
     ) -> Result<(CopyRequest, CancellationToken, u64), Option<BeginResult>> {
-        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(slot) = map.get_mut(&id) else {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let Some(slot) = inner.jobs.get_mut(&id) else {
             return Err(None);
         };
-        if slot.cancel.is_cancelled() {
+        if slot.paused || slot.snap.state == JobState::Paused {
+            return Err(None);
+        }
+        if slot.cancel.is_cancelled() || slot.explicit_cancel {
             slot.snap.state = JobState::Cancelled;
             if slot.snap.error.is_none() {
                 slot.snap.error = Some("Cancelled".to_string());
@@ -435,13 +1052,22 @@ impl JobRegistry {
             if emit {
                 slot.snap.rev = slot.snap.rev.saturating_add(1);
             }
+            persist_slot(db.as_ref(), slot);
             return Err(Some(BeginResult::Cancelled {
                 emit,
                 rev: slot.snap.rev,
             }));
         }
         slot.snap.state = JobState::Running;
+        slot.snap.next_retry_at_ms = None;
+        if slot.snap.attempt.is_none() {
+            slot.snap.attempt = Some(1);
+        }
+        if slot.snap.max_attempts.is_none() {
+            slot.snap.max_attempts = Some(DEFAULT_COPY_MAX_ATTEMPTS);
+        }
         slot.snap.rev = slot.snap.rev.saturating_add(1);
+        persist_slot(db.as_ref(), slot);
         Ok((
             slot.snap.request.clone(),
             slot.cancel.clone(),
@@ -454,18 +1080,324 @@ impl JobRegistry {
         self.begin_or_cancelled(id).ok().map(|(r, c, _)| (r, c))
     }
 
-    /// Cancel a queued or running job. Queued jobs flip straight to
-    /// Cancelled immediately (Finding #36); running jobs see the token at the
-    /// next chunk boundary.
-    pub fn cancel_with_outcome(&self, id: u64) -> CancelOutcome {
-        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        match map.get_mut(&id) {
-            Some(slot) => {
+    /// Transition a `Retrying` job back to `Running` for its next automatic
+    /// attempt with a fresh `CancellationToken`.
+    pub fn begin_next_attempt(&self, id: u64) -> Option<(CancellationToken, u32, u32, u64)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let slot = inner.jobs.get_mut(&id)?;
+        if slot.paused || slot.explicit_cancel || slot.snap.state.is_terminal() {
+            return None;
+        }
+        let next_attempt = slot.snap.attempt.unwrap_or(1).saturating_add(1);
+        let max_attempts = slot.snap.max_attempts.unwrap_or(DEFAULT_COPY_MAX_ATTEMPTS);
+        slot.cancel = CancellationToken::new();
+        slot.snap.state = JobState::Running;
+        slot.snap.attempt = Some(next_attempt);
+        slot.snap.max_attempts = Some(max_attempts);
+        slot.snap.next_retry_at_ms = None;
+        slot.snap.error = None;
+        slot.snap.kind = None;
+        slot.snap.rev = slot.snap.rev.saturating_add(1);
+        persist_slot(db.as_ref(), slot);
+        Some((
+            slot.cancel.clone(),
+            next_attempt,
+            max_attempts,
+            slot.snap.rev,
+        ))
+    }
+
+    /// Mark a running job as `Retrying` with backoff schedule metadata.
+    pub fn mark_retrying(
+        &self,
+        id: u64,
+        attempt: u32,
+        max_attempts: u32,
+        next_retry_at_ms: i64,
+        err: &BrowserError,
+    ) -> Option<(u64, Arc<Notify>)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let slot = inner.jobs.get_mut(&id)?;
+        if slot.paused || slot.explicit_cancel {
+            return None;
+        }
+        slot.snap.state = JobState::Retrying;
+        slot.snap.attempt = Some(attempt);
+        slot.snap.max_attempts = Some(max_attempts);
+        slot.snap.next_retry_at_ms = Some(next_retry_at_ms);
+        slot.snap.error = Some(err.message.clone());
+        slot.snap.kind = Some(err.kind);
+        slot.snap.rate.clear();
+        slot.snap.rev = slot.snap.rev.saturating_add(1);
+        persist_slot(db.as_ref(), slot);
+        Some((slot.snap.rev, Arc::clone(&slot.wake_retry)))
+    }
+
+    /// Pause an active, queued, or retrying job while preserving resumable state.
+    pub fn pause_job(&self, id: u64, user_initiated: bool) -> Result<PauseOutcome, BrowserError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let Some(slot) = inner.jobs.get_mut(&id) else {
+            return Err(BrowserError::new(
+                ErrorKind::Notfound,
+                format!("no such job: {id}"),
+            ));
+        };
+        if slot.snap.state.is_terminal() {
+            return Err(BrowserError::other(format!(
+                "job {id} has already finished and cannot be paused"
+            )));
+        }
+        if slot.snap.state == JobState::Paused {
+            slot.user_paused |= user_initiated;
+            return Ok(PauseOutcome {
+                already_paused: true,
+                paused_immediately: false,
+                rev: slot.snap.rev,
+            });
+        }
+        slot.paused = true;
+        slot.user_paused = user_initiated;
+        slot.cancel.cancel();
+        slot.wake_retry.notify_one();
+        let immediate = matches!(slot.snap.state, JobState::Queued | JobState::Retrying);
+        if immediate {
+            slot.snap.state = JobState::Paused;
+            slot.snap.next_retry_at_ms = None;
+            slot.snap.rate.clear();
+            slot.snap.file.clear();
+            slot.snap.rev = slot.snap.rev.saturating_add(1);
+            persist_slot(db.as_ref(), slot);
+        }
+        Ok(PauseOutcome {
+            already_paused: false,
+            paused_immediately: immediate,
+            rev: slot.snap.rev,
+        })
+    }
+
+    /// Finalize pausing a running job once its in-flight attempt unwinds.
+    pub fn finish_paused(&self, id: u64) -> Option<u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let slot = inner.jobs.get_mut(&id)?;
+        slot.paused = true;
+        slot.snap.state = JobState::Paused;
+        slot.snap.next_retry_at_ms = None;
+        slot.snap.rate.clear();
+        slot.snap.file.clear();
+        slot.snap.rev = slot.snap.rev.saturating_add(1);
+        persist_slot(db.as_ref(), slot);
+        Some(slot.snap.rev)
+    }
+
+    pub fn is_paused(&self, id: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .jobs
+            .get(&id)
+            .is_some_and(|s| s.paused || s.snap.state == JobState::Paused)
+    }
+
+    pub fn is_explicitly_cancelled(&self, id: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.jobs.get(&id).is_some_and(|s| s.explicit_cancel)
+    }
+
+    /// Resume a `Paused` job (transitions to `Queued`) or immediately wake a
+    /// `Retrying` job from backoff sleep.
+    pub fn resume_job(&self, id: u64) -> Result<ResumeOutcome, BrowserError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let Some(slot) = inner.jobs.get_mut(&id) else {
+            return Err(BrowserError::new(
+                ErrorKind::Notfound,
+                format!("no such job: {id}"),
+            ));
+        };
+        match slot.snap.state {
+            JobState::Paused => {
+                slot.paused = false;
+                slot.user_paused = false;
+                slot.explicit_cancel = false;
+                slot.cancel_emitted = false;
+                slot.cancel = CancellationToken::new();
+                slot.snap.state = JobState::Queued;
+                slot.snap.error = None;
+                slot.snap.kind = None;
+                slot.snap.next_retry_at_ms = None;
+                slot.snap.rev = slot.snap.rev.saturating_add(1);
+                persist_slot(db.as_ref(), slot);
+                Ok(ResumeOutcome::Requeued { rev: slot.snap.rev })
+            }
+            JobState::Retrying => {
+                slot.snap.next_retry_at_ms = None;
+                slot.snap.rev = slot.snap.rev.saturating_add(1);
+                slot.wake_retry.notify_one();
+                persist_slot(db.as_ref(), slot);
+                Ok(ResumeOutcome::WokeRetrying { rev: slot.snap.rev })
+            }
+            other => Err(BrowserError::other(format!(
+                "job {id} is {other:?} and cannot be resumed"
+            ))),
+        }
+    }
+
+    /// Re-enqueue a failed or cancelled job — or only its `failed_items` when
+    /// `only_failed` is `true` — returning the updated [`CopyJobSnapshot`].
+    pub fn retry_job(&self, id: u64, only_failed: bool) -> Result<CopyJobSnapshot, BrowserError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let Some(slot) = inner.jobs.get_mut(&id) else {
+            return Err(BrowserError::new(
+                ErrorKind::Notfound,
+                format!("no such job: {id}"),
+            ));
+        };
+        if matches!(
+            slot.snap.state,
+            JobState::Queued | JobState::Running | JobState::Retrying
+        ) {
+            return Err(BrowserError::other(format!(
+                "job {id} is already active and cannot be retried"
+            )));
+        }
+        if only_failed {
+            if let Some(ref failed) = slot.snap.failed_items {
+                let mut narrowed = Vec::new();
+                for item in failed {
+                    let top = item.name.split('/').next().unwrap_or(&item.name);
+                    if !top.is_empty() && !narrowed.iter().any(|existing| existing == top) {
+                        narrowed.push(top.to_string());
+                    }
+                }
+                if !narrowed.is_empty() {
+                    slot.snap.request.names = narrowed;
+                    slot.snap.label = job_label(&slot.snap.request);
+                } else if slot.snap.state == JobState::Done {
+                    return Err(BrowserError::other(format!(
+                        "job {id} has no failed items to retry"
+                    )));
+                }
+            } else if slot.snap.state == JobState::Done {
+                return Err(BrowserError::other(format!(
+                    "job {id} has no failed items to retry"
+                )));
+            }
+        } else if slot.snap.state == JobState::Done {
+            return Err(BrowserError::other(format!(
+                "job {id} already completed successfully"
+            )));
+        }
+
+        slot.cancel = CancellationToken::new();
+        slot.cancel_emitted = false;
+        slot.paused = false;
+        slot.user_paused = false;
+        slot.explicit_cancel = false;
+        slot.snap.state = JobState::Queued;
+        slot.snap.pct = 0;
+        slot.snap.rate.clear();
+        slot.snap.file.clear();
+        slot.snap.skipped = 0;
+        slot.snap.error = None;
+        slot.snap.kind = None;
+        slot.snap.names = None;
+        slot.snap.attempt = Some(1);
+        slot.snap.max_attempts = Some(DEFAULT_COPY_MAX_ATTEMPTS);
+        slot.snap.next_retry_at_ms = None;
+        slot.snap.failed_items = None;
+        slot.snap.verified = None;
+        slot.snap.rev = slot.snap.rev.saturating_add(1);
+        persist_slot(db.as_ref(), slot);
+        if let Some(ref db) = db {
+            let _ = db.delete_job_items(&id.to_string());
+        }
+        Ok(slot.snap.clone())
+    }
+
+    /// Wake all jobs currently in `Retrying` backoff sleep and re-queue any
+    /// system/restart auto-paused jobs (respecting user-initiated pauses).
+    /// Returns `(woken_retrying_count, requeued_auto_paused_ids)`.
+    pub fn wake_stalled(&self) -> (u32, Vec<(u64, u64)>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let mut woken_retrying = 0u32;
+        let mut requeued = Vec::new();
+        for (&id, slot) in inner.jobs.iter_mut() {
+            if slot.snap.state == JobState::Retrying {
+                slot.snap.next_retry_at_ms = None;
+                slot.snap.rev = slot.snap.rev.saturating_add(1);
+                slot.wake_retry.notify_one();
+                persist_slot(db.as_ref(), slot);
+                woken_retrying = woken_retrying.saturating_add(1);
+            } else if slot.snap.state == JobState::Paused && !slot.user_paused {
+                slot.paused = false;
+                slot.explicit_cancel = false;
+                slot.cancel_emitted = false;
+                slot.cancel = CancellationToken::new();
+                slot.snap.state = JobState::Queued;
+                slot.snap.error = None;
+                slot.snap.next_retry_at_ms = None;
+                slot.snap.rev = slot.snap.rev.saturating_add(1);
+                persist_slot(db.as_ref(), slot);
+                requeued.push((id, slot.snap.rev));
+            }
+        }
+        (woken_retrying, requeued)
+    }
+
+    /// Pause and checkpoint all active (`Queued`, `Running`, `Retrying`) jobs
+    /// into `StateDb` during graceful window close / app shutdown.
+    pub fn pause_all_active_for_shutdown(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let mut count = 0usize;
+        for slot in inner.jobs.values_mut() {
+            if matches!(
+                slot.snap.state,
+                JobState::Queued | JobState::Running | JobState::Retrying
+            ) {
+                slot.paused = true;
+                slot.user_paused = false;
                 slot.cancel.cancel();
+                slot.wake_retry.notify_one();
+                slot.snap.state = JobState::Paused;
+                slot.snap.next_retry_at_ms = None;
+                slot.snap.rate.clear();
+                slot.snap.file.clear();
+                slot.snap.error = Some("Paused on app exit — click Resume to continue".to_string());
+                slot.snap.rev = slot.snap.rev.saturating_add(1);
+                persist_slot(db.as_ref(), slot);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Cancel a queued, running, retrying, or paused job. Non-running jobs flip
+    /// straight to `Cancelled` immediately (Finding #36); running jobs see the
+    /// token at the next chunk boundary.
+    pub fn cancel_with_outcome(&self, id: u64) -> CancelOutcome {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        match inner.jobs.get_mut(&id) {
+            Some(slot) => {
+                slot.explicit_cancel = true;
+                slot.paused = false;
+                slot.user_paused = false;
+                slot.cancel.cancel();
+                slot.wake_retry.notify_one();
                 let mut cancelled_queued = false;
-                if slot.snap.state == JobState::Queued {
+                if matches!(
+                    slot.snap.state,
+                    JobState::Queued | JobState::Retrying | JobState::Paused
+                ) {
                     slot.snap.state = JobState::Cancelled;
                     slot.snap.error = Some("Cancelled".to_string());
+                    slot.snap.next_retry_at_ms = None;
                     slot.snap.destination_changed = false;
                     slot.snap.file.clear();
                     if !slot.cancel_emitted {
@@ -473,6 +1405,7 @@ impl JobRegistry {
                         slot.snap.rev = slot.snap.rev.saturating_add(1);
                         cancelled_queued = true;
                     }
+                    persist_slot(db.as_ref(), slot);
                 }
                 CancelOutcome {
                     found: true,
@@ -493,12 +1426,43 @@ impl JobRegistry {
         self.cancel_with_outcome(id).found
     }
 
+    pub fn set_total_bytes(&self, id: u64, total_bytes: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        if let Some(slot) = inner.jobs.get_mut(&id) {
+            slot.snap.total_bytes = Some(total_bytes);
+            if let Some(ref db) = db {
+                let _ = db.update_job_progress(
+                    &id.to_string(),
+                    slot.snap.bytes_transferred.unwrap_or(0),
+                    total_bytes,
+                    slot.snap.resumed_bytes.unwrap_or(0),
+                    state_db::now_ms(),
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_failed_items(&self, id: u64, items: Vec<FailedItemSnapshot>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        if let Some(slot) = inner.jobs.get_mut(&id) {
+            slot.snap.failed_items = if items.is_empty() { None } else { Some(items) };
+            slot.snap.rev = slot.snap.rev.saturating_add(1);
+            persist_slot(db.as_ref(), slot);
+        }
+    }
+
     pub fn update_progress(&self, id: u64, pct: u8, rate: String, file: String) -> u64 {
-        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(slot) = map.get_mut(&id) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(slot) = inner.jobs.get_mut(&id) {
             slot.snap.pct = pct;
             slot.snap.rate = rate;
             slot.snap.file = file;
+            if let Some(total) = slot.snap.total_bytes {
+                slot.snap.bytes_transferred = Some((total.saturating_mul(pct as u64)) / 100);
+            }
             slot.snap.rev = slot.snap.rev.saturating_add(1);
             return slot.snap.rev;
         }
@@ -506,22 +1470,31 @@ impl JobRegistry {
     }
 
     pub fn finish_done(&self, id: u64, skipped: u32) -> u64 {
-        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(slot) = map.get_mut(&id) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        if let Some(slot) = inner.jobs.get_mut(&id) {
             slot.snap.state = JobState::Done;
             slot.snap.pct = 100;
             slot.snap.skipped = skipped;
             slot.snap.destination_changed = true;
+            slot.snap.next_retry_at_ms = None;
+            slot.snap.error = None;
+            slot.snap.kind = None;
             slot.snap.file.clear();
+            if let Some(total) = slot.snap.total_bytes {
+                slot.snap.bytes_transferred = Some(total);
+            }
             slot.snap.rev = slot.snap.rev.saturating_add(1);
+            persist_slot(db.as_ref(), slot);
             return slot.snap.rev;
         }
         0
     }
 
     pub fn finish_failed(&self, id: u64, err: &BrowserError, cancelled: bool) -> u64 {
-        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(slot) = map.get_mut(&id) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        if let Some(slot) = inner.jobs.get_mut(&id) {
             slot.snap.state = if cancelled {
                 JobState::Cancelled
             } else {
@@ -531,16 +1504,18 @@ impl JobRegistry {
             slot.snap.kind = Some(err.kind);
             slot.snap.names = err.names.clone();
             slot.snap.destination_changed = err.destination_changed.unwrap_or(false);
+            slot.snap.next_retry_at_ms = None;
             slot.snap.file.clear();
             slot.snap.rev = slot.snap.rev.saturating_add(1);
+            persist_slot(db.as_ref(), slot);
             return slot.snap.rev;
         }
         0
     }
 
     pub fn snapshots(&self) -> Vec<CopyJobSnapshot> {
-        let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let mut v: Vec<CopyJobSnapshot> = map.values().map(|s| s.snap.clone()).collect();
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut v: Vec<CopyJobSnapshot> = inner.jobs.values().map(|s| s.snap.clone()).collect();
         v.sort_by_key(|s| s.id);
         v
     }
@@ -548,8 +1523,16 @@ impl JobRegistry {
     /// One job's snapshot (M2a: the finish-notification builder reads the
     /// settled job without cloning the whole registry).
     pub fn snapshot(&self, id: u64) -> Option<CopyJobSnapshot> {
-        let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        map.get(&id).map(|s| s.snap.clone())
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.jobs.get(&id).map(|s| s.snap.clone())
+    }
+
+    fn is_job_active(&self, id: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .jobs
+            .get(&id)
+            .is_some_and(|s| !s.snap.state.is_terminal())
     }
 }
 
@@ -557,6 +1540,230 @@ impl Default for JobRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Safe startup orphan staging lease GC (strict O_NOFOLLOW + UID + 0700 + txid)
+// ---------------------------------------------------------------------------
+
+fn valid_stage_name(name: &str) -> bool {
+    name.starts_with(STAGE_PREFIX)
+        && name.len() > STAGE_PREFIX.len()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name != "."
+        && name != ".."
+}
+
+#[cfg(unix)]
+fn verify_local_stage_for_gc(stage_path: &Path) -> Result<bool, std::io::Error> {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_dir = CString::new(stage_path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+    let dfd_raw = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dfd_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    // SAFETY: `dfd_raw` is a freshly opened valid file descriptor.
+    let dfd = unsafe { OwnedFd::from_raw_fd(dfd_raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&dfd), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    let owned_by_me = st.st_uid == unsafe { libc::geteuid() };
+    // Require private 0700 permissions (allowing SGID bit 02700 inherited from parent dir,
+    // never any group/other access bits).
+    let mode_bits = st.st_mode & 0o5777;
+    let mode_ok = mode_bits == 0o0700 || mode_bits == 0o2700;
+    if !is_dir || !owned_by_me || !mode_ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing GC of '{}': dir={is_dir} owner={owned_by_me} mode={:04o}",
+                stage_path.display(),
+                mode_bits
+            ),
+        ));
+    }
+
+    // Verify `.tailfiles-txid` marker exists inside the held dirfd via O_NOFOLLOW.
+    let marker_c = CString::new(".tailfiles-txid").expect("static marker has no nul");
+    let mfd_raw = unsafe {
+        libc::openat(
+            std::os::fd::AsRawFd::as_raw_fd(&dfd),
+            marker_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if mfd_raw < 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing GC of '{}': missing or unsafe .tailfiles-txid marker",
+                stage_path.display()
+            ),
+        ));
+    }
+    // SAFETY: `mfd_raw` is a freshly opened valid file descriptor.
+    let mfd = unsafe { OwnedFd::from_raw_fd(mfd_raw) };
+    let mut mst: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&mfd), &mut mst) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (mst.st_mode & libc::S_IFMT) != libc::S_IFREG || mst.st_uid != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing GC of '{}': .tailfiles-txid is not a user-owned regular file",
+                stage_path.display()
+            ),
+        ));
+    }
+    let marker_file = std::fs::File::from(mfd);
+    let mut buf = String::new();
+    marker_file.take(256).read_to_string(&mut buf)?;
+    let txid = buf.trim();
+    if txid.is_empty()
+        || !txid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing GC of '{}': invalid .tailfiles-txid content",
+                stage_path.display()
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn verify_local_stage_for_gc(stage_path: &Path) -> Result<bool, std::io::Error> {
+    let meta = match std::fs::symlink_metadata(stage_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing GC of '{}': not a real directory",
+                stage_path.display()
+            ),
+        ));
+    }
+    let marker = stage_path.join(".tailfiles-txid");
+    let mmeta = std::fs::symlink_metadata(&marker)?;
+    if mmeta.file_type().is_symlink() || !mmeta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing GC of '{}': .tailfiles-txid is not a regular file",
+                stage_path.display()
+            ),
+        ));
+    }
+    let content = std::fs::read_to_string(&marker)?;
+    let txid = content.trim();
+    if txid.is_empty()
+        || !txid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing GC of '{}': invalid .tailfiles-txid content",
+                stage_path.display()
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+/// Safely garbage-collect expired local `staging_leases` recorded in `StateDb`.
+/// Never performs blind glob deletes: every candidate must have an expired DB
+/// lease, a valid `.tailfiles-incoming-*` basename, a non-active owning job,
+/// and pass `O_NOFOLLOW`, owner-UID, `0700` mode, and `.tailfiles-txid` marker
+/// verification before removal.
+pub(crate) fn gc_expired_local_staging_leases(
+    db: &StateDb,
+    jobs: &JobRegistry,
+    now_ms: i64,
+) -> usize {
+    let expired = match db.list_expired_staging_leases(now_ms) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("staging GC: failed to query expired staging leases: {e}");
+            return 0;
+        }
+    };
+    let mut removed_count = 0usize;
+    for lease in expired {
+        if lease.kind != LOCAL_TARGET && lease.host_key != LOCAL_TARGET {
+            continue;
+        }
+        if !valid_stage_name(&lease.stage_name) {
+            log::warn!(
+                "staging GC: refusing lease '{}' with invalid stage_name {:?}",
+                lease.lease_id,
+                lease.stage_name
+            );
+            continue;
+        }
+        if let Some(ref jid_str) = lease.job_id {
+            if let Ok(jid) = jid_str.parse::<u64>() {
+                if jobs.is_job_active(jid) {
+                    continue;
+                }
+            }
+        }
+        let stage_path = Path::new(&lease.dir_path).join(&lease.stage_name);
+        match verify_local_stage_for_gc(&stage_path) {
+            Ok(false) => {
+                // Already gone on disk — clean up the stale lease row.
+                let _ = db.delete_staging_lease(&lease.lease_id);
+            }
+            Ok(true) => match std::fs::remove_dir_all(&stage_path) {
+                Ok(()) => {
+                    let _ = db.delete_staging_lease(&lease.lease_id);
+                    removed_count += 1;
+                    log::info!(
+                        "staging GC: removed expired local stage '{}'",
+                        stage_path.display()
+                    );
+                }
+                Err(e) => {
+                    log::warn!(
+                        "staging GC: failed to remove expired stage '{}': {e}",
+                        stage_path.display()
+                    );
+                }
+            },
+            Err(e) => {
+                log::warn!("staging GC: skipped '{}': {e}", stage_path.display());
+            }
+        }
+    }
+    removed_count
 }
 
 /// Queue-row label: "report.pdf → /Downloads @ studio-mac" (plugin row shape).
@@ -626,8 +1833,48 @@ fn notify_finish(app: &AppHandle, state: &BrowserState, id: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Shared state
+// Per-destination-host scheduler & shared state
 // ---------------------------------------------------------------------------
+
+/// Routes jobs to per-destination FIFO worker channels so jobs targeting
+/// different destination hosts run in parallel while jobs targeting the same
+/// destination serialize safely.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PerDestinationScheduler<F> {
+    workers: Mutex<HashMap<String, mpsc::UnboundedSender<u64>>>,
+    runner: Arc<F>,
+}
+
+impl<F, Fut> PerDestinationScheduler<F>
+where
+    F: Fn(u64) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    pub(crate) fn new(runner: F) -> Self {
+        Self {
+            workers: Mutex::new(HashMap::new()),
+            runner: Arc::new(runner),
+        }
+    }
+
+    pub(crate) fn dispatch(&self, dst_key: String, id: u64) {
+        let mut workers = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tx) = workers.get(&dst_key) {
+            if tx.send(id).is_ok() {
+                return;
+            }
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let runner = Arc::clone(&self.runner);
+        tokio::spawn(async move {
+            while let Some(job_id) = rx.recv().await {
+                (runner)(job_id).await;
+            }
+        });
+        let _ = tx.send(id);
+        workers.insert(dst_key, tx);
+    }
+}
 
 pub struct BrowserState {
     pub ctx: Arc<SessionCtx>,
@@ -664,6 +1911,74 @@ impl BrowserState {
         }
     }
 
+    /// Hydrate `JobRegistry` from `state_db::global_state_db()` on startup so
+    /// interrupted/paused/resumable jobs survive restarts cleanly.
+    pub fn hydrate_from_state_db(&self) -> usize {
+        if let Some(db) = state_db::global_state_db() {
+            let count = self.jobs.attach_and_hydrate(db);
+            if count > 0 {
+                log::info!("browser startup: restored {count} persisted copy job(s) from state.db");
+            }
+            count
+        } else {
+            0
+        }
+    }
+
+    /// Run safe startup orphan staging GC on expired local `staging_leases`.
+    pub fn spawn_startup_staging_gc(&self) {
+        let Some(db) = state_db::global_state_db() else {
+            return;
+        };
+        let jobs = Arc::clone(&self.jobs);
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let removed = gc_expired_local_staging_leases(&db, &jobs, state_db::now_ms());
+                if removed > 0 {
+                    log::info!("browser startup: cleaned {removed} expired local staging dir(s)");
+                }
+            })
+            .await;
+        });
+    }
+
+    /// Pause and checkpoint all active browser copy jobs on graceful exit.
+    pub fn pause_all_for_shutdown(&self) -> usize {
+        let paused = self.jobs.pause_all_active_for_shutdown();
+        self.job_permits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        paused
+    }
+
+    /// Immediately wake stalled/retrying jobs (and auto-paused jobs) after OS
+    /// sleep/wake or network reconnect.
+    pub fn resume_stalled(&self, app: &AppHandle) -> u32 {
+        let (woken_retrying, requeued) = self.jobs.wake_stalled();
+        let mut total = woken_retrying;
+        for (id, rev) in requeued {
+            match self.drain.try_admit() {
+                Ok(permit) => {
+                    self.store_job_permit(id, permit);
+                    if self.queue_tx.send(id).is_ok() {
+                        let _ = app.emit(
+                            COPY_EVENT,
+                            CopyEvent::resumed(id, JobState::Queued).with_rev(rev),
+                        );
+                        total = total.saturating_add(1);
+                    } else {
+                        let _ = self.take_job_permit(id);
+                    }
+                }
+                Err(_) => {
+                    let _ = self.jobs.finish_paused(id);
+                }
+            }
+        }
+        total
+    }
+
     pub(crate) fn store_job_permit(&self, id: u64, permit: crate::DrainPermit) {
         self.job_permits
             .lock()
@@ -678,8 +1993,9 @@ impl BrowserState {
             .remove(&id)
     }
 
-    /// Spawn the serial queue pump. Called once from tauri setup; jobs then
-    /// run in Rust regardless of webview lifecycle.
+    /// Spawn the per-destination-host queue dispatcher. Called once from tauri
+    /// setup; jobs to different destination hosts execute in parallel while
+    /// jobs to the same destination serialize safely in FIFO order.
     pub fn start_pump(self: &Arc<Self>, app: AppHandle) {
         let mut rx_guard = self.queue_rx.lock().unwrap_or_else(|p| p.into_inner());
         let Some(mut rx) = rx_guard.take() else {
@@ -689,9 +2005,22 @@ impl BrowserState {
         drop(rx_guard);
         let me = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            // Serial: exactly one copy at a time (plugin invariant §4.18).
+            let app_for_workers = app.clone();
+            let state_for_workers = Arc::clone(&me);
+            let scheduler = PerDestinationScheduler::new(move |job_id| {
+                let app = app_for_workers.clone();
+                let state = Arc::clone(&state_for_workers);
+                async move {
+                    run_job(&app, &state, job_id).await;
+                }
+            });
             while let Some(id) = rx.recv().await {
-                run_job(&app, &me, id).await;
+                let dst_key = me
+                    .jobs
+                    .snapshot(id)
+                    .map(|s| destination_queue_key(&s.request))
+                    .unwrap_or_else(|| LOCAL_TARGET.to_string());
+                scheduler.dispatch(dst_key, id);
             }
         });
     }
@@ -770,7 +2099,7 @@ async fn open_side(
 async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
     // Hold the job's UpdateDrainGate permit until this copy settles (Finding #3).
     let _drain_permit = state.take_job_permit(id);
-    let (req, cancel, start_rev) = match state.jobs.begin_or_cancelled(id) {
+    let (req, mut cancel, start_rev) = match state.jobs.begin_or_cancelled(id) {
         Ok(triple) => triple,
         Err(Some(BeginResult::Cancelled { emit, rev })) => {
             if emit {
@@ -780,33 +2109,181 @@ async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
         }
         Err(None) => return,
     };
+    let initial_snap = state.jobs.snapshot(id);
+    let mut attempt = initial_snap.as_ref().and_then(|s| s.attempt).unwrap_or(1);
+    let max_attempts = initial_snap
+        .as_ref()
+        .and_then(|s| s.max_attempts)
+        .unwrap_or(DEFAULT_COPY_MAX_ATTEMPTS);
     let _ = app.emit(
         COPY_EVENT,
-        CopyEvent::start(id, req.names.len() as u32).with_rev(start_rev),
+        CopyEvent::start(id, req.names.len() as u32)
+            .with_attempt(attempt, max_attempts)
+            .with_rev(start_rev),
     );
 
-    let result = execute_copy(app, state, id, &req, &cancel).await;
-    match result {
-        Ok(skipped) => {
-            let rev = state.jobs.finish_done(id, skipped);
-            let _ = app.emit(COPY_EVENT, CopyEvent::done_ok(id, skipped).with_rev(rev));
-            // M2a: desktop notification when the job settles done.
-            notify_finish(app, state, id);
-        }
-        Err(e) => {
-            let cancelled = transfer::is_cancelled(&e) || cancel.is_cancelled();
-            let rev = state.jobs.finish_failed(id, &e, cancelled);
-            let event = if cancelled {
-                CopyEvent::done_cancelled_with_error(id, &e).with_rev(rev)
-            } else {
-                CopyEvent::done_err(id, &e).with_rev(rev)
-            };
-            let _ = app.emit(COPY_EVENT, event);
-            if !cancelled {
-                // M2a: desktop notification when the job settles failed
-                // (cancels are user-initiated — the queue row is feedback).
+    loop {
+        let result = execute_copy(app, state, id, &req, &cancel).await;
+        match result {
+            Ok(skipped) => {
+                let rev = state.jobs.finish_done(id, skipped);
+                let _ = app.emit(COPY_EVENT, CopyEvent::done_ok(id, skipped).with_rev(rev));
+                // M2a: desktop notification when the job settles done.
                 notify_finish(app, state, id);
+                return;
             }
+            Err(e) => {
+                if state.jobs.is_paused(id) {
+                    if let Some(rev) = state.jobs.finish_paused(id) {
+                        let _ = app.emit(COPY_EVENT, CopyEvent::paused(id).with_rev(rev));
+                    }
+                    return;
+                }
+                let cancelled = transfer::is_cancelled(&e)
+                    || state.jobs.is_explicitly_cancelled(id)
+                    || cancel.is_cancelled();
+                if !cancelled && is_transient_copy_error(&e) && attempt < max_attempts {
+                    let jitter: f64 = rand::Rng::random::<f64>(&mut rand::rng());
+                    let delay_ms = copy_retry_backoff_ms(attempt.saturating_sub(1), jitter);
+                    let next_retry_at_ms = state_db::now_ms().saturating_add(delay_ms as i64);
+                    if let Some((rev, wake_notify)) =
+                        state
+                            .jobs
+                            .mark_retrying(id, attempt, max_attempts, next_retry_at_ms, &e)
+                    {
+                        let _ = app.emit(
+                            COPY_EVENT,
+                            CopyEvent::retrying(id, attempt, max_attempts, next_retry_at_ms, &e)
+                                .with_rev(rev),
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {}
+                            _ = wake_notify.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                        }
+                        if state.jobs.is_paused(id) {
+                            if let Some(pause_rev) = state.jobs.finish_paused(id) {
+                                let _ =
+                                    app.emit(COPY_EVENT, CopyEvent::paused(id).with_rev(pause_rev));
+                            }
+                            return;
+                        }
+                        if state.jobs.is_explicitly_cancelled(id) || cancel.is_cancelled() {
+                            let cancel_err =
+                                BrowserError::other("Cancelled").with_destination_changed(false);
+                            let cancel_rev = state.jobs.finish_failed(id, &cancel_err, true);
+                            let _ = app.emit(
+                                COPY_EVENT,
+                                CopyEvent::done_cancelled(id).with_rev(cancel_rev),
+                            );
+                            return;
+                        }
+                        if let Some((next_cancel, next_attempt, max_att, next_rev)) =
+                            state.jobs.begin_next_attempt(id)
+                        {
+                            cancel = next_cancel;
+                            attempt = next_attempt;
+                            let _ = app.emit(
+                                COPY_EVENT,
+                                CopyEvent::resumed(id, JobState::Running)
+                                    .with_attempt(attempt, max_att)
+                                    .with_rev(next_rev),
+                            );
+                            continue;
+                        }
+                        return;
+                    }
+                }
+                let rev = state.jobs.finish_failed(id, &e, cancelled);
+                let event = if cancelled {
+                    CopyEvent::done_cancelled_with_error(id, &e).with_rev(rev)
+                } else {
+                    CopyEvent::done_err(id, &e).with_rev(rev)
+                };
+                let _ = app.emit(COPY_EVENT, event);
+                if !cancelled {
+                    // M2a: desktop notification when the job settles failed
+                    // (cancels are user-initiated — the queue row is feedback).
+                    notify_finish(app, state, id);
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Pre-validate source items and discover local total byte size BEFORE opening
+/// `dst_side` so missing/unreadable/cancelled sources fail fast without holding
+/// an idle remote destination SSH session open.
+async fn discover_source_before_dst(
+    state: &BrowserState,
+    id: u64,
+    src_side: &OwnedSide,
+    req: &CopyRequest,
+    cancel: &CancellationToken,
+) -> Result<(), BrowserError> {
+    if cancel.is_cancelled() {
+        return Err(BrowserError::other("Cancelled").with_destination_changed(false));
+    }
+    match src_side {
+        OwnedSide::Local => {
+            #[cfg(unix)]
+            {
+                let src_dir = req.src_dir.clone();
+                let names = req.names.clone();
+                let cancel_flag =
+                    Arc::new(std::sync::atomic::AtomicBool::new(cancel.is_cancelled()));
+                let cancel_flag_bg = Arc::clone(&cancel_flag);
+                let mut handle = tokio::task::spawn_blocking(move || {
+                    transfer::local_side::total_size_cancellable(
+                        &src_dir,
+                        &names,
+                        &cancel_flag_bg,
+                        &[],
+                    )
+                });
+                let total = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        return Err(BrowserError::other("Cancelled").with_destination_changed(false));
+                    }
+                    res = &mut handle => {
+                        res.map_err(|e| BrowserError::other(format!("source discovery failed: {e}")))??
+                    }
+                };
+                state.jobs.set_total_bytes(id, total);
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (state, id);
+                Ok(())
+            }
+        }
+        OwnedSide::Remote(remote) => {
+            for name in &req.names {
+                if cancel.is_cancelled() {
+                    return Err(BrowserError::other("Cancelled").with_destination_changed(false));
+                }
+                let path = transfer::join_remote(&req.src_dir, name);
+                let stat = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(BrowserError::other("Cancelled").with_destination_changed(false));
+                    }
+                    res = remote.transport.lstat(&path) => res?,
+                };
+                if stat.is_none() {
+                    return Err(BrowserError::new(
+                        ErrorKind::Notfound,
+                        format!("{name} no longer exists"),
+                    )
+                    .with_destination_changed(false));
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -833,6 +2310,13 @@ async fn execute_copy(
     let dst_same_as_src = req.dst_target == req.src_target
         && req.dst_user == req.src_user
         && req.dst_target != LOCAL_TARGET;
+    // Defer opening `dst_side` until after source discovery/planning succeeds
+    // so invalid/missing/cancelled sources fail fast without opening an idle
+    // destination SSH connection.
+    if let Err(e) = discover_source_before_dst(state, id, &src_side, req, cancel).await {
+        close_side(src_side).await;
+        return Err(e);
+    }
     let dst_side = if dst_same_as_src {
         None
     } else {
@@ -1175,6 +2659,101 @@ pub async fn browser_cancel_copy(
 #[tauri::command]
 pub fn browser_copy_jobs(state: State<'_, Arc<BrowserState>>) -> Vec<CopyJobSnapshot> {
     state.jobs.snapshots()
+}
+
+/// Re-enqueue a failed or cancelled copy job — or only its failed items when
+/// `only_failed == Some(true)`.
+#[tauri::command]
+pub async fn browser_copy_retry(
+    app: AppHandle,
+    state: State<'_, Arc<BrowserState>>,
+    id: JobIdArg,
+    only_failed: Option<bool>,
+) -> Result<CopyJobSnapshot, BrowserError> {
+    let job_id = id.parse_id()?;
+    let permit = state
+        .drain
+        .try_admit()
+        .map_err(|msg| BrowserError::new(ErrorKind::Other, msg))?;
+    let snap = state.jobs.retry_job(job_id, only_failed.unwrap_or(false))?;
+    state.store_job_permit(job_id, permit);
+    if state.queue_tx.send(job_id).is_err() {
+        let _ = state.take_job_permit(job_id);
+        return Err(BrowserError::other("the copy queue is not running"));
+    }
+    let _ = app.emit(
+        COPY_EVENT,
+        CopyEvent::resumed(job_id, JobState::Queued)
+            .with_attempt(
+                snap.attempt.unwrap_or(1),
+                snap.max_attempts.unwrap_or(DEFAULT_COPY_MAX_ATTEMPTS),
+            )
+            .with_rev(snap.rev),
+    );
+    Ok(snap)
+}
+
+/// Pause a queued, running, or retrying copy job cleanly while preserving
+/// resumable state.
+#[tauri::command]
+pub async fn browser_copy_pause(
+    app: AppHandle,
+    state: State<'_, Arc<BrowserState>>,
+    id: JobIdArg,
+) -> Result<(), BrowserError> {
+    let job_id = id.parse_id()?;
+    let outcome = state.jobs.pause_job(job_id, true)?;
+    if outcome.paused_immediately {
+        let _ = state.take_job_permit(job_id);
+        let _ = app.emit(COPY_EVENT, CopyEvent::paused(job_id).with_rev(outcome.rev));
+    }
+    Ok(())
+}
+
+/// Resume a paused copy job immediately (or wake a retrying job from backoff).
+#[tauri::command]
+pub async fn browser_copy_resume(
+    app: AppHandle,
+    state: State<'_, Arc<BrowserState>>,
+    id: JobIdArg,
+) -> Result<(), BrowserError> {
+    let job_id = id.parse_id()?;
+    let permit = state
+        .drain
+        .try_admit()
+        .map_err(|msg| BrowserError::new(ErrorKind::Other, msg))?;
+    match state.jobs.resume_job(job_id)? {
+        ResumeOutcome::Requeued { rev } => {
+            state.store_job_permit(job_id, permit);
+            if state.queue_tx.send(job_id).is_err() {
+                let _ = state.take_job_permit(job_id);
+                let _ = state.jobs.finish_paused(job_id);
+                return Err(BrowserError::other("the copy queue is not running"));
+            }
+            let _ = app.emit(
+                COPY_EVENT,
+                CopyEvent::resumed(job_id, JobState::Queued).with_rev(rev),
+            );
+        }
+        ResumeOutcome::WokeRetrying { rev } => {
+            drop(permit);
+            let _ = app.emit(
+                COPY_EVENT,
+                CopyEvent::resumed(job_id, JobState::Running).with_rev(rev),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Immediately wake retrying/stalled browser copy jobs (e.g. after OS
+/// sleep/wake or network reconnect). Returns the count of woken jobs.
+#[tauri::command]
+pub async fn browser_resume_stalled(
+    app: AppHandle,
+    state: State<'_, Arc<BrowserState>>,
+) -> Result<u32, BrowserError> {
+    Ok(state.resume_stalled(&app))
 }
 
 /// Create a folder. Windows uses a proven C# D/Z receive, never SFTP mkdir.
@@ -4134,5 +5713,415 @@ mod tests {
             verify_open_cache_dest(&slot, &safe)
                 .expect("sanitized name must pass strict containment");
         }
+    }
+
+    #[test]
+    fn wave2_copy_job_snapshot_wire_contract_and_job_id_arg() {
+        let reg = JobRegistry::new();
+        let (id, _) = reg.create(req("local", "peer-a", &["a.bin", "b.bin"]));
+        reg.begin(id).unwrap();
+        let err = BrowserError::new(ErrorKind::Unreachable, "connection reset by peer");
+        let (rev, _) = reg
+            .mark_retrying(id, 2, 5, 1_700_000_005_000, &err)
+            .unwrap();
+        reg.set_total_bytes(id, 10_000);
+        reg.set_failed_items(
+            id,
+            vec![FailedItemSnapshot {
+                name: "b.bin".into(),
+                error: "permission denied".into(),
+                kind: Some("denied".into()),
+            }],
+        );
+        let snap = reg.snapshot(id).unwrap();
+        assert!(snap.rev > rev);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["state"], "retrying");
+        assert_eq!(json["attempt"], 2);
+        assert_eq!(json["maxAttempts"], 5);
+        assert_eq!(json["nextRetryAtMs"], 1_700_000_005_000i64);
+        assert_eq!(json["totalBytes"], 10_000);
+        assert_eq!(json["failedItems"][0]["name"], "b.bin");
+        assert_eq!(json["failedItems"][0]["kind"], "denied");
+
+        let num_arg: JobIdArg = serde_json::from_value(serde_json::json!(42)).unwrap();
+        let str_arg: JobIdArg = serde_json::from_value(serde_json::json!("42")).unwrap();
+        let bad_arg: JobIdArg = serde_json::from_value(serde_json::json!("nope")).unwrap();
+        assert_eq!(num_arg.parse_id().unwrap(), 42);
+        assert_eq!(str_arg.parse_id().unwrap(), 42);
+        assert!(bad_arg.parse_id().is_err());
+    }
+
+    #[test]
+    fn wave2_job_registry_retry_only_failed_pause_resume_and_wake_stalled() {
+        let reg = JobRegistry::new();
+        let (id, _) = reg.create(req("local", "peer-a", &["ok.txt", "bad.txt", "bad2.txt"]));
+        reg.begin(id).unwrap();
+        reg.set_failed_items(
+            id,
+            vec![
+                FailedItemSnapshot {
+                    name: "bad.txt".into(),
+                    error: "denied".into(),
+                    kind: Some("denied".into()),
+                },
+                FailedItemSnapshot {
+                    name: "bad2.txt/sub.bin".into(),
+                    error: "denied".into(),
+                    kind: Some("denied".into()),
+                },
+            ],
+        );
+        let fail_err = BrowserError::new(ErrorKind::Denied, "2 items failed");
+        reg.finish_failed(id, &fail_err, false);
+        assert_eq!(reg.snapshot(id).unwrap().state, JobState::Failed);
+
+        // Retry only_failed narrows request.names to failed top-level items!
+        let retried = reg.retry_job(id, true).unwrap();
+        assert_eq!(retried.state, JobState::Queued);
+        assert_eq!(retried.request.names, vec!["bad.txt", "bad2.txt"]);
+        assert_eq!(retried.attempt, Some(1));
+        assert!(retried.failed_items.is_none());
+
+        // User pause on queued job transitions immediately to Paused and is NOT auto-resumed by wake_stalled.
+        let p = reg.pause_job(id, true).unwrap();
+        assert!(p.paused_immediately);
+        assert_eq!(reg.snapshot(id).unwrap().state, JobState::Paused);
+        let (woken, requeued) = reg.wake_stalled();
+        assert_eq!(woken, 0);
+        assert!(
+            requeued.is_empty(),
+            "user-paused job must not be auto-resumed by wake_stalled"
+        );
+
+        // Explicit resume transitions Paused -> Queued.
+        let resumed = reg.resume_job(id).unwrap();
+        assert!(matches!(resumed, ResumeOutcome::Requeued { .. }));
+        assert_eq!(reg.snapshot(id).unwrap().state, JobState::Queued);
+
+        // Retrying job wakes immediately via wake_stalled.
+        reg.begin(id).unwrap();
+        let net_err = BrowserError::new(ErrorKind::Unreachable, "timed out");
+        let (_, notify) = reg
+            .mark_retrying(id, 1, 5, state_db::now_ms() + 10_000, &net_err)
+            .unwrap();
+        let (woken2, _) = reg.wake_stalled();
+        assert_eq!(woken2, 1);
+        assert!(reg.snapshot(id).unwrap().next_retry_at_ms.is_none());
+        let _ = notify;
+
+        // Shutdown pause checkpoints active job as non-user Paused so wake_stalled can re-queue it.
+        let (next_tok, next_attempt, _, _) = reg.begin_next_attempt(id).unwrap();
+        assert_eq!(next_attempt, 2);
+        assert!(!next_tok.is_cancelled());
+        assert_eq!(reg.pause_all_active_for_shutdown(), 1);
+        assert!(next_tok.is_cancelled());
+        assert_eq!(reg.snapshot(id).unwrap().state, JobState::Paused);
+        let (_, requeued2) = reg.wake_stalled();
+        assert_eq!(requeued2.len(), 1);
+        assert_eq!(requeued2[0].0, id);
+    }
+
+    #[test]
+    fn wave2_job_registry_sqlite_wal_crash_restore_preserves_jobs_and_failed_items() {
+        let dir = cmd_tmp("jobs-wal-restore");
+        let db_path = dir.join("state.db");
+        let id_running;
+        let id_failed;
+        {
+            let db = Arc::new(StateDb::open_at(&db_path).unwrap());
+            let reg = JobRegistry::new_with_db(Arc::clone(&db));
+            let (id1, _) = reg.create(req("local", "studio", &["big.iso"]));
+            id_running = id1;
+            reg.begin(id1).unwrap();
+            reg.set_total_bytes(id1, 100_000);
+            reg.update_progress(id1, 45, "12 MB/s".into(), "big.iso".into());
+
+            let (id2, _) = reg.create(req("local", "nas", &["a.txt", "b.txt"]));
+            id_failed = id2;
+            reg.begin(id2).unwrap();
+            reg.set_failed_items(
+                id2,
+                vec![FailedItemSnapshot {
+                    name: "b.txt".into(),
+                    error: "permission denied".into(),
+                    kind: Some("denied".into()),
+                }],
+            );
+            reg.finish_failed(
+                id2,
+                &BrowserError::new(ErrorKind::Denied, "b.txt failed"),
+                false,
+            );
+        }
+
+        // Fresh JobRegistry hydrating from the same WAL state.db (simulating app relaunch).
+        let reopened_db = Arc::new(StateDb::open_at(&db_path).unwrap());
+        let restored = JobRegistry::new_with_db(reopened_db);
+        let s1 = restored
+            .snapshot(id_running)
+            .expect("interrupted running job must be restored");
+        assert_eq!(
+            s1.state,
+            JobState::Paused,
+            "previously running job must restore as resumable Paused"
+        );
+        let s2 = restored
+            .snapshot(id_failed)
+            .expect("failed job must be restored");
+        assert_eq!(s2.state, JobState::Failed);
+        assert_eq!(s2.failed_items.as_ref().map(|v| v.len()), Some(1));
+        assert_eq!(s2.failed_items.as_ref().unwrap()[0].name, "b.txt");
+
+        // Newly created job IDs must advance strictly past restored max ID.
+        let (id3, _) = restored.create(req("local", "peer-c", &["c.txt"]));
+        assert!(id3 > id_failed.max(id_running));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_backoff_schedule_and_transient_error_classification() {
+        // 2s, 4s, 8s, 16s with ±20% jitter.
+        assert_eq!(copy_retry_backoff_ms(0, 0.0), 1_600);
+        assert_eq!(copy_retry_backoff_ms(0, 0.5), 2_000);
+        assert_eq!(copy_retry_backoff_ms(0, 1.0), 2_400);
+        assert_eq!(copy_retry_backoff_ms(1, 0.5), 4_000);
+        assert_eq!(copy_retry_backoff_ms(2, 0.5), 8_000);
+        assert_eq!(copy_retry_backoff_ms(3, 0.5), 16_000);
+        assert_eq!(copy_retry_backoff_ms(9, 0.5), 16_000);
+
+        assert!(is_transient_copy_error(&BrowserError::new(
+            ErrorKind::Unreachable,
+            "peer offline"
+        )));
+        assert!(is_transient_copy_error(&BrowserError::other(
+            "connection reset by peer"
+        )));
+        assert!(!is_transient_copy_error(&BrowserError::new(
+            ErrorKind::Denied,
+            "permission denied"
+        )));
+        assert!(!is_transient_copy_error(&BrowserError::new(
+            ErrorKind::Auth,
+            "authentication failed"
+        )));
+        assert!(!is_transient_copy_error(&BrowserError::other("Cancelled")));
+    }
+
+    #[tokio::test]
+    async fn wave2_per_destination_concurrency_parallel_across_hosts_serial_per_host() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+
+        // 1. Two jobs targeting DIFFERENT hosts must run concurrently (proving
+        //    they both enter a 2-party Barrier simultaneously!).
+        let both_running = Arc::new(Barrier::new(2));
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let b1 = Arc::clone(&both_running);
+        let d1 = Arc::clone(&done_count);
+        let sched = PerDestinationScheduler::new(move |_id| {
+            let barrier = Arc::clone(&b1);
+            let done = Arc::clone(&d1);
+            async move {
+                barrier.wait().await;
+                done.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        sched.dispatch("host-alpha".into(), 1);
+        sched.dispatch("host-beta".into(), 2);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while done_count.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("jobs to different destination hosts must execute in parallel");
+
+        // 2. Two jobs targeting the SAME host must strictly serialize (max
+        //    in-flight concurrency == 1 and FIFO order preserved).
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let inf = Arc::clone(&in_flight);
+        let maxf = Arc::clone(&max_in_flight);
+        let ord = Arc::clone(&order);
+        let serial_sched = PerDestinationScheduler::new(move |id| {
+            let inf = Arc::clone(&inf);
+            let maxf = Arc::clone(&maxf);
+            let ord = Arc::clone(&ord);
+            async move {
+                let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                maxf.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                ord.lock().unwrap().push(id);
+                inf.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        serial_sched.dispatch("host-same".into(), 10);
+        serial_sched.dispatch("host-same".into(), 11);
+        serial_sched.dispatch("host-same".into(), 12);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while order.lock().unwrap().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("same-host jobs must complete");
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "same-destination jobs must serialize strictly"
+        );
+        assert_eq!(*order.lock().unwrap(), vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn wave2_startup_orphan_staging_gc_enforces_strict_safety_checks() {
+        let dir = cmd_tmp("staging-gc");
+        let db = StateDb::open_in_memory().unwrap();
+        let jobs = JobRegistry::new();
+        let now = state_db::now_ms();
+
+        // 1. Valid expired local stage (0700 + .tailfiles-txid) -> removed cleanly.
+        let valid_name = format!("{STAGE_PREFIX}valid01");
+        let valid_path = dir.join(&valid_name);
+        std::fs::create_dir(&valid_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(valid_path.join(".tailfiles-txid"), b"tx-valid-01\n").unwrap();
+        std::fs::write(valid_path.join("partial.bin"), b"bytes").unwrap();
+        db.upsert_staging_lease(&state_db::StagingLeaseRow {
+            lease_id: "lease-valid".into(),
+            kind: LOCAL_TARGET.into(),
+            host_key: LOCAL_TARGET.into(),
+            user_name: String::new(),
+            dir_path: dir.to_string_lossy().to_string(),
+            stage_name: valid_name,
+            job_id: None,
+            created_at_ms: now - 10_000,
+            expires_at_ms: now - 1_000,
+        })
+        .unwrap();
+
+        // 2. Expired stage missing `.tailfiles-txid` marker -> MUST NOT be deleted!
+        let no_marker_name = format!("{STAGE_PREFIX}nomarker");
+        let no_marker_path = dir.join(&no_marker_name);
+        std::fs::create_dir(&no_marker_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&no_marker_path, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        db.upsert_staging_lease(&state_db::StagingLeaseRow {
+            lease_id: "lease-no-marker".into(),
+            kind: LOCAL_TARGET.into(),
+            host_key: LOCAL_TARGET.into(),
+            user_name: String::new(),
+            dir_path: dir.to_string_lossy().to_string(),
+            stage_name: no_marker_name,
+            job_id: None,
+            created_at_ms: now - 10_000,
+            expires_at_ms: now - 1_000,
+        })
+        .unwrap();
+
+        // 3. Unexpired stage -> MUST NOT be deleted!
+        let fresh_name = format!("{STAGE_PREFIX}fresh01");
+        let fresh_path = dir.join(&fresh_name);
+        std::fs::create_dir(&fresh_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fresh_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(fresh_path.join(".tailfiles-txid"), b"tx-fresh-01").unwrap();
+        db.upsert_staging_lease(&state_db::StagingLeaseRow {
+            lease_id: "lease-fresh".into(),
+            kind: LOCAL_TARGET.into(),
+            host_key: LOCAL_TARGET.into(),
+            user_name: String::new(),
+            dir_path: dir.to_string_lossy().to_string(),
+            stage_name: fresh_name,
+            job_id: None,
+            created_at_ms: now,
+            expires_at_ms: now + 60_000,
+        })
+        .unwrap();
+
+        // 4. Unix-only: expired stage with loose permissions (0755) & symlink stage -> MUST NOT be deleted!
+        #[cfg(unix)]
+        let (loose_path, link_target, link_path) = {
+            use std::os::unix::fs::PermissionsExt;
+            let loose_name = format!("{STAGE_PREFIX}loose755");
+            let loose_path = dir.join(&loose_name);
+            std::fs::create_dir(&loose_path).unwrap();
+            std::fs::set_permissions(&loose_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(loose_path.join(".tailfiles-txid"), b"tx-loose").unwrap();
+            db.upsert_staging_lease(&state_db::StagingLeaseRow {
+                lease_id: "lease-loose".into(),
+                kind: LOCAL_TARGET.into(),
+                host_key: LOCAL_TARGET.into(),
+                user_name: String::new(),
+                dir_path: dir.to_string_lossy().to_string(),
+                stage_name: loose_name,
+                job_id: None,
+                created_at_ms: now - 10_000,
+                expires_at_ms: now - 1_000,
+            })
+            .unwrap();
+
+            let victim = dir.join("victim-real-dir");
+            std::fs::create_dir(&victim).unwrap();
+            std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(victim.join(".tailfiles-txid"), b"tx-victim").unwrap();
+            let link_name = format!("{STAGE_PREFIX}symlink01");
+            let link_path = dir.join(&link_name);
+            std::os::unix::fs::symlink(&victim, &link_path).unwrap();
+            db.upsert_staging_lease(&state_db::StagingLeaseRow {
+                lease_id: "lease-symlink".into(),
+                kind: LOCAL_TARGET.into(),
+                host_key: LOCAL_TARGET.into(),
+                user_name: String::new(),
+                dir_path: dir.to_string_lossy().to_string(),
+                stage_name: link_name,
+                job_id: None,
+                created_at_ms: now - 10_000,
+                expires_at_ms: now - 1_000,
+            })
+            .unwrap();
+            (loose_path, victim, link_path)
+        };
+
+        let removed = gc_expired_local_staging_leases(&db, &jobs, now);
+        assert_eq!(
+            removed, 1,
+            "only the valid expired 0700+txid stage may be removed"
+        );
+        assert!(!valid_path.exists(), "valid expired stage must be removed");
+        assert!(
+            db.get_staging_lease("lease-valid").unwrap().is_none(),
+            "removed stage lease must be deleted from state_db"
+        );
+        assert!(
+            no_marker_path.exists(),
+            "stage without .tailfiles-txid must survive"
+        );
+        assert!(fresh_path.exists(), "unexpired stage must survive");
+        #[cfg(unix)]
+        {
+            assert!(loose_path.exists(), "0755 stage must survive");
+            assert!(link_target.exists(), "symlink target must survive");
+            assert!(
+                link_path.symlink_metadata().is_ok(),
+                "symlink stage must not be followed/deleted"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

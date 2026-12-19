@@ -10,10 +10,12 @@
 //! Contract: docs/td05-receipt-contract.md (seq cursor, hasMore paging,
 //! reset-on-retention, inbox/staging/none recovery split).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::broadcast;
+
+use crate::state_db::{self, PendingInboxAckRow, ReceiptRow, StateDb};
 
 /// Receipts older than this are pruned (contract: 24h, session-scoped v1).
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
@@ -25,7 +27,7 @@ const MAX_RETAINED_RECEIPTS: usize = 5_000;
 /// `None` is part of the wire contract but not yet constructed by the
 /// backend (every current failure classifies as Inbox or Staging); it must
 /// stay in the enum so the frontend can deserialize it.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -128,6 +130,11 @@ struct Inner {
     /// triggers when an existing receipt is updated and moved to the back with
     /// a newer `seq`.
     highest_pruned_seq: u64,
+    /// Optional durable SQLite WAL backing store (bound at startup via
+    /// `hydrate_from_state_db` or injected in tests via `hydrate_from_db`).
+    db: Option<Arc<StateDb>>,
+    #[cfg(test)]
+    detached_for_tests: bool,
 }
 
 pub struct ReceiptStore {
@@ -145,6 +152,9 @@ static STORE: LazyLock<ReceiptStore> = LazyLock::new(|| ReceiptStore {
         next_seq: 1,
         id_counter: 0,
         highest_pruned_seq: 0,
+        db: None,
+        #[cfg(test)]
+        detached_for_tests: false,
     }),
     events: broadcast::channel(128).0,
 });
@@ -163,7 +173,222 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn active_db(inner: &Inner) -> Option<Arc<StateDb>> {
+    if let Some(ref db) = inner.db {
+        return Some(Arc::clone(db));
+    }
+    #[cfg(test)]
+    if inner.detached_for_tests {
+        return None;
+    }
+    state_db::global_state_db()
+}
+
+fn receipt_to_row(r: &TransferReceipt) -> ReceiptRow {
+    ReceiptRow {
+        seq: r.seq,
+        id: Some(r.id.clone()),
+        name: r.filename.clone(),
+        saved_name: Some(r.saved_name.clone()),
+        saved_path: r.saved_path.clone(),
+        size: r.size,
+        peer_name: r.peer_name.clone(),
+        direction: Some(r.direction.to_string()),
+        status: r.status.to_string(),
+        error: r.error.clone(),
+        recovery: r
+            .recovery
+            .as_ref()
+            .and_then(|rec| serde_json::to_string(rec).ok()),
+        receive_id: r.receive_id.clone(),
+        landing_id: r.landing_id.clone(),
+        verified: None,
+        timestamp_ms: i64::try_from(r.timestamp).unwrap_or(i64::MAX),
+    }
+}
+
+fn static_receipt_direction(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("sent") => "sent",
+        _ => "received",
+    }
+}
+
+fn static_receipt_status(raw: &str) -> &'static str {
+    match raw {
+        "saved" => "saved",
+        "salvaged" => "salvaged",
+        _ => "failed",
+    }
+}
+
+fn row_to_receipt(row: ReceiptRow) -> TransferReceipt {
+    let timestamp = u64::try_from(row.timestamp_ms).unwrap_or(0);
+    let saved_name = row.saved_name.unwrap_or_else(|| {
+        std::path::Path::new(&row.saved_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&row.name)
+            .to_string()
+    });
+    let id = row
+        .id
+        .unwrap_or_else(|| format!("recv-{}-{:04x}", timestamp, row.seq));
+    let recovery = row
+        .recovery
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Recovery>(s).ok());
+    TransferReceipt {
+        seq: row.seq,
+        id,
+        filename: row.name,
+        saved_name,
+        saved_path: row.saved_path,
+        size: row.size,
+        peer_name: row.peer_name,
+        direction: static_receipt_direction(row.direction.as_deref()),
+        status: static_receipt_status(&row.status),
+        error: row.error,
+        timestamp,
+        recovery,
+        receive_id: row.receive_id,
+        landing_id: row.landing_id,
+    }
+}
+
+fn pending_ack_to_row(ack: &PendingInboxAck) -> PendingInboxAckRow {
+    PendingInboxAckRow {
+        safe_name: ack.filename.clone(),
+        arrival_id: ack.arrival_id.clone().unwrap_or_default(),
+        saved_path: ack.saved_path.clone(),
+        size: ack.size,
+        receive_id: ack.receive_id.clone(),
+        created_at_ms: state_db::now_ms(),
+    }
+}
+
+fn row_to_pending_ack(row: PendingInboxAckRow) -> PendingInboxAck {
+    PendingInboxAck {
+        arrival_id: if row.arrival_id.is_empty() {
+            None
+        } else {
+            Some(row.arrival_id)
+        },
+        filename: row.safe_name,
+        size: row.size,
+        saved_path: row.saved_path,
+        receive_id: row.receive_id,
+    }
+}
+
+fn persist_receipt_mutation(
+    db: Option<&Arc<StateDb>>,
+    replaced_seq: Option<u64>,
+    upserted: Option<&TransferReceipt>,
+    pruned_seqs: &[u64],
+    next_seq: u64,
+    highest_pruned_seq: u64,
+) {
+    let Some(db) = db else {
+        return;
+    };
+    let row = upserted.map(receipt_to_row);
+    if let Err(e) = db.transaction(|tx| {
+        if let Some(old_seq) = replaced_seq {
+            let _ = tx.delete_receipt(old_seq)?;
+        }
+        if let Some(ref r) = row {
+            tx.upsert_receipt(r)?;
+        }
+        for &seq in pruned_seqs {
+            let _ = tx.delete_receipt(seq)?;
+        }
+        tx.set_receipt_cursors(next_seq, highest_pruned_seq)?;
+        Ok(())
+    }) {
+        log::warn!("receipts: failed to persist receipt mutation to state_db: {e}");
+    }
+}
+
 impl ReceiptStore {
+    /// Hydrate the global [`ReceiptStore`] from the process-global [`StateDb`]
+    /// at startup so durable receipts, `highest_pruned_seq`, and
+    /// `PendingInboxAck` entries survive crashes and restarts.
+    pub fn hydrate_from_state_db() {
+        if let Some(db) = state_db::global_state_db() {
+            Self::hydrate_from_db(db);
+        }
+    }
+
+    /// Bind `db` to the global [`ReceiptStore`] and load persisted receipts,
+    /// cursors, and `PendingInboxAck` rows into memory.
+    pub(crate) fn hydrate_from_db(db: Arc<StateDb>) {
+        let loaded_receipts = match db.load_all_receipts() {
+            Ok(rows) => rows.into_iter().map(row_to_receipt).collect::<Vec<_>>(),
+            Err(e) => {
+                log::warn!("receipts: failed to load persisted receipts: {e}");
+                Vec::new()
+            }
+        };
+        let cursors = match db.get_receipt_cursors() {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("receipts: failed to load receipt cursors: {e}");
+                state_db::ReceiptCursors {
+                    next_seq: 1,
+                    highest_pruned_seq: 0,
+                }
+            }
+        };
+        let loaded_acks = match db.load_pending_acks() {
+            Ok(rows) => rows.into_iter().map(row_to_pending_ack).collect::<Vec<_>>(),
+            Err(e) => {
+                log::warn!("receipts: failed to load pending inbox acks: {e}");
+                Vec::new()
+            }
+        };
+
+        let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.receipts = loaded_receipts.into_iter().collect();
+        let max_seq = inner.receipts.iter().map(|r| r.seq).max().unwrap_or(0);
+        inner.next_seq = cursors.next_seq.max(max_seq.saturating_add(1)).max(1);
+        inner.highest_pruned_seq = cursors.highest_pruned_seq;
+        inner.id_counter = inner.receipts.len() as u64;
+        inner.active_inbox_arrivals.clear();
+        for ack in &loaded_acks {
+            if let Some(ref aid) = ack.arrival_id {
+                if !inner
+                    .active_inbox_arrivals
+                    .iter()
+                    .any(|a| a.arrival_id == *aid)
+                {
+                    inner.active_inbox_arrivals.push(ActiveInboxArrival {
+                        arrival_id: aid.clone(),
+                        filename: ack.filename.clone(),
+                        size: ack.size,
+                    });
+                }
+            }
+        }
+        inner.pending_inbox_acks = loaded_acks;
+        inner.db = Some(Arc::clone(&db));
+        #[cfg(test)]
+        {
+            inner.detached_for_tests = false;
+        }
+        let pruned = Self::prune_locked(&mut inner);
+        if !pruned.is_empty() {
+            persist_receipt_mutation(
+                Some(&db),
+                None,
+                None,
+                &pruned,
+                inner.next_seq,
+                inner.highest_pruned_seq,
+            );
+        }
+    }
+
     /// Subscribe to new-receipt notifications from the global store (for
     /// the lib.rs emitter task).
     pub fn subscribe_global() -> broadcast::Receiver<TransferReceipt> {
@@ -175,9 +400,10 @@ impl ReceiptStore {
         self.events.subscribe()
     }
 
-    fn prune_locked(inner: &mut Inner) {
+    fn prune_locked(inner: &mut Inner) -> Vec<u64> {
         let cutoff = now_ms().saturating_sub(RETENTION_MS);
         let mut highest_pruned = inner.highest_pruned_seq;
+        let mut pruned_seqs = Vec::new();
         // Use `retain` rather than front-only popping because updating an older
         // receipt moves it to the back with a fresh `seq` while preserving its
         // original `timestamp`.
@@ -186,6 +412,7 @@ impl ReceiptStore {
                 if r.seq > highest_pruned {
                     highest_pruned = r.seq;
                 }
+                pruned_seqs.push(r.seq);
                 false
             } else {
                 true
@@ -196,9 +423,11 @@ impl ReceiptStore {
                 if evicted.seq > highest_pruned {
                     highest_pruned = evicted.seq;
                 }
+                pruned_seqs.push(evicted.seq);
             }
         }
         inner.highest_pruned_seq = highest_pruned;
+        pruned_seqs
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -237,7 +466,21 @@ impl ReceiptStore {
             landing_id,
         };
         inner.receipts.push_back(receipt.clone());
-        Self::prune_locked(inner);
+        let pruned = Self::prune_locked(inner);
+        let db = active_db(inner);
+        let persisted_receipt = if pruned.contains(&receipt.seq) {
+            None
+        } else {
+            Some(&receipt)
+        };
+        persist_receipt_mutation(
+            db.as_ref(),
+            None,
+            persisted_receipt,
+            &pruned,
+            inner.next_seq,
+            inner.highest_pruned_seq,
+        );
         receipt
     }
 
@@ -421,11 +664,26 @@ impl ReceiptStore {
             let seq = inner.next_seq;
             inner.next_seq += 1;
             let mut cloned = inner.receipts[idx].clone();
+            let old_seq = cloned.seq;
             cloned.seq = seq;
             cloned.receive_id = Some(receive_id.to_string());
             inner.receipts.remove(idx);
             inner.receipts.push_back(cloned.clone());
-            Self::prune_locked(&mut inner);
+            let pruned = Self::prune_locked(&mut inner);
+            let db = active_db(&inner);
+            let persisted = if pruned.contains(&cloned.seq) {
+                None
+            } else {
+                Some(&cloned)
+            };
+            persist_receipt_mutation(
+                db.as_ref(),
+                Some(old_seq),
+                persisted,
+                &pruned,
+                inner.next_seq,
+                inner.highest_pruned_seq,
+            );
             let _ = STORE.events.send(cloned);
         }
     }
@@ -476,6 +734,7 @@ impl ReceiptStore {
             let seq = inner.next_seq;
             inner.next_seq += 1;
             let mut cloned = existing.clone();
+            let old_seq = cloned.seq;
             cloned.seq = seq;
             cloned.error = None;
             if let Some(rid) = receive_id {
@@ -483,7 +742,21 @@ impl ReceiptStore {
             }
             inner.receipts.remove(idx);
             inner.receipts.push_back(cloned.clone());
-            Self::prune_locked(inner);
+            let pruned = Self::prune_locked(inner);
+            let db = active_db(inner);
+            let persisted = if pruned.contains(&cloned.seq) {
+                None
+            } else {
+                Some(&cloned)
+            };
+            persist_receipt_mutation(
+                db.as_ref(),
+                Some(old_seq),
+                persisted,
+                &pruned,
+                inner.next_seq,
+                inner.highest_pruned_seq,
+            );
             let _ = STORE.events.send(cloned);
         }
     }
@@ -494,7 +767,18 @@ impl ReceiptStore {
     /// retained history (records were pruned the client hasn't seen).
     pub fn page(&self, since_seq: u64, limit: usize) -> ReceiptPage {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        Self::prune_locked(&mut inner);
+        let pruned = Self::prune_locked(&mut inner);
+        if !pruned.is_empty() {
+            let db = active_db(&inner);
+            persist_receipt_mutation(
+                db.as_ref(),
+                None,
+                None,
+                &pruned,
+                inner.next_seq,
+                inner.highest_pruned_seq,
+            );
+        }
 
         // Only signal `reset` when records at or after `since_seq + 1` were
         // genuinely pruned (by TTL or capacity cap). Re-sequencing an existing
@@ -593,7 +877,8 @@ impl ReceiptStore {
             }
         }
         // Avoid duplicating an identical pending-ack entry.
-        if let Some(existing) = inner.pending_inbox_acks.iter_mut().find(|p| {
+        let mut old_arrival_id_to_delete: Option<String> = None;
+        let persisted_ack = if let Some(existing) = inner.pending_inbox_acks.iter_mut().find(|p| {
             p.filename == filename
                 && (arrival_id.is_some() && p.arrival_id == arrival_id
                     || p.saved_path == saved_path)
@@ -603,18 +888,33 @@ impl ReceiptStore {
             if existing.receive_id.is_none() {
                 existing.receive_id = receive_id;
             }
-            if existing.arrival_id.is_none() {
+            if existing.arrival_id.is_none() && arrival_id.is_some() {
+                old_arrival_id_to_delete = Some(String::new());
                 existing.arrival_id = arrival_id;
             }
-            return;
+            existing.clone()
+        } else {
+            let entry = PendingInboxAck {
+                arrival_id,
+                filename: filename.to_string(),
+                size,
+                saved_path: saved_path.to_string(),
+                receive_id,
+            };
+            inner.pending_inbox_acks.push(entry.clone());
+            entry
+        };
+        if let Some(db) = active_db(&inner) {
+            let row = pending_ack_to_row(&persisted_ack);
+            if let Err(e) = db.transaction(|tx| {
+                if let Some(ref old_aid) = old_arrival_id_to_delete {
+                    let _ = tx.delete_pending_ack(&row.safe_name, old_aid)?;
+                }
+                tx.upsert_pending_ack(&row)
+            }) {
+                log::warn!("receipts: failed to persist pending inbox ack to state_db: {e}");
+            }
         }
-        inner.pending_inbox_acks.push(PendingInboxAck {
-            arrival_id,
-            filename: filename.to_string(),
-            size,
-            saved_path: saved_path.to_string(),
-            receive_id,
-        });
     }
 
     /// Look up a pending inbox acknowledgement for `(filename, landing_id)` so
@@ -658,13 +958,30 @@ impl ReceiptStore {
         arrival_id: Option<&str>,
     ) {
         let mut inner = STORE.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut removed = Vec::new();
         inner.pending_inbox_acks.retain(|p| {
-            !(p.filename == filename
+            let matches = p.filename == filename
                 && (p.saved_path == saved_path
-                    || (arrival_id.is_some() && p.arrival_id.as_deref() == arrival_id)))
+                    || (arrival_id.is_some() && p.arrival_id.as_deref() == arrival_id));
+            if matches {
+                removed.push((p.filename.clone(), p.arrival_id.clone().unwrap_or_default()));
+            }
+            !matches
         });
         if let Some(aid) = arrival_id {
             inner.active_inbox_arrivals.retain(|a| a.arrival_id != aid);
+        }
+        if let Some(db) = active_db(&inner) {
+            if !removed.is_empty() {
+                if let Err(e) = db.transaction(|tx| {
+                    for (name, aid) in &removed {
+                        let _ = tx.delete_pending_ack(name, aid)?;
+                    }
+                    Ok(())
+                }) {
+                    log::warn!("receipts: failed to delete pending inbox ack from state_db: {e}");
+                }
+            }
         }
     }
 
@@ -734,6 +1051,21 @@ impl ReceiptStore {
             }
             still_present
         });
+        if !retired_acks.is_empty() {
+            if let Some(db) = active_db(&inner) {
+                if let Err(e) = db.transaction(|tx| {
+                    for retired in &retired_acks {
+                        let _ = tx.delete_pending_ack(
+                            &retired.filename,
+                            retired.arrival_id.as_deref().unwrap_or(""),
+                        )?;
+                    }
+                    Ok(())
+                }) {
+                    log::warn!("receipts: failed to retire pending inbox acks in state_db: {e}");
+                }
+            }
+        }
         for retired in retired_acks {
             Self::resolve_saved_pending_ack_locked(
                 &mut inner,
@@ -907,6 +1239,8 @@ impl ReceiptStore {
         inner.next_seq = 1;
         inner.id_counter = 0;
         inner.highest_pruned_seq = 0;
+        inner.db = None;
+        inner.detached_for_tests = true;
     }
 
     /// Test-only snapshot of recorded receipts in seq order.
@@ -1043,90 +1377,140 @@ pub(crate) fn is_trusted_staging_dir_meta(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-pub fn scan_staging_dirs() -> Vec<StagingDir> {
+/// Return the primary staging root plus any legacy staging roots (e.g.
+/// `%TEMP%` on Windows after moving staging under `%LOCALAPPDATA%`), deduplicated.
+fn all_staging_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = vec![crate::tailscale::staging_root()];
+    for legacy in crate::tailscale::legacy_staging_roots() {
+        let already = roots.iter().any(|existing| {
+            existing == &legacy
+                || existing.canonicalize().ok() == legacy.canonicalize().ok()
+                    && existing.canonicalize().is_ok()
+        });
+        if !already {
+            roots.push(legacy);
+        }
+    }
+    roots
+}
+
+fn scan_staging_dirs_in_roots(roots: &[std::path::PathBuf]) -> Vec<StagingDir> {
     let mut dirs = Vec::new();
-    let entries = match std::fs::read_dir(crate::tailscale::staging_root()) {
-        Ok(e) => e,
-        Err(_) => return dirs,
-    };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("taildrop-accept-") {
-            continue;
-        }
-        let path = entry.path();
-        // Never follow symlinks or touch directories owned by other users.
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) if is_trusted_staging_dir_meta(&m) => m,
-            _ => continue,
+    let mut seen_paths = std::collections::HashSet::new();
+    for root in roots {
+        let entries = match std::fs::read_dir(root) {
+            Ok(e) => e,
+            Err(_) => continue,
         };
-        // A3: never offer a group the active writer still owns.
-        if crate::tailscale::is_active_staging(&path) {
-            continue;
-        }
-        let mut files = Vec::new();
-        // A1: ANY entry — regular, hidden, nested, symlink — is "not empty".
-        // A failure to enumerate is "contents unknown"; both must never be
-        // swept (and unknown contents are not describable as recovery files).
-        let mut any_entry: bool = false;
-        match std::fs::read_dir(&path) {
-            Ok(rd) => {
-                for f in rd {
-                    match f {
-                        Ok(e) => {
-                            any_entry = true;
-                            if e.file_type()
-                                .map(|t| t.is_file() && !t.is_symlink())
-                                .unwrap_or(false)
-                            {
-                                files.push(StagingFile {
-                                    name: e.file_name().to_string_lossy().to_string(),
-                                    size: std::fs::symlink_metadata(e.path())
-                                        .map(|m| m.len())
-                                        .unwrap_or(0),
-                                });
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("taildrop-accept-") {
+                continue;
+            }
+            let path = entry.path();
+            let path_key = path.to_string_lossy().to_string();
+            if !seen_paths.insert(path_key.clone()) {
+                continue;
+            }
+            // Never follow symlinks or touch directories owned by other users.
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) if is_trusted_staging_dir_meta(&m) => m,
+                _ => continue,
+            };
+            // A3: never offer a group the active writer still owns.
+            if crate::tailscale::is_active_staging(&path) {
+                continue;
+            }
+            let mut files = Vec::new();
+            // A1: ANY entry — regular, hidden, nested, symlink — is "not empty".
+            // A failure to enumerate is "contents unknown"; both must never be
+            // swept (and unknown contents are not describable as recovery files).
+            let mut any_entry: bool = false;
+            match std::fs::read_dir(&path) {
+                Ok(rd) => {
+                    for f in rd {
+                        match f {
+                            Ok(e) => {
+                                any_entry = true;
+                                if e.file_type()
+                                    .map(|t| t.is_file() && !t.is_symlink())
+                                    .unwrap_or(false)
+                                {
+                                    files.push(StagingFile {
+                                        name: e.file_name().to_string_lossy().to_string(),
+                                        size: std::fs::symlink_metadata(e.path())
+                                            .map(|m| m.len())
+                                            .unwrap_or(0),
+                                    });
+                                }
                             }
+                            // A1: an individual iteration failure means some
+                            // contents went unseen — treat as unknown.
+                            Err(_) => any_entry = true,
                         }
-                        // A1: an individual iteration failure means some
-                        // contents went unseen — treat as unknown.
-                        Err(_) => any_entry = true,
                     }
                 }
+                // A1: unreadable = contents unknown = preserved, never swept.
+                Err(_) => any_entry = true,
             }
-            // A1: unreadable = contents unknown = preserved, never swept.
-            Err(_) => any_entry = true,
-        }
-        if !any_entry {
-            if empty_dir_is_stale(meta.modified().ok(), std::time::SystemTime::now()) {
-                match std::fs::remove_dir(&path) {
-                    Ok(()) => log::debug!(
-                        "scan_staging_dirs: swept empty staging dir left by interrupted run: '{}'",
-                        path.display()
-                    ),
-                    Err(e) => log::warn!(
-                        "scan_staging_dirs: failed to sweep empty staging dir '{}': {}",
-                        path.display(),
-                        e
-                    ),
+            if !any_entry {
+                if empty_dir_is_stale(meta.modified().ok(), std::time::SystemTime::now()) {
+                    match std::fs::remove_dir(&path) {
+                        Ok(()) => log::debug!(
+                            "scan_staging_dirs: swept empty staging dir left by interrupted run: '{}'",
+                            path.display()
+                        ),
+                        Err(e) => log::warn!(
+                            "scan_staging_dirs: failed to sweep empty staging dir '{}': {}",
+                            path.display(),
+                            e
+                        ),
+                    }
                 }
+                continue;
             }
-            continue;
-        }
-        if !files.is_empty() {
-            dirs.push(StagingDir {
-                path: path.to_string_lossy().to_string(),
-                files,
-            });
+            if !files.is_empty() {
+                dirs.push(StagingDir {
+                    path: path_key,
+                    files,
+                });
+            }
         }
     }
     dirs
 }
 
+pub fn scan_staging_dirs() -> Vec<StagingDir> {
+    scan_staging_dirs_in_roots(&all_staging_roots())
+}
+
+fn parent_matches_any_root(parent: Option<&std::path::Path>, roots: &[std::path::PathBuf]) -> bool {
+    roots.iter().any(|root| {
+        parent == Some(root.as_path())
+            || parent == root.canonicalize().ok().as_deref()
+            || parent
+                .and_then(|par| par.to_str())
+                .zip(root.to_str())
+                .is_some_and(|(par, r)| {
+                    crate::simplify_windows_verbatim_str(par)
+                        == crate::simplify_windows_verbatim_str(r)
+                })
+    })
+}
+
 /// Validate that `path` is a real, non-symlink, user-owned, non-active
-/// `taildrop-accept-*` directory directly under the staging root — recovery
-/// and discard commands must never touch arbitrary paths, symlinks, other
-/// users' directories, or active in-flight staging groups.
+/// `taildrop-accept-*` directory directly under the staging root (or a legacy
+/// staging root on Windows) — recovery and discard commands must never touch
+/// arbitrary paths, symlinks, other users' directories, or active in-flight
+/// staging groups.
 pub fn validate_staging_path(path: &str) -> Result<std::path::PathBuf, String> {
+    validate_staging_path_in_roots(path, &all_staging_roots())
+}
+
+fn validate_staging_path_in_roots(
+    path: &str,
+    roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
     let p = std::path::Path::new(path);
     let name = p
         .file_name()
@@ -1135,16 +1519,7 @@ pub fn validate_staging_path(path: &str) -> Result<std::path::PathBuf, String> {
     if !name.starts_with("taildrop-accept-") {
         return Err(format!("'{}' is not a preserved staging directory", path));
     }
-    let root = crate::tailscale::staging_root();
-    let parent_matches = p.parent() == Some(root.as_path())
-        || p.parent() == root.canonicalize().ok().as_deref()
-        || p.parent()
-            .and_then(|par| par.to_str())
-            .zip(root.to_str())
-            .is_some_and(|(par, r)| {
-                crate::simplify_windows_verbatim_str(par) == crate::simplify_windows_verbatim_str(r)
-            });
-    if !parent_matches {
+    if !parent_matches_any_root(p.parent(), roots) {
         return Err(format!(
             "'{}' is not directly under the staging root directory",
             path
@@ -1959,5 +2334,195 @@ mod tests {
             stale_page.reset,
             "cursor predating capacity-evicted receipts must signal reset"
         );
+    }
+
+    #[test]
+    fn state_db_wal_crash_reopen_preserves_receipts_cursors_and_pending_acks() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        ReceiptStore::reset_for_tests();
+
+        let nonce: u64 = rand::Rng::random(&mut rand::rng());
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-receipts-wal-{}-{nonce:016x}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let saved_file = dir.join("invoice.pdf");
+        std::fs::write(&saved_file, b"pdf-bytes").unwrap();
+
+        {
+            let db = Arc::new(StateDb::open_at(&db_path).unwrap());
+            assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+            ReceiptStore::hydrate_from_db(Arc::clone(&db));
+
+            // Record two expired receipts (seq 1 and seq 2) so highest_pruned_seq == 2
+            // advances in WAL, making a client cursor at since_seq=1 stale (reset=true).
+            let now = now_ms();
+            let expired1 = ReceiptStore::record_saved_at(
+                "expired1.txt",
+                "/tmp/expired1.txt",
+                now.saturating_sub(RETENTION_MS + 10_000),
+            );
+            let expired2 = ReceiptStore::record_saved_at(
+                "expired2.txt",
+                "/tmp/expired2.txt",
+                now.saturating_sub(RETENTION_MS + 9_000),
+            );
+            assert_eq!((expired1.seq, expired2.seq), (1, 2));
+
+            // Record a live saved receipt with warning + a failed receipt with Recovery::Staging.
+            let saved = ReceiptStore::record_saved_with_landing_and_warning(
+                "invoice.pdf",
+                &saved_file.to_string_lossy(),
+                9,
+                Some("laptop".into()),
+                Some("recv-100".into()),
+                Some("inbox-arrival-1".into()),
+                Some("cleanup pending".into()),
+            );
+            assert_eq!(saved.seq, 3);
+
+            let failed = ReceiptStore::record_failed_with_landing(
+                "broken.bin",
+                "disk full",
+                Recovery::Staging {
+                    staging_path: "/tmp/taildrop-accept-xyz".into(),
+                },
+                Some("recv-101".into()),
+                Some("inbox-arrival-2".into()),
+            );
+            assert_eq!(failed.seq, 4);
+
+            // Persist a PendingInboxAck whose daemon DELETE has not yet succeeded.
+            ReceiptStore::record_pending_inbox_ack(
+                "invoice.pdf",
+                9,
+                &saved_file.to_string_lossy(),
+                Some("recv-100".into()),
+                Some("inbox-arrival-1".into()),
+            );
+            // Drop DB without manual checkpoint to simulate abrupt crash.
+        }
+
+        // Wipe RAM completely to simulate fresh process relaunch.
+        ReceiptStore::reset_for_tests();
+        assert!(ReceiptStore::snapshot_for_tests().is_empty());
+        assert!(ReceiptStore::pending_inbox_acks_for_tests().is_empty());
+
+        // Reopen WAL DB and hydrate.
+        let reopened = Arc::new(StateDb::open_at(&db_path).unwrap());
+        ReceiptStore::hydrate_from_db(Arc::clone(&reopened));
+
+        let page_stale = page_public(1, 10);
+        assert!(
+            page_stale.reset,
+            "highest_pruned_seq must survive crash/reopen and trigger reset for stale cursors"
+        );
+        assert_eq!(page_stale.receipts.len(), 2);
+        assert_eq!(page_stale.receipts[0].filename, "invoice.pdf");
+        assert_eq!(page_stale.receipts[0].status, "saved");
+        assert_eq!(
+            page_stale.receipts[0].landing_id.as_deref(),
+            Some("inbox-arrival-1")
+        );
+        assert_eq!(page_stale.receipts[1].filename, "broken.bin");
+        assert_eq!(
+            page_stale.receipts[1].recovery,
+            Some(Recovery::Staging {
+                staging_path: "/tmp/taildrop-accept-xyz".into()
+            })
+        );
+
+        // PendingInboxAck MUST survive crash/reopen and keep its exact arrival_id.
+        let ack = ReceiptStore::find_pending_inbox_ack("invoice.pdf", Some("inbox-arrival-1"))
+            .expect("PendingInboxAck must survive crash and relaunch");
+        assert_eq!(ack.saved_path, saved_file.to_string_lossy());
+        assert_eq!(ack.size, 9);
+
+        // Next poll listing the still-present inbox item must preserve arrival_id (no duplicate download).
+        let mut live_items = vec![crate::tailscale::IncomingFile {
+            name: "invoice.pdf".into(),
+            size: 9,
+            peer_name: Some("laptop".into()),
+            landing_id: None,
+        }];
+        ReceiptStore::reconcile_inbox_arrivals(&mut live_items);
+        assert_eq!(
+            live_items[0].landing_id.as_deref(),
+            Some("inbox-arrival-1"),
+            "reconcile after relaunch must bind the inbox item to the persisted pending ack"
+        );
+
+        // Next seq continues strictly monotonically past persisted max seq (4).
+        let next = ReceiptStore::record_saved("after.txt", "/tmp/after.txt", 1, None);
+        assert!(
+            next.seq > 4,
+            "next seq must advance monotonically after reopen"
+        );
+
+        // Clearing PendingInboxAck removes it durably from SQLite so a second restart won't revive it.
+        ReceiptStore::clear_pending_inbox_ack(
+            "invoice.pdf",
+            &saved_file.to_string_lossy(),
+            Some("inbox-arrival-1"),
+        );
+        ReceiptStore::reset_for_tests();
+        let reopened2 = Arc::new(StateDb::open_at(&db_path).unwrap());
+        ReceiptStore::hydrate_from_db(reopened2);
+        assert!(
+            ReceiptStore::pending_inbox_acks_for_tests().is_empty(),
+            "cleared PendingInboxAck must stay cleared across restart"
+        );
+
+        ReceiptStore::reset_for_tests();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_root_staging_scan_and_validation_discovers_legacy_root() {
+        let _g = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let nonce: u64 = rand::Rng::random(&mut rand::rng());
+        let base = std::env::temp_dir().join(format!(
+            "taildrop-legacy-roots-{}-{nonce:016x}",
+            std::process::id()
+        ));
+        let primary = base.join("primary");
+        let legacy = base.join("legacy-temp");
+        let primary_stage = primary.join("taildrop-accept-primary1");
+        let legacy_stage = legacy.join("taildrop-accept-legacy1");
+        std::fs::create_dir_all(&primary_stage).unwrap();
+        std::fs::create_dir_all(&legacy_stage).unwrap();
+        std::fs::write(primary_stage.join("new.bin"), b"1234").unwrap();
+        std::fs::write(legacy_stage.join("old.bin"), b"56789").unwrap();
+
+        let roots = vec![primary.clone(), legacy.clone(), legacy.clone()];
+        let found = scan_staging_dirs_in_roots(&roots);
+        assert_eq!(
+            found.len(),
+            2,
+            "must discover both primary and legacy roots without dupes"
+        );
+        assert!(found
+            .iter()
+            .any(|d| d.path == primary_stage.to_string_lossy()));
+        assert!(found
+            .iter()
+            .any(|d| d.path == legacy_stage.to_string_lossy()));
+
+        assert!(
+            validate_staging_path_in_roots(&legacy_stage.to_string_lossy(), &roots).is_ok(),
+            "legacy staging dir must validate for recovery/discard"
+        );
+        assert!(
+            validate_staging_path_in_roots(
+                &base.join("taildrop-accept-outside").to_string_lossy(),
+                &roots
+            )
+            .is_err(),
+            "dir outside configured roots must still be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,10 +1,15 @@
-mod browser;
+pub mod browser;
 mod debug_log;
 mod receipts;
 pub mod state_db;
 mod tailscale;
 
+pub use tailscale::send_file_to_peer;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use tauri::{Emitter, Manager};
 
@@ -180,10 +185,9 @@ fn get_update_drain_status() -> UpdateDrainStatus {
 /// command, read by the background receive task on every iteration.
 struct ReceiveSettings {
     save_dir: String,
-    /// Plumbed through for completeness; auto-accept itself stays
-    /// frontend-driven (see useIncomingFiles), so the receive loop does not
-    /// read this field yet.
-    #[allow(dead_code)]
+    /// When true, `receive_loop` auto-accepts incoming Taildrop files directly
+    /// in Rust (serialized via `ACCEPT_SERIALIZER` and deduplicated against
+    /// `PendingInboxAck` so minimized/suspended WKWebView never stalls receives).
     auto_accept: bool,
     /// Finding #17: explicit validation error when the latest configured
     /// `save_dir` failed validation. While `Some(err)`, destructive receives,
@@ -263,6 +267,229 @@ const RECEIVE_FAST_ITERATIONS: u32 = 5;
 /// dead daemon must not masquerade as "no incoming files".
 const RECEIVE_FAILURE_THRESHOLD: u32 = 3;
 
+/// Maximum automatic attempts for outbound Taildrop sends (1 initial + 2 retries).
+const SEND_MAX_ATTEMPTS: u32 = 3;
+/// Base backoff delays (ms) for transient outbound Taildrop send retries.
+const SEND_RETRY_BASE_DELAYS_MS: [u64; 2] = [1_500, 4_000];
+/// Bounded backoff schedule (s) for transient Rust-side auto-accept retries.
+const AUTO_ACCEPT_BACKOFF_SECS: [u64; 3] = [5, 15, 45];
+/// Wall-clock vs monotonic jump threshold indicating OS sleep/wake (>10s).
+const SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
+
+/// Thread-safe registry of active cooperative cancellation tokens keyed by ID
+/// (`transfer_id` for sends, `receive_id` for accepts). Uses `Arc::ptr_eq` on
+/// unregister so a superseded attempt settling late can never remove a newer
+/// retry registered under the same ID.
+pub(crate) struct CancelTokenRegistry {
+    tokens: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl CancelTokenRegistry {
+    pub(crate) fn new() -> Self {
+        Self {
+            tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn register(&self, id: &str) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        let mut map = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = map.insert(id.to_string(), Arc::clone(&token)) {
+            prev.store(true, Ordering::SeqCst);
+        }
+        token
+    }
+
+    pub(crate) fn cancel(&self, id: &str) -> bool {
+        let map = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(token) = map.get(id) {
+            token.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn unregister(&self, id: &str, token: &Arc<AtomicBool>) {
+        let mut map = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = map.get(id) {
+            if Arc::ptr_eq(current, token) {
+                map.remove(id);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_all(&self) -> usize {
+        let map = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
+        for token in map.values() {
+            token.store(true, Ordering::SeqCst);
+        }
+        map.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.tokens.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
+struct CancelTokenGuard<'a> {
+    registry: &'a CancelTokenRegistry,
+    id: String,
+    token: Arc<AtomicBool>,
+}
+
+impl<'a> CancelTokenGuard<'a> {
+    fn register(registry: &'a CancelTokenRegistry, id: String) -> Self {
+        let token = registry.register(&id);
+        Self {
+            registry,
+            id,
+            token,
+        }
+    }
+
+    fn token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.token)
+    }
+}
+
+impl Drop for CancelTokenGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.unregister(&self.id, &self.token);
+    }
+}
+
+static SEND_REGISTRY: LazyLock<CancelTokenRegistry> = LazyLock::new(CancelTokenRegistry::new);
+static ACCEPT_REGISTRY: LazyLock<CancelTokenRegistry> = LazyLock::new(CancelTokenRegistry::new);
+
+/// Jittered backoff delay in ms for outbound Taildrop send retries.
+fn send_retry_backoff_ms(retry_index: u32, jitter_unit: f64) -> u64 {
+    let idx = (retry_index as usize).min(SEND_RETRY_BASE_DELAYS_MS.len() - 1);
+    let base = SEND_RETRY_BASE_DELAYS_MS[idx] as f64;
+    let factor = 0.8 + jitter_unit.clamp(0.0, 1.0) * 0.4;
+    (base * factor).round().max(250.0) as u64
+}
+
+/// Sleep up to `total` while polling `cancel` every 50ms so cancellation
+/// interrupts retry backoff promptly. Returns `true` if cancelled.
+async fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (deadline - now).min(Duration::from_millis(50));
+        tokio::time::sleep(step).await;
+    }
+}
+
+/// Core retry loop for outbound Taildrop sends (injectable for deterministic tests).
+async fn send_file_with_retries_core<F, Fut>(
+    cancel: Arc<AtomicBool>,
+    max_attempts: u32,
+    mut delay_fn: impl FnMut(u32) -> Duration,
+    mut on_retry: impl FnMut(u32, i64, &str),
+    mut attempt_fn: F,
+) -> Result<String, String>
+where
+    F: FnMut(u32, Arc<AtomicBool>) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 1..=attempts {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Transfer cancelled".to_string());
+        }
+        match attempt_fn(attempt, Arc::clone(&cancel)).await {
+            Ok(msg) => return Ok(msg),
+            Err(err) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("Transfer cancelled".to_string());
+                }
+                if attempt < attempts && tailscale::is_transient_taildrop_error(&err) {
+                    let delay = delay_fn(attempt - 1);
+                    let next_retry_at_ms =
+                        state_db::now_ms().saturating_add(delay.as_millis() as i64);
+                    on_retry(attempt, next_retry_at_ms, &err);
+                    if sleep_cancellable(delay, &cancel).await {
+                        return Err("Transfer cancelled".to_string());
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err("Transfer failed".to_string())
+}
+
+struct TaildropSendJobUpdate<'a> {
+    id: &'a str,
+    peer_id: &'a str,
+    peer_name: &'a str,
+    file_path: &'a str,
+    status: &'a str,
+    attempt: u32,
+    next_retry_at_ms: Option<i64>,
+    bytes_done: u64,
+    bytes_total: u64,
+    error: Option<&'a str>,
+    created_at_ms: i64,
+}
+
+fn persist_taildrop_send_row(update: TaildropSendJobUpdate<'_>) {
+    let Some(db) = state_db::global_state_db() else {
+        return;
+    };
+    let request_json = serde_json::json!({
+        "peerId": update.peer_id,
+        "peerName": update.peer_name,
+        "filePath": update.file_path,
+    })
+    .to_string();
+    let row = state_db::TransferJobRow {
+        id: update.id.to_string(),
+        kind: state_db::JOB_KIND_TAILDROP_SEND.to_string(),
+        request_json,
+        status: update.status.to_string(),
+        attempt: update.attempt,
+        max_attempts: SEND_MAX_ATTEMPTS,
+        next_retry_at_ms: update.next_retry_at_ms,
+        bytes_done: update.bytes_done,
+        bytes_total: update.bytes_total,
+        resumed_bytes: 0,
+        stage_tag: None,
+        destination_changed: update.status == state_db::JOB_STATUS_DONE,
+        verified: (update.status == state_db::JOB_STATUS_DONE)
+            .then(|| state_db::VERIFIED_TRANSPORT_ONLY.to_string()),
+        error: update.error.map(|s| s.to_string()),
+        error_kind: None,
+        created_at_ms: update.created_at_ms,
+        updated_at_ms: state_db::now_ms(),
+    };
+    if let Err(e) = db.upsert_job(&row) {
+        log::debug!(
+            "send_file: failed to persist send job {} in state_db: {e}",
+            update.id
+        );
+    }
+}
+
+#[tauri::command]
+fn cancel_send(transfer_id: String) -> bool {
+    SEND_REGISTRY.cancel(&transfer_id)
+}
+
+#[tauri::command]
+fn cancel_accept(receive_id: String) -> bool {
+    ACCEPT_REGISTRY.cancel(&receive_id)
+}
+
 #[tauri::command]
 async fn get_tailscale_status() -> Result<Vec<tailscale::Peer>, String> {
     log::debug!("get_tailscale_status: invoking fetch_status...");
@@ -289,50 +516,175 @@ async fn send_file(
     peer_id: String,
     peer_name: String,
     file_path: String,
-    transfer_id: String,
+    transfer_id: Option<String>,
 ) -> Result<String, String> {
     let _drain_permit = update_drain_gate().try_admit()?;
-    // SIMULATED PROGRESS — documented contract: neither the Tailscale
-    // localapi nor the CLI reports byte-level progress for Taildrop sends,
-    // so these milestone events (10/30/60/90 on a timer, then 100 on
-    // success) are cosmetic feedback, NOT real transferred bytes. Do not
-    // build logic on them (e.g. ETA or speed estimates). Uses a cancellation
-    // token so the task checks before each emit — preventing stale
-    // milestones from arriving after the real result.
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let progress_handle = {
-        let app = app.clone();
-        let tid = transfer_id.clone();
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            for pct in [10u8, 30, 60, 90] {
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(
-                        (pct as u64) * 20,
-                    )) => {
-                        let _ = app.emit(
-                            "transfer-progress",
-                            serde_json::json!({ "transferId": tid, "progress": pct }),
-                        );
-                    }
-                    _ = cancel.cancelled() => break,
-                }
-            }
-        })
-    };
+    let tid = transfer_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("send-{}", timestamp_probe_tag()));
+    let guard = CancelTokenGuard::register(&SEND_REGISTRY, tid.clone());
+    let cancel = guard.token();
+    let created_at_ms = state_db::now_ms();
+    let known_total = tokio::fs::metadata(&file_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let last_total = Arc::new(std::sync::atomic::AtomicU64::new(known_total));
 
-    let result = tailscale::send_file_to_peer(&peer_id, &peer_name, &file_path).await;
-    cancel.cancel();
-    // Wait for the task to observe cancellation so no stale events arrive.
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), progress_handle).await;
-    // Emit 100% on success so the UI shows completion before status flips
-    if result.is_ok() {
-        let _ = app.emit(
-            "transfer-progress",
-            serde_json::json!({ "transferId": transfer_id, "progress": 100 }),
-        );
+    persist_taildrop_send_row(TaildropSendJobUpdate {
+        id: &tid,
+        peer_id: &peer_id,
+        peer_name: &peer_name,
+        file_path: &file_path,
+        status: state_db::JOB_STATUS_RUNNING,
+        attempt: 1,
+        next_retry_at_ms: None,
+        bytes_done: 0,
+        bytes_total: known_total,
+        error: None,
+        created_at_ms,
+    });
+
+    let last_attempt = Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let res = send_file_with_retries_core(
+        Arc::clone(&cancel),
+        SEND_MAX_ATTEMPTS,
+        |retry_idx| {
+            let jitter: f64 = rand::Rng::random::<f64>(&mut rand::rng());
+            Duration::from_millis(send_retry_backoff_ms(retry_idx, jitter))
+        },
+        |attempt, next_retry_at_ms, err| {
+            log::warn!(
+                "send_file: transient failure on attempt {attempt}/{SEND_MAX_ATTEMPTS} for {tid}: {err} — retrying"
+            );
+            persist_taildrop_send_row(TaildropSendJobUpdate {
+                id: &tid,
+                peer_id: &peer_id,
+                peer_name: &peer_name,
+                file_path: &file_path,
+                status: state_db::JOB_STATUS_WAITING_RETRY,
+                attempt,
+                next_retry_at_ms: Some(next_retry_at_ms),
+                bytes_done: 0,
+                bytes_total: last_total.load(Ordering::Relaxed),
+                error: Some(err),
+                created_at_ms,
+            });
+        },
+        |attempt, attempt_cancel| {
+            last_attempt.store(attempt, Ordering::Relaxed);
+            let app = app.clone();
+            let tid = tid.clone();
+            let peer_id = peer_id.clone();
+            let peer_name = peer_name.clone();
+            let file_path = file_path.clone();
+            let last_total = Arc::clone(&last_total);
+            async move {
+                let last_emit = Arc::new(Mutex::new((Instant::now() - Duration::from_secs(1), 0u8)));
+                let cb_app = app.clone();
+                let cb_tid = tid.clone();
+                let cb_cancel = Arc::clone(&attempt_cancel);
+                let cb_total = Arc::clone(&last_total);
+                let on_progress: tailscale::SendProgressCallback =
+                    Arc::new(move |bytes_sent: u64, total_bytes: u64| {
+                        if cb_cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if total_bytes > 0 {
+                            cb_total.store(total_bytes, Ordering::Relaxed);
+                        }
+                        let pct: u8 = bytes_sent
+                            .min(total_bytes)
+                            .saturating_mul(100)
+                            .checked_div(total_bytes)
+                            .map_or(100, |p| p.min(100)) as u8;
+                        let should_emit = {
+                            let mut st = last_emit.lock().unwrap_or_else(|p| p.into_inner());
+                            let now = Instant::now();
+                            if pct == 100
+                                || pct != st.1 && now.duration_since(st.0) >= Duration::from_millis(80)
+                                || now.duration_since(st.0) >= Duration::from_millis(250)
+                            {
+                                *st = (now, pct);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_emit {
+                            let _ = cb_app.emit(
+                                "send-progress",
+                                serde_json::json!({
+                                    "transferId": cb_tid,
+                                    "bytesSent": bytes_sent,
+                                    "totalBytes": total_bytes,
+                                    "progress": pct,
+                                }),
+                            );
+                        }
+                    });
+                tailscale::send_file_to_peer_with_progress(
+                    &peer_id,
+                    &peer_name,
+                    &file_path,
+                    Some(attempt_cancel),
+                    Some(on_progress),
+                )
+                .await
+            }
+        },
+    )
+    .await;
+
+    let final_total = last_total.load(Ordering::Relaxed);
+    let final_attempt = last_attempt.load(Ordering::Relaxed);
+    match &res {
+        Ok(_) => {
+            let _ = app.emit(
+                "send-progress",
+                serde_json::json!({
+                    "transferId": tid,
+                    "bytesSent": final_total,
+                    "totalBytes": final_total,
+                    "progress": 100u8,
+                }),
+            );
+            persist_taildrop_send_row(TaildropSendJobUpdate {
+                id: &tid,
+                peer_id: &peer_id,
+                peer_name: &peer_name,
+                file_path: &file_path,
+                status: state_db::JOB_STATUS_DONE,
+                attempt: final_attempt,
+                next_retry_at_ms: None,
+                bytes_done: final_total,
+                bytes_total: final_total,
+                error: None,
+                created_at_ms,
+            });
+        }
+        Err(err) => {
+            let status = if cancel.load(Ordering::SeqCst) {
+                state_db::JOB_STATUS_CANCELLED
+            } else {
+                state_db::JOB_STATUS_FAILED
+            };
+            persist_taildrop_send_row(TaildropSendJobUpdate {
+                id: &tid,
+                peer_id: &peer_id,
+                peer_name: &peer_name,
+                file_path: &file_path,
+                status,
+                attempt: final_attempt,
+                next_retry_at_ms: None,
+                bytes_done: 0,
+                bytes_total: final_total,
+                error: Some(err),
+                created_at_ms,
+            });
+        }
     }
-    result
+    res
 }
 
 /// Resolve and validate a save directory before any receive/drain/accept/recovery
@@ -457,6 +809,16 @@ async fn accept_file(
     landing_id: Option<String>,
 ) -> Result<String, String> {
     let _drain_permit = update_drain_gate().try_admit()?;
+    let reg_id = receive_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("accept-{}", timestamp_probe_tag()));
+    let guard = CancelTokenGuard::register(&ACCEPT_REGISTRY, reg_id);
+    let cancel = guard.token();
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Receive cancelled".to_string());
+    }
     let dir = require_valid_save_dir(&save_dir, None)
         .await
         .map_err(|message| {
@@ -467,6 +829,9 @@ async fn accept_file(
                 landing_id.as_deref(),
             )
         })?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Receive cancelled".to_string());
+    }
     tailscale::accept_incoming_file_with_ids(
         &name,
         &dir,
@@ -860,11 +1225,12 @@ async fn set_receive_settings(
                     }
                 }
                 Ok(_) => {
-                    // If an error was previously emitted (either by a prior
-                    // invalid `set_receive_settings` or by `receive_loop`),
-                    // wake `receive_loop` immediately so it polls and emits
-                    // `incoming-files-changed` to clear `pollError`.
-                    if INCOMING_ERROR_EMITTED.load(std::sync::atomic::Ordering::Acquire) {
+                    // Wake `receive_loop` immediately when recovering from an
+                    // error state OR when `auto_accept` is enabled so waiting
+                    // arrivals are processed promptly without waiting 8s.
+                    if INCOMING_ERROR_EMITTED.load(std::sync::atomic::Ordering::Acquire)
+                        || auto_accept
+                    {
                         RECEIVE_WAKE.notify_one();
                     }
                 }
@@ -1077,20 +1443,139 @@ async fn receipt_emitter(app: tauri::AppHandle) {
 /// settings).
 static APP_HANDLE: std::sync::Mutex<Option<tauri::AppHandle>> = std::sync::Mutex::new(None);
 
+/// Lightweight OS sleep/wake detector comparing wall-clock progression against
+/// monotonic clock progression (and expected sleep duration on platforms whose
+/// monotonic clock advances across suspend).
+pub(crate) struct SleepJumpDetector {
+    last_wall: SystemTime,
+    last_mono: Instant,
+    threshold: Duration,
+}
+
+impl SleepJumpDetector {
+    pub(crate) fn new(threshold: Duration) -> Self {
+        Self {
+            last_wall: SystemTime::now(),
+            last_mono: Instant::now(),
+            threshold,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_baseline(wall: SystemTime, mono: Instant, threshold: Duration) -> Self {
+        Self {
+            last_wall: wall,
+            last_mono: mono,
+            threshold,
+        }
+    }
+
+    pub(crate) fn check_after_sleep(
+        &mut self,
+        expected_sleep: Duration,
+        now_wall: SystemTime,
+        now_mono: Instant,
+    ) -> Option<Duration> {
+        let wall_elapsed = now_wall.duration_since(self.last_wall).unwrap_or_default();
+        let mono_elapsed = now_mono.saturating_duration_since(self.last_mono);
+        self.last_wall = now_wall;
+        self.last_mono = now_mono;
+        let wall_vs_mono_jump = wall_elapsed.saturating_sub(mono_elapsed);
+        let sleep_overrun = mono_elapsed.saturating_sub(expected_sleep);
+        let jump = wall_vs_mono_jump.max(sleep_overrun);
+        if jump > self.threshold {
+            Some(jump)
+        } else {
+            None
+        }
+    }
+}
+
+/// Bounded per-arrival retry backoff state for Rust-hosted Taildrop auto-accept.
+#[derive(Default)]
+struct AutoAcceptBackoffState {
+    entries: HashMap<(String, u64, Option<String>), AutoAcceptEntry>,
+}
+
+struct AutoAcceptEntry {
+    failures: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl AutoAcceptBackoffState {
+    fn key(file: &tailscale::IncomingFile) -> (String, u64, Option<String>) {
+        (file.name.clone(), file.size, file.landing_id.clone())
+    }
+
+    fn retain_live(&mut self, files: &[tailscale::IncomingFile]) {
+        self.entries.retain(|k, _| {
+            files
+                .iter()
+                .any(|f| f.name == k.0 && f.size == k.1 && f.landing_id == k.2)
+        });
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
+    fn reset_transient_cooldowns(&mut self, now: Instant) {
+        for entry in self.entries.values_mut() {
+            if entry.next_retry_at.is_some() {
+                entry.next_retry_at = Some(now);
+            }
+        }
+    }
+
+    fn is_eligible(&self, file: &tailscale::IncomingFile, now: Instant) -> bool {
+        match self.entries.get(&Self::key(file)) {
+            None => true,
+            Some(entry) => entry.next_retry_at.is_some_and(|at| now >= at),
+        }
+    }
+
+    fn record_success(&mut self, file: &tailscale::IncomingFile) {
+        self.entries.remove(&Self::key(file));
+    }
+
+    fn record_failure(&mut self, file: &tailscale::IncomingFile, err: &str, now: Instant) {
+        let key = Self::key(file);
+        if tailscale::is_transient_taildrop_error(err) {
+            let failures = self
+                .entries
+                .get(&key)
+                .map(|e| e.failures.saturating_add(1))
+                .unwrap_or(1);
+            let next_retry_at = AUTO_ACCEPT_BACKOFF_SECS
+                .get((failures - 1) as usize)
+                .map(|&secs| now + Duration::from_secs(secs));
+            self.entries.insert(
+                key,
+                AutoAcceptEntry {
+                    failures,
+                    next_retry_at,
+                },
+            );
+        } else {
+            self.entries.insert(
+                key,
+                AutoAcceptEntry {
+                    failures: AUTO_ACCEPT_BACKOFF_SECS.len() as u32 + 1,
+                    next_retry_at: None,
+                },
+            );
+        }
+    }
+}
+
 /// Background receive loop. On macOS/Windows without a Tailscale socket,
 /// `fetch_incoming_files` IS the download (it runs `tailscale file get` into
 /// the save dir), so running it from Rust keeps incoming files flowing while
 /// the webview — and with it the old JS poll — is suspended in a minimized
-/// window. On Linux the call is list-only and downloading stays in
-/// `accept_file`.
-///
-/// Emits `incoming-files-changed` (payload: the current incoming-file list)
-/// when the list changed versus the previous iteration, and on recovery from
-/// an error state (even when empty — the frontend uses that to clear the
-/// error). Emits `incoming-files-error` (payload: message) once at least
-/// [`RECEIVE_FAILURE_THRESHOLD`] consecutive iterations failed. Both emits
-/// are best-effort: the task is cancelled at app shutdown and must not
-/// panic if the webview is already gone.
+/// window. When `settings.auto_accept` is enabled, Rust also drives bounded
+/// auto-accept directly (serialized via `ACCEPT_SERIALIZER` and deduplicated
+/// against `PendingInboxAck` so minimized/suspended WKWebView never stalls
+/// incoming files).
 async fn receive_loop(app: tauri::AppHandle) {
     let mut prev_files: Vec<tailscale::IncomingFile> = Vec::new();
     let mut consecutive_failures: u32 = 0;
@@ -1100,6 +1585,9 @@ async fn receive_loop(app: tauri::AppHandle) {
     // one-off CLI failure (or failed move) that preserved bytes publishes
     // exactly once, even across subsequent successful empty polls.
     let mut last_recovery_sig: String = String::new();
+    let mut auto_backoff = AutoAcceptBackoffState::default();
+    let mut last_settings_gen: Option<u64> = None;
+    let mut sleep_detector = SleepJumpDetector::new(SLEEP_JUMP_THRESHOLD);
 
     loop {
         // TD-03: block until the frontend has pushed hydrated settings.
@@ -1142,6 +1630,16 @@ async fn receive_loop(app: tauri::AppHandle) {
             }
         };
 
+        let (auto_accept_enabled, settings_gen) = {
+            let shared = app.state::<SharedReceiveSettings>();
+            let settings = shared.read().unwrap_or_else(|p| p.into_inner());
+            (settings.auto_accept, settings.committed_generation)
+        };
+        if last_settings_gen != Some(settings_gen) {
+            last_settings_gen = Some(settings_gen);
+            auto_backoff.clear_all();
+        }
+
         match tailscale::fetch_incoming_files(&validated_dir).await {
             Ok(mut files) => {
                 // Retry any pending daemon inbox DELETE acknowledgements
@@ -1156,6 +1654,67 @@ async fn receive_loop(app: tauri::AppHandle) {
                         })
                     });
                 }
+
+                auto_backoff.retain_live(&files);
+
+                // Rust-hosted background auto-accept: runs even while WKWebView
+                // is minimized/suspended. Serialized inside `tailscale.rs` via
+                // `ACCEPT_SERIALIZER` and deduplicated via `PendingInboxAck` &
+                // `saved_landing_to_ack` so concurrent frontend triggers never
+                // double-download.
+                if auto_accept_enabled && !files.is_empty() {
+                    let mut accepted_keys = Vec::new();
+                    let snapshot = files.clone();
+                    for item in &snapshot {
+                        let now = Instant::now();
+                        if !auto_backoff.is_eligible(item, now) {
+                            continue;
+                        }
+                        if item
+                            .landing_id
+                            .as_deref()
+                            .is_some_and(receipts::ReceiptStore::has_saved_landing_id)
+                        {
+                            auto_backoff.record_success(item);
+                            accepted_keys.push((item.name.clone(), item.landing_id.clone()));
+                            continue;
+                        }
+                        match tailscale::accept_incoming_file_with_ids(
+                            &item.name,
+                            &validated_dir,
+                            None,
+                            item.landing_id.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(saved_path) => {
+                                log::info!(
+                                    "receive loop: auto-accepted '{}' -> '{}'",
+                                    item.name,
+                                    saved_path
+                                );
+                                auto_backoff.record_success(item);
+                                accepted_keys.push((item.name.clone(), item.landing_id.clone()));
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "receive loop: auto-accept failed for '{}': {}",
+                                    item.name,
+                                    err
+                                );
+                                auto_backoff.record_failure(item, &err, Instant::now());
+                            }
+                        }
+                    }
+                    if !accepted_keys.is_empty() {
+                        files.retain(|item| {
+                            !accepted_keys
+                                .iter()
+                                .any(|(name, lid)| item.name == *name && item.landing_id == *lid)
+                        });
+                    }
+                }
+
                 let changed = incoming_lists_differ(&prev_files, &files);
                 let had_error = error_emitted
                     || INCOMING_ERROR_EMITTED.swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -1221,9 +1780,30 @@ async fn receive_loop(app: tauri::AppHandle) {
         } else {
             RECEIVE_IDLE_INTERVAL
         };
+        // Reset sleep detector baseline right before waiting so only true sleep
+        // jumps during the idle wait (not slow file downloads) trigger wake logic.
+        let _ = sleep_detector.check_after_sleep(Duration::MAX, SystemTime::now(), Instant::now());
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
             _ = RECEIVE_WAKE.notified() => {}
+        }
+        if let Some(jump) =
+            sleep_detector.check_after_sleep(interval, SystemTime::now(), Instant::now())
+        {
+            log::info!(
+                "receive loop: detected OS sleep/wake jump ({:.1}s) — waking inbox & stalled browser transfers",
+                jump.as_secs_f64()
+            );
+            auto_backoff.reset_transient_cooldowns(Instant::now());
+            fast_iterations = RECEIVE_FAST_ITERATIONS;
+            if let Some(browser_state) = app.try_state::<Arc<browser::commands::BrowserState>>() {
+                let woken = browser_state.resume_stalled(&app);
+                if woken > 0 {
+                    log::info!(
+                        "receive loop: woke {woken} stalled/retrying browser transfer(s) after sleep/wake"
+                    );
+                }
+            }
         }
     }
 }
@@ -1523,6 +2103,28 @@ fn webkit_env_decision(existing: Option<&str>) -> Option<&'static str> {
 #[cfg(not(target_os = "linux"))]
 fn apply_webkit_linux_env_workarounds() {}
 
+/// Pause/checkpoint active transfers into `StateDb` and flush the SQLite WAL
+/// before window close or application exit so active work survives restarts.
+fn checkpoint_and_pause_for_shutdown(app: &tauri::AppHandle) {
+    if let Some(browser_state) = app.try_state::<Arc<browser::commands::BrowserState>>() {
+        let paused = browser_state.pause_all_for_shutdown();
+        if paused > 0 {
+            log::info!(
+                "shutdown: paused and checkpointed {paused} active browser transfer(s) to state.db"
+            );
+        }
+    }
+    let cancelled_sends = SEND_REGISTRY.cancel_all();
+    if cancelled_sends > 0 {
+        log::info!("shutdown: signalled cancellation to {cancelled_sends} active Taildrop send(s)");
+    }
+    if let Some(db) = state_db::global_state_db() {
+        if let Err(e) = db.checkpoint_wal() {
+            log::warn!("shutdown: SQLite WAL checkpoint failed: {e}");
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Logger first: the workaround's log lines land only after a logger is
@@ -1531,7 +2133,7 @@ pub fn run() {
     debug_log::init();
     apply_webkit_linux_env_workarounds();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -1546,7 +2148,33 @@ pub fn run() {
             false,
             None,
         )))
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                checkpoint_and_pause_for_shutdown(window.app_handle());
+            }
+        })
         .setup(|app| {
+            // Initialize durable SQLite WAL state store (`<app_data_dir>/state.db`),
+            // gracefully falling back to in-memory SQLite in restricted sandboxes/tests.
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .or_else(|_| app.path().app_config_dir())
+                .unwrap_or_else(|_| std::env::temp_dir().join("taildrop-gui"));
+            let db_path = state_db::default_state_db_path(&data_dir);
+            if let Err(e) = state_db::init_global_state_db(&db_path) {
+                log::warn!(
+                    "startup: failed to open durable state_db at '{}': {e} — falling back to in-memory SQLite",
+                    db_path.display()
+                );
+                if let Err(mem_err) = state_db::init_global_state_db(":memory:") {
+                    log::warn!("startup: failed to open in-memory state_db fallback: {mem_err}");
+                }
+            }
+            // Hydrate durable receipts, cursors, and PendingInboxAck rows BEFORE
+            // starting the background receive loop or receipt emitter.
+            receipts::ReceiptStore::hydrate_from_state_db();
+
             // The receive loop must live in Rust: WKWebView suspends DOM
             // timers in a minimized window, which used to stop the JS poll
             // that drives the CLI download on socket-less macOS/Windows.
@@ -1555,8 +2183,9 @@ pub fn run() {
             // TD-05: forward receipt-store broadcasts to the webview.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(receipt_emitter(handle));
-            // Browser (M1): manage shared state and start the serial copy
-            // pump. Jobs live in Rust so copies survive webview suspension.
+            // Browser (M1/Wave 2): manage shared state, hydrate persisted jobs,
+            // run safe expired local staging lease GC, and start the per-destination
+            // copy queue dispatcher.
             let config_dir = app
                 .path()
                 .app_config_dir()
@@ -1566,6 +2195,8 @@ pub fn run() {
                     config_dir,
                     Arc::clone(update_drain_gate()),
                 ));
+            browser_state.hydrate_from_state_db();
+            browser_state.spawn_startup_staging_gc();
             browser_state.start_pump(app.handle().clone());
             app.manage(browser_state);
             // TD-05: global handle for commands reading shared state outside
@@ -1588,8 +2219,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_tailscale_status,
             send_file,
+            cancel_send,
             get_incoming_files,
             accept_file,
+            cancel_accept,
             get_default_download_dir,
             validate_save_dir,
             set_receive_settings,
@@ -1610,6 +2243,10 @@ pub fn run() {
             browser::commands::browser_copy,
             browser::commands::browser_cancel_copy,
             browser::commands::browser_copy_jobs,
+            browser::commands::browser_copy_retry,
+            browser::commands::browser_copy_pause,
+            browser::commands::browser_copy_resume,
+            browser::commands::browser_resume_stalled,
             browser::commands::browser_mkdir,
             browser::commands::browser_rename,
             browser::commands::browser_delete,
@@ -1621,8 +2258,17 @@ pub fn run() {
             browser::commands::browser_known_hosts,
             browser::commands::browser_forget_host_key,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if matches!(
+            event,
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+        ) {
+            checkpoint_and_pause_for_shutdown(app_handle);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -4011,5 +4657,196 @@ mod tests {
             !INCOMING_ERROR_EMITTED.load(std::sync::atomic::Ordering::Acquire),
             "error flag must be cleared after emitting recovery"
         );
+    }
+
+    #[test]
+    fn wave2_cancel_send_and_accept_registries_track_and_isolate_same_id_retries() {
+        let reg = CancelTokenRegistry::new();
+        assert!(!reg.cancel("missing"));
+
+        let t1 = reg.register("tx-1");
+        assert_eq!(reg.active_count(), 1);
+        assert!(!t1.load(Ordering::SeqCst));
+
+        // Re-registering the same ID cancels the superseded token and replaces it.
+        let t2 = reg.register("tx-1");
+        assert!(
+            t1.load(Ordering::SeqCst),
+            "superseded token must be cancelled"
+        );
+        assert!(
+            !t2.load(Ordering::SeqCst),
+            "fresh retry token starts active"
+        );
+
+        // Late unregister of t1 must NOT remove t2!
+        reg.unregister("tx-1", &t1);
+        assert_eq!(reg.active_count(), 1);
+        assert!(reg.cancel("tx-1"));
+        assert!(t2.load(Ordering::SeqCst));
+
+        reg.unregister("tx-1", &t2);
+        assert_eq!(reg.active_count(), 0);
+        assert!(!reg.cancel("tx-1"));
+
+        // Verify global cancel_send / cancel_accept commands wire into their registries.
+        let send_guard = CancelTokenGuard::register(&SEND_REGISTRY, "cmd-send-1".into());
+        assert!(cancel_send("cmd-send-1".into()));
+        assert!(send_guard.token().load(Ordering::SeqCst));
+        drop(send_guard);
+        assert!(!cancel_send("cmd-send-1".into()));
+
+        let accept_guard = CancelTokenGuard::register(&ACCEPT_REGISTRY, "cmd-accept-1".into());
+        assert!(cancel_accept("cmd-accept-1".into()));
+        assert!(accept_guard.token().load(Ordering::SeqCst));
+        drop(accept_guard);
+        assert!(!cancel_accept("cmd-accept-1".into()));
+    }
+
+    #[tokio::test]
+    async fn wave2_send_file_auto_retry_transient_permanent_and_cancel() {
+        use std::sync::atomic::AtomicU32;
+
+        // 1. Transient errors retry up to 3 attempts and succeed on attempt 3.
+        let attempts = Arc::new(AtomicU32::new(0));
+        let retries_logged = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let a = Arc::clone(&attempts);
+        let r = Arc::clone(&retries_logged);
+        let ok = send_file_with_retries_core(
+            cancel,
+            SEND_MAX_ATTEMPTS,
+            |_| Duration::from_millis(5),
+            |_, _, _| {
+                r.fetch_add(1, Ordering::SeqCst);
+            },
+            move |attempt, _tok| {
+                let a = Arc::clone(&a);
+                async move {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    if attempt < 3 {
+                        Err("connection reset by peer".to_string())
+                    } else {
+                        Ok("sent".to_string())
+                    }
+                }
+            },
+        )
+        .await
+        .expect("transient error must succeed on attempt 3");
+        assert_eq!(ok, "sent");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(retries_logged.load(Ordering::SeqCst), 2);
+
+        // 2. Permanent error fails fast on attempt 1 without retrying.
+        let perm_attempts = Arc::new(AtomicU32::new(0));
+        let pa = Arc::clone(&perm_attempts);
+        let err = send_file_with_retries_core(
+            Arc::new(AtomicBool::new(false)),
+            SEND_MAX_ATTEMPTS,
+            |_| Duration::from_millis(5),
+            |_, _, _| panic!("permanent error must not retry"),
+            move |_, _| {
+                let pa = Arc::clone(&pa);
+                async move {
+                    pa.fetch_add(1, Ordering::SeqCst);
+                    Err("Permission denied".to_string())
+                }
+            },
+        )
+        .await
+        .expect_err("permanent error must fail");
+        assert!(err.contains("Permission denied"));
+        assert_eq!(perm_attempts.load(Ordering::SeqCst), 1);
+
+        // 3. Cancellation during retry backoff aborts promptly.
+        let cancel_mid = Arc::new(AtomicBool::new(false));
+        let cm = Arc::clone(&cancel_mid);
+        let started = Instant::now();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cm.store(true, Ordering::SeqCst);
+        });
+        let cancelled_err = send_file_with_retries_core(
+            Arc::clone(&cancel_mid),
+            SEND_MAX_ATTEMPTS,
+            |_| Duration::from_secs(30),
+            |_, _, _| {},
+            |_, _| async { Err("timed out waiting for peer".to_string()) },
+        )
+        .await
+        .expect_err("cancellation during backoff must abort");
+        let _ = cancel_task.await;
+        assert!(cancelled_err.contains("cancelled"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel must wake backoff promptly instead of waiting 30s"
+        );
+
+        // 4. Backoff jitter bounds check.
+        assert_eq!(send_retry_backoff_ms(0, 0.5), 1_500);
+        assert_eq!(send_retry_backoff_ms(1, 0.5), 4_000);
+    }
+
+    #[test]
+    fn wave2_sleep_jump_detector_and_auto_accept_backoff() {
+        let base_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let base_mono = Instant::now();
+        let mut detector =
+            SleepJumpDetector::with_baseline(base_wall, base_mono, SLEEP_JUMP_THRESHOLD);
+
+        // Normal 8s idle tick -> no sleep jump.
+        assert!(detector
+            .check_after_sleep(
+                Duration::from_secs(8),
+                base_wall + Duration::from_secs(8),
+                base_mono + Duration::from_secs(8),
+            )
+            .is_none());
+
+        // Wall clock jumps +60s while monotonic only advances +2s (macOS/Linux suspend) -> detected!
+        let jump = detector
+            .check_after_sleep(
+                Duration::from_secs(8),
+                base_wall + Duration::from_secs(68),
+                base_mono + Duration::from_secs(10),
+            )
+            .expect("wall-clock > monotonic + 10s must detect OS sleep/wake");
+        assert!(jump >= Duration::from_secs(50));
+
+        // Monotonic sleep overrun > 10s past expected 8s interval (boottime/QPC suspend) -> detected!
+        let jump2 = detector
+            .check_after_sleep(
+                Duration::from_secs(8),
+                base_wall + Duration::from_secs(98),
+                base_mono + Duration::from_secs(40),
+            )
+            .expect("monotonic sleep overrun > 10s must detect OS sleep/wake");
+        assert!(jump2 >= Duration::from_secs(20));
+
+        // Auto-accept bounded backoff: 5s -> 15s -> 45s -> stop; wake resets transient cooldowns.
+        let mut backoff = AutoAcceptBackoffState::default();
+        let item = file("photo.jpg", 1024);
+        let t0 = Instant::now();
+        assert!(backoff.is_eligible(&item, t0));
+        backoff.record_failure(&item, "connection reset by peer", t0);
+        assert!(!backoff.is_eligible(&item, t0 + Duration::from_secs(4)));
+        assert!(backoff.is_eligible(&item, t0 + Duration::from_secs(5)));
+
+        // Sleep/wake resets transient cooldown immediately.
+        backoff.record_failure(
+            &item,
+            "connection reset by peer",
+            t0 + Duration::from_secs(5),
+        );
+        assert!(!backoff.is_eligible(&item, t0 + Duration::from_secs(6)));
+        backoff.reset_transient_cooldowns(t0 + Duration::from_secs(6));
+        assert!(backoff.is_eligible(&item, t0 + Duration::from_secs(6)));
+
+        // Permanent error stops automatic retries immediately (not reset by wake).
+        let perm_item = file("huge.bin", 9999);
+        backoff.record_failure(&perm_item, "No space left on device", t0);
+        backoff.reset_transient_cooldowns(t0 + Duration::from_secs(100));
+        assert!(!backoff.is_eligible(&perm_item, t0 + Duration::from_secs(1000)));
     }
 }
