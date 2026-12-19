@@ -35,18 +35,155 @@ pub mod plan;
 pub mod local_side;
 pub mod remote_side;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use crate::browser::agent::{AgentCap, AgentRecvOptions};
 use crate::browser::guards;
 use crate::browser::transport::SftpTransport;
 use crate::browser::{human_rate, BrowserError, CopyRequest, ErrorKind};
+use crate::state_db::{
+    now_ms, StagingLeaseRow, StateDb, TransferItemRow, TransferJobRow, ITEM_STATUS_COMMITTED,
+    ITEM_STATUS_FAILED, ITEM_STATUS_IN_PROGRESS, ITEM_STATUS_PENDING, ITEM_STATUS_STAGED,
+    JOB_KIND_BROWSER_COPY, JOB_STATUS_RUNNING, VERIFIED_END_TO_END, VERIFIED_TRANSPORT_ONLY,
+};
 
 /// Chunk size for streaming reads/writes (M0-proven 256 KiB).
 pub const CHUNK: usize = 256 * 1024;
+
+/// Per-file checkpointing cadence in bytes (4 MiB) for resumable transfers.
+pub const CHECKPOINT_INTERVAL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Bounded async ring-buffer slot count for remote-to-remote streaming
+/// (`16 × 256 KiB = 4 MiB` max in flight).
+pub const RING_BUFFER_SLOTS: usize = 16;
+
+/// POSIX / APFS / ext4 / NTFS single-component filename byte limit.
+pub const NAME_MAX_BYTES: usize = 255;
+
+/// FAT32 single-file size ceiling (`4 GiB - 1`).
+pub const FAT32_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024 - 1;
+
+/// Safety margin required on non-tiny destination volumes during pre-flight
+/// free-space checks (matches `tailscale::check_local_free_space`).
+const FREE_SPACE_SAFETY_MARGIN: u64 = 16 * 1024 * 1024;
+
+/// Default TTL (24 hours) for resumable staging leases persisted in `StateDb`.
+pub const STAGING_LEASE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Transaction-ID marker filename stored inside resumable staging folders.
+pub const TXID_MARKER_NAME: &str = ".tailfiles-txid";
+
+/// Lowercase SHA-256 hex digest of an empty byte slice (`""`).
+pub const EMPTY_SHA256_HEX: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Encode raw digest bytes as lowercase hexadecimal.
+pub fn sha256_hex_bytes(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Compute lowercase SHA-256 hex digest of `data`.
+#[allow(dead_code)]
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    sha256_hex_bytes(&hasher.finalize())
+}
+
+/// Build a deterministic, protocol-valid (`^[0-9A-Za-z._-]{8,128}$`) resumable
+/// transaction ID for `(job_id, stage_tag)`.
+pub fn resumable_txid(job_id: &str, stage_tag: &str) -> String {
+    let safe_job: String = job_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    if safe_job.is_empty() {
+        format!("tx-{stage_tag}")
+    } else {
+        format!("tx-{safe_job}-{stage_tag}")
+    }
+}
+
+/// True when an error is a permanent per-file error eligible for fault
+/// isolation (`Denied`, `Notfound`, `Unsupported`) and NOT a cancellation or
+/// transient disconnect (`Unreachable`).
+pub fn is_isolatable_file_error(err: &BrowserError, cancel: &CancellationToken) -> bool {
+    !cancel.is_cancelled()
+        && !is_cancelled(err)
+        && matches!(
+            err.kind,
+            ErrorKind::Denied | ErrorKind::Notfound | ErrorKind::Unsupported
+        )
+}
+
+/// Pure pre-flight limit validator (free space, FAT32 4 GiB single-file limit,
+/// and `NAME_MAX` 255-byte component limit), shared by local and remote
+/// pre-flight checks and unit-tested directly.
+pub fn check_preflight_limits(
+    available_bytes: Option<u64>,
+    total_fs_bytes: Option<u64>,
+    required_bytes: u64,
+    max_file_bytes: u64,
+    is_fat32: bool,
+    max_component_bytes: usize,
+    dst_label: &str,
+) -> Result<(), BrowserError> {
+    if max_component_bytes > NAME_MAX_BYTES {
+        return Err(BrowserError::new(
+            ErrorKind::Other,
+            format!(
+                "Filename component ({max_component_bytes} bytes) exceeds filesystem NAME_MAX \
+                 limit ({NAME_MAX_BYTES} bytes) for {dst_label}"
+            ),
+        )
+        .with_destination_changed(false));
+    }
+    if is_fat32 && max_file_bytes > FAT32_MAX_FILE_BYTES {
+        return Err(BrowserError::new(
+            ErrorKind::Other,
+            format!(
+                "File size ({max_file_bytes} bytes) exceeds the FAT32 4 GiB single-file limit \
+                 for {dst_label}"
+            ),
+        )
+        .with_destination_changed(false));
+    }
+    if let Some(avail) = available_bytes {
+        let apply_margin = total_fs_bytes
+            .map(|t| t >= FREE_SPACE_SAFETY_MARGIN.saturating_mul(4))
+            .unwrap_or_else(|| avail >= FREE_SPACE_SAFETY_MARGIN.saturating_mul(4));
+        let needed = if apply_margin && required_bytes > 0 {
+            required_bytes.saturating_add(FREE_SPACE_SAFETY_MARGIN)
+        } else {
+            required_bytes
+        };
+        if avail < needed {
+            return Err(BrowserError::new(
+                ErrorKind::Other,
+                format!(
+                    "Not enough free space on destination {dst_label}: need {needed} bytes, \
+                     only {avail} bytes available"
+                ),
+            )
+            .with_destination_changed(false));
+        }
+    }
+    Ok(())
+}
 
 /// Source metadata for one streamed file. `file_begin` carries this because
 /// the M2b exec-agent's `F` record needs the exact size UP FRONT (the record
@@ -146,6 +283,88 @@ pub trait CopySink: Send {
     /// (local: held fds + dev/ino-matched unlink; remote: our own random-tag
     /// dir). Runs on every exit path. Best effort — errors logged.
     async fn remove(&mut self) -> Result<(), BrowserError>;
+
+    /// True when this sink verifies end-to-end SHA-256 digests (`LocalSink`,
+    /// Agent v2 `AgentSink` / `WinAgentSink`). Plain SFTP returns `false`.
+    fn supports_end_to_end_hash(&self) -> bool {
+        false
+    }
+
+    /// Canonical integrity verification tier string for `CopyOutcome::verified`.
+    fn verification_tier(&self) -> &'static str {
+        if self.supports_end_to_end_hash() {
+            VERIFIED_END_TO_END
+        } else {
+            VERIFIED_TRANSPORT_ONLY
+        }
+    }
+
+    /// True when this sink was opened with resumable staging and supports
+    /// verified byte-offset resume (`file_resume_begin`).
+    fn supports_resume(&self) -> bool {
+        false
+    }
+
+    /// True when this sink reopened a verified pre-existing resumable stage
+    /// (containing matching `.tailfiles-txid`), so per-file checkpoints may be
+    /// resumed from disk.
+    fn reopened_existing_stage(&self) -> bool {
+        false
+    }
+
+    /// Resume a staged regular file at byte `offset` after verifying that the
+    /// staged `[0..offset)` prefix matches `prefix_sha256`. Defaults to
+    /// `file_begin` for `offset == 0` and `Unsupported` otherwise.
+    async fn file_resume_begin(
+        &mut self,
+        rel: &str,
+        meta: &FileMeta,
+        offset: u64,
+        _prefix_sha256: &str,
+    ) -> Result<(), BrowserError> {
+        if offset == 0 {
+            self.file_begin(rel, meta).await
+        } else {
+            Err(BrowserError::unsupported(
+                "destination sink does not support byte-offset resume",
+            ))
+        }
+    }
+
+    /// Verify the just-finished file's end-to-end SHA-256 hex digest.
+    async fn file_verify_sha256(&mut self, _sha256_hex: &str) -> Result<(), BrowserError> {
+        Ok(())
+    }
+
+    /// Finalize the open file and verify its end-to-end SHA-256 digest when
+    /// supported (`LocalSink` checks before `fsync`+close; Agent v2 sends
+    /// `H <sha256>\0` after `file_end` and drains `O`/`N` when acks enabled).
+    async fn file_end_verified(
+        &mut self,
+        mode: u32,
+        mtime: i64,
+        expected_sha256: Option<&str>,
+    ) -> Result<(), BrowserError> {
+        self.file_end(mode, mtime).await?;
+        if let Some(hex) = expected_sha256 {
+            if self.supports_end_to_end_hash() {
+                self.file_verify_sha256(hex).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush/close handles on a transient disconnect WITHOUT deleting the
+    /// resumable staging directory.
+    async fn disconnect_preserve_stage(&mut self) -> Result<(), BrowserError> {
+        Ok(())
+    }
+
+    /// Explicitly cancel a transfer, ensuring even a resumable staging
+    /// directory is deleted cleanly.
+    async fn cancel_explicit(&mut self) -> Result<(), BrowserError> {
+        self.remove().await
+    }
 }
 
 /// Preserve per-item placement failures when a later error or cancellation
@@ -165,13 +384,408 @@ pub(crate) fn with_placement_errors(
     err
 }
 
+/// Resumable transfer & fault-isolation configuration for [`run_copy_resumable`].
+#[derive(Debug, Clone, Default)]
+pub struct CopyResumeConfig {
+    /// Durable job ID used as the foreign key for `StateDb` item checkpoints
+    /// and staging leases.
+    pub job_id: String,
+    /// Optional 16-hex staging tag to reuse across retries. When `None`, a
+    /// fresh random tag is generated.
+    pub stage_tag: Option<String>,
+    /// Optional SQLite WAL database for per-file checkpoints and staging leases.
+    pub state_db: Option<Arc<StateDb>>,
+    /// When `true`, permanent per-file errors (`Denied`, `Notfound`,
+    /// `Unsupported`) are isolated into [`CopyOutcome::failed_items`] so the
+    /// rest of the batch finishes cleanly. Transient disconnects (`Unreachable`)
+    /// and explicit cancellation always abort immediately.
+    pub isolate_file_errors: bool,
+}
+
+/// Alias for [`CopyResumeConfig`] exposed for callers importing `CopyOptions`.
+#[allow(dead_code)]
+pub type CopyOptions = CopyResumeConfig;
+
+/// One permanent per-file failure isolated during a batch copy when
+/// `CopyResumeConfig::isolate_file_errors` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedTransferItem {
+    pub rel_path: String,
+    pub error: String,
+    pub kind: ErrorKind,
+}
+
 /// Outcome of a copy attempt (before failure aggregation).
-#[derive(Debug)]
+#[derive(Debug, Clone, Default)]
 pub struct CopyOutcome {
     pub skipped: u32,
     /// Real bytes streamed (outcome surface for job snapshots).
     #[allow(dead_code)]
     pub bytes: u64,
+    /// End-to-end integrity tier (`Some("end_to_end")` for `LocalSink` and
+    /// Agent v2; `Some("transport_only")` for plain SFTP).
+    pub verified: Option<String>,
+    /// Bytes skipped/reused from verified resumable stage prefixes.
+    pub resumed_bytes: u64,
+    /// Permanent per-file failures isolated when `isolate_file_errors` is true.
+    pub failed_items: Vec<FailedTransferItem>,
+}
+
+/// Internal execution context threaded through walkers for checkpointing,
+/// byte-offset resume, fault isolation, and remote-to-remote ring buffering.
+#[derive(Default)]
+pub(crate) struct TransferContext {
+    pub job_id: String,
+    pub state_db: Option<Arc<StateDb>>,
+    pub reopened_stage: bool,
+    pub isolate_file_errors: bool,
+    pub use_ring_buffer: bool,
+    pub resumed_bytes: u64,
+    pub failed_items: Vec<FailedTransferItem>,
+    pub staged_files: Vec<String>,
+}
+
+impl TransferContext {
+    /// Look up a valid resumable byte offset + expected prefix SHA-256 for
+    /// `rel` when reopening an existing stage and source `(size, mtime)` still
+    /// match the saved checkpoint.
+    pub fn load_resume_checkpoint(
+        &self,
+        rel: &str,
+        size: u64,
+        mtime: i64,
+    ) -> Option<(u64, String)> {
+        if !self.reopened_stage || self.job_id.is_empty() {
+            return None;
+        }
+        let db = self.state_db.as_ref()?;
+        let row = db.get_item(&self.job_id, rel).ok()??;
+        if row.size != size || row.mtime != mtime {
+            return None;
+        }
+        if row.status == ITEM_STATUS_STAGED && row.bytes_committed == size {
+            let sha = row.final_sha256.as_ref().or(row.prefix_hash.as_ref())?;
+            if size > 0 {
+                return Some((size, sha.clone()));
+            }
+        }
+        if row.status == ITEM_STATUS_IN_PROGRESS
+            && row.bytes_committed > 0
+            && row.bytes_committed <= size
+        {
+            let sha = row.prefix_hash?;
+            return Some((row.bytes_committed, sha));
+        }
+        None
+    }
+
+    /// Persist a periodic (`4 MiB`) in-progress file checkpoint in `StateDb`.
+    pub fn checkpoint_progress(
+        &self,
+        rel: &str,
+        size: u64,
+        mtime: i64,
+        bytes_committed: u64,
+        prefix_hash: &str,
+    ) {
+        if self.job_id.is_empty() {
+            return;
+        }
+        let Some(db) = self.state_db.as_ref() else {
+            return;
+        };
+        let row = TransferItemRow {
+            job_id: self.job_id.clone(),
+            rel_path: rel.to_string(),
+            item_kind: "file".to_string(),
+            size,
+            mtime,
+            bytes_committed,
+            prefix_hash: Some(prefix_hash.to_string()),
+            final_sha256: None,
+            status: ITEM_STATUS_IN_PROGRESS.to_string(),
+            error: None,
+            error_kind: None,
+            updated_at_ms: now_ms(),
+        };
+        if let Err(e) = db.upsert_item_checkpoint(&row) {
+            log::warn!("browser copy: failed to persist item progress checkpoint for {rel}: {e}");
+        }
+    }
+
+    /// Persist a completed & SHA-256-verified staged file checkpoint in `StateDb`.
+    pub fn checkpoint_staged(&mut self, rel: &str, size: u64, mtime: i64, final_sha256: &str) {
+        self.staged_files.push(rel.to_string());
+        if self.job_id.is_empty() {
+            return;
+        }
+        let Some(db) = self.state_db.as_ref() else {
+            return;
+        };
+        let row = TransferItemRow {
+            job_id: self.job_id.clone(),
+            rel_path: rel.to_string(),
+            item_kind: "file".to_string(),
+            size,
+            mtime,
+            bytes_committed: size,
+            prefix_hash: Some(final_sha256.to_string()),
+            final_sha256: Some(final_sha256.to_string()),
+            status: ITEM_STATUS_STAGED.to_string(),
+            error: None,
+            error_kind: None,
+            updated_at_ms: now_ms(),
+        };
+        if let Err(e) = db.upsert_item_checkpoint(&row) {
+            log::warn!("browser copy: failed to persist staged checkpoint for {rel}: {e}");
+        }
+    }
+
+    /// Reset a stale/mismatched checkpoint so the next attempt starts clean.
+    pub fn clear_item_checkpoint(&self, rel: &str, size: u64, mtime: i64) {
+        if self.job_id.is_empty() {
+            return;
+        }
+        let Some(db) = self.state_db.as_ref() else {
+            return;
+        };
+        let row = TransferItemRow {
+            job_id: self.job_id.clone(),
+            rel_path: rel.to_string(),
+            item_kind: "file".to_string(),
+            size,
+            mtime,
+            bytes_committed: 0,
+            prefix_hash: None,
+            final_sha256: None,
+            status: ITEM_STATUS_PENDING.to_string(),
+            error: None,
+            error_kind: None,
+            updated_at_ms: now_ms(),
+        };
+        let _ = db.upsert_item_checkpoint(&row);
+    }
+
+    /// Record a permanent per-file failure isolated during streaming/planning.
+    pub fn record_isolated_failure(
+        &mut self,
+        rel: &str,
+        item_kind: &str,
+        size: u64,
+        mtime: i64,
+        err: &BrowserError,
+    ) {
+        self.failed_items.push(FailedTransferItem {
+            rel_path: rel.to_string(),
+            error: err.message.clone(),
+            kind: err.kind,
+        });
+        if self.job_id.is_empty() {
+            return;
+        }
+        let Some(db) = self.state_db.as_ref() else {
+            return;
+        };
+        let row = TransferItemRow {
+            job_id: self.job_id.clone(),
+            rel_path: rel.to_string(),
+            item_kind: item_kind.to_string(),
+            size,
+            mtime,
+            bytes_committed: 0,
+            prefix_hash: None,
+            final_sha256: None,
+            status: ITEM_STATUS_FAILED.to_string(),
+            error: Some(err.message.clone()),
+            error_kind: Some(err.kind.as_str().to_string()),
+            updated_at_ms: now_ms(),
+        };
+        let _ = db.upsert_item_checkpoint(&row);
+    }
+
+    /// Mark staged items as `committed` in `StateDb` after atomic placement.
+    pub fn mark_staged_items_committed(&self) {
+        if self.job_id.is_empty() {
+            return;
+        }
+        let Some(db) = self.state_db.as_ref() else {
+            return;
+        };
+        let now = now_ms();
+        for rel in &self.staged_files {
+            if let Ok(Some(mut row)) = db.get_item(&self.job_id, rel) {
+                row.status = ITEM_STATUS_COMMITTED.to_string();
+                row.updated_at_ms = now;
+                let _ = db.upsert_item_checkpoint(&row);
+            }
+        }
+    }
+}
+
+/// Thin adapter wiring `AgentSink`'s Wave 1 Agent Protocol v2 methods
+/// (`file_resume_begin`, `file_verify_sha256`, `disconnect_preserve_stage`,
+/// `cancel_explicit`) through the `CopySink` trait without modifying `agent.rs`.
+struct AgentSinkV2 {
+    inner: crate::browser::agent::AgentSink,
+    resumable: bool,
+    reopened: bool,
+}
+
+#[async_trait]
+impl CopySink for AgentSinkV2 {
+    async fn dir_begin(&mut self, rel: &str, mode: u32, mtime: i64) -> Result<(), BrowserError> {
+        self.inner.dir_begin(rel, mode, mtime).await
+    }
+    async fn dir_end(&mut self) -> Result<(), BrowserError> {
+        self.inner.dir_end().await
+    }
+    async fn file_begin(&mut self, rel: &str, meta: &FileMeta) -> Result<(), BrowserError> {
+        self.inner.file_begin(rel, meta).await
+    }
+    async fn file_chunk(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+        self.inner.file_chunk(data).await
+    }
+    async fn file_end(&mut self, mode: u32, mtime: i64) -> Result<(), BrowserError> {
+        self.inner.file_end(mode, mtime).await
+    }
+    async fn symlink(&mut self, rel: &str, target: &str) -> Result<bool, BrowserError> {
+        self.inner.symlink(rel, target).await
+    }
+    async fn symlink_bytes(&mut self, rel: &str, target: &[u8]) -> Result<bool, BrowserError> {
+        self.inner.symlink_bytes(rel, target).await
+    }
+    fn may_have_changed_destination(&self) -> bool {
+        self.inner.may_have_changed_destination()
+    }
+    fn retained_stage_for_recovery(&self) -> Option<&str> {
+        self.inner.retained_stage_for_recovery()
+    }
+    async fn place_selective(
+        &mut self,
+        top_names: &[String],
+        replace: bool,
+        replace_allow: Option<&[String]>,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+        self.inner
+            .place_selective(top_names, replace, replace_allow, cancel)
+            .await
+    }
+    async fn remove(&mut self) -> Result<(), BrowserError> {
+        self.inner.remove().await
+    }
+    fn supports_end_to_end_hash(&self) -> bool {
+        true
+    }
+    fn supports_resume(&self) -> bool {
+        self.resumable
+    }
+    fn reopened_existing_stage(&self) -> bool {
+        self.reopened
+    }
+    async fn file_resume_begin(
+        &mut self,
+        rel: &str,
+        meta: &FileMeta,
+        offset: u64,
+        prefix_sha256: &str,
+    ) -> Result<(), BrowserError> {
+        self.inner
+            .file_resume_begin(rel, meta, offset, prefix_sha256)
+            .await
+    }
+    async fn file_verify_sha256(&mut self, sha256_hex: &str) -> Result<(), BrowserError> {
+        self.inner.file_verify_sha256(sha256_hex).await
+    }
+    async fn disconnect_preserve_stage(&mut self) -> Result<(), BrowserError> {
+        self.inner.disconnect_preserve_stage().await
+    }
+    async fn cancel_explicit(&mut self) -> Result<(), BrowserError> {
+        self.inner.cancel_explicit().await
+    }
+}
+
+/// Thin adapter wiring `WinAgentSink`'s Wave 1 Agent Protocol v2 methods
+/// through `CopySink` without modifying `win_agent.rs`.
+struct WinAgentSinkV2 {
+    inner: crate::browser::win_agent::WinAgentSink,
+    resumable: bool,
+    reopened: bool,
+}
+
+#[async_trait]
+impl CopySink for WinAgentSinkV2 {
+    async fn dir_begin(&mut self, rel: &str, mode: u32, mtime: i64) -> Result<(), BrowserError> {
+        self.inner.dir_begin(rel, mode, mtime).await
+    }
+    async fn dir_end(&mut self) -> Result<(), BrowserError> {
+        self.inner.dir_end().await
+    }
+    async fn file_begin(&mut self, rel: &str, meta: &FileMeta) -> Result<(), BrowserError> {
+        self.inner.file_begin(rel, meta).await
+    }
+    async fn file_chunk(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+        self.inner.file_chunk(data).await
+    }
+    async fn file_end(&mut self, mode: u32, mtime: i64) -> Result<(), BrowserError> {
+        self.inner.file_end(mode, mtime).await
+    }
+    async fn symlink(&mut self, rel: &str, target: &str) -> Result<bool, BrowserError> {
+        self.inner.symlink(rel, target).await
+    }
+    async fn symlink_bytes(&mut self, rel: &str, target: &[u8]) -> Result<bool, BrowserError> {
+        self.inner.symlink_bytes(rel, target).await
+    }
+    fn may_have_changed_destination(&self) -> bool {
+        self.inner.may_have_changed_destination()
+    }
+    fn retained_stage_for_recovery(&self) -> Option<&str> {
+        self.inner.retained_stage_for_recovery()
+    }
+    async fn place_selective(
+        &mut self,
+        top_names: &[String],
+        replace: bool,
+        replace_allow: Option<&[String]>,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+        self.inner
+            .place_selective(top_names, replace, replace_allow, cancel)
+            .await
+    }
+    async fn remove(&mut self) -> Result<(), BrowserError> {
+        self.inner.remove().await
+    }
+    fn supports_end_to_end_hash(&self) -> bool {
+        true
+    }
+    fn supports_resume(&self) -> bool {
+        self.resumable
+    }
+    fn reopened_existing_stage(&self) -> bool {
+        self.reopened
+    }
+    async fn file_resume_begin(
+        &mut self,
+        rel: &str,
+        meta: &FileMeta,
+        offset: u64,
+        prefix_sha256: &str,
+    ) -> Result<(), BrowserError> {
+        self.inner
+            .file_resume_begin(rel, meta, offset, prefix_sha256)
+            .await
+    }
+    async fn file_verify_sha256(&mut self, sha256_hex: &str) -> Result<(), BrowserError> {
+        self.inner.file_verify_sha256(sha256_hex).await
+    }
+    async fn disconnect_preserve_stage(&mut self) -> Result<(), BrowserError> {
+        self.inner.disconnect_preserve_stage().await
+    }
+    async fn cancel_explicit(&mut self) -> Result<(), BrowserError> {
+        self.inner.cancel_explicit().await
+    }
 }
 
 /// Shared cumulative batch context across two-pass mixed selective-replace
@@ -491,6 +1105,30 @@ pub async fn run_copy(
     cancel: CancellationToken,
     emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
 ) -> Result<CopyOutcome, BrowserError> {
+    run_copy_resumable(req, src, dst, cancel, emit, None).await
+}
+
+/// Resumable, end-to-end verified, fault-isolated copy pipeline.
+///
+/// When `resume` is `Some(cfg)`:
+/// - Reuses `cfg.stage_tag` (or generates a persistent tag) with `.tailfiles-txid`
+///   verification and `StateDb::upsert_staging_lease` tracking.
+/// - Preserves the staging directory on transient `ErrorKind::Unreachable`
+///   disconnects (calling `disconnect_preserve_stage`, NEVER `remove()`), and
+///   deletes staging ONLY on explicit cancellation (`cancel.is_cancelled()`) or
+///   completion (or non-transient errors).
+/// - Checkpoints per-file progress every 4 MiB + on file completion in `StateDb`
+///   so retries resume from verified byte offsets without re-transferring data.
+/// - Isolates permanent per-file errors (`Denied`, `Notfound`, `Unsupported`)
+///   into `CopyOutcome::failed_items` when `cfg.isolate_file_errors` is true.
+pub async fn run_copy_resumable(
+    req: &CopyRequest,
+    src: &Side<'_>,
+    dst: &Side<'_>,
+    cancel: CancellationToken,
+    emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
+    resume: Option<CopyResumeConfig>,
+) -> Result<CopyOutcome, BrowserError> {
     let dst_windows = matches!(dst, Side::Remote { windows: true, .. });
     if uses_exec_agent_sink(dst) && req.replace && req.replace_names.is_some() {
         let allowed: Vec<String> = req
@@ -528,6 +1166,7 @@ pub async fn run_copy(
                     total: combined_total,
                     start: batch_start,
                 }),
+                resume.clone(),
             )
             .await?;
             if cancel.is_cancelled() {
@@ -539,6 +1178,10 @@ pub async fn run_copy(
                 replace_names: None,
                 ..req.clone()
             };
+            let pass2_resume = resume.map(|mut c| {
+                c.stage_tag = None;
+                c
+            });
             match run_copy_single(
                 &pass2_req,
                 src,
@@ -550,13 +1193,26 @@ pub async fn run_copy(
                     total: combined_total,
                     start: batch_start,
                 }),
+                pass2_resume,
             )
             .await
             {
                 Ok(pass2) => {
+                    let mut failed_items = pass1.failed_items;
+                    failed_items.extend(pass2.failed_items);
+                    let verified = match (pass1.verified.as_deref(), pass2.verified.as_deref()) {
+                        (Some(VERIFIED_END_TO_END), Some(VERIFIED_END_TO_END)) => {
+                            Some(VERIFIED_END_TO_END.to_string())
+                        }
+                        (Some(v), _) | (_, Some(v)) => Some(v.to_string()),
+                        (None, None) => None,
+                    };
                     return Ok(CopyOutcome {
                         skipped: pass1.skipped + pass2.skipped,
                         bytes: pass1.bytes + pass2.bytes,
+                        verified,
+                        resumed_bytes: pass1.resumed_bytes + pass2.resumed_bytes,
+                        failed_items,
                     });
                 }
                 Err(mut err) => {
@@ -575,17 +1231,17 @@ pub async fn run_copy(
                 replace_names: None,
                 ..req.clone()
             };
-            return run_copy_single(&keep_only, src, dst, cancel, emit, None).await;
+            return run_copy_single(&keep_only, src, dst, cancel, emit, None, resume).await;
         } else {
             let replace_only = CopyRequest {
                 replace: true,
                 replace_names: None,
                 ..req.clone()
             };
-            return run_copy_single(&replace_only, src, dst, cancel, emit, None).await;
+            return run_copy_single(&replace_only, src, dst, cancel, emit, None, resume).await;
         }
     }
-    run_copy_single(req, src, dst, cancel, emit, None).await
+    run_copy_single(req, src, dst, cancel, emit, None, resume).await
 }
 
 /// Pre-compute the combined source byte total for a two-pass mixed selective-
@@ -670,6 +1326,8 @@ async fn plan_same_host_remote_checked(
     dst_t: &dyn SftpTransport,
     dst_windows: bool,
     cancel: &CancellationToken,
+    isolate_file_errors: bool,
+    plan_failed: &mut Vec<FailedTransferItem>,
 ) -> Result<plan::CopyPlan, BrowserError> {
     let src_real = tokio::select! {
         biased;
@@ -693,13 +1351,15 @@ async fn plan_same_host_remote_checked(
     }
 
     if dst_windows {
-        return remote_side::build_plan_cancellable(
+        return remote_side::build_plan_with_isolation(
             src_t,
             &req.src_dir,
             &req.names,
             src_windows,
             cancel,
             None,
+            isolate_file_errors,
+            plan_failed,
         )
         .await;
     }
@@ -810,13 +1470,15 @@ async fn plan_same_host_remote_checked(
             }
         }
 
-        remote_side::build_plan_cancellable(
+        remote_side::build_plan_with_isolation(
             src_t,
             &req.src_dir,
             &req.names,
             src_windows,
             cancel,
             Some(&probe_name),
+            isolate_file_errors,
+            plan_failed,
         )
         .await
     }
@@ -839,6 +1501,225 @@ async fn plan_same_host_remote_checked(
     plan_res
 }
 
+fn validate_stage_tag(tag: &str) -> Result<(), BrowserError> {
+    if tag.len() != 16
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(
+            BrowserError::other(format!("invalid resumable stage tag: {tag:?}"))
+                .with_destination_changed(false),
+        );
+    }
+    Ok(())
+}
+
+fn ensure_state_db_job_row(
+    db: &StateDb,
+    job_id: &str,
+    req: &CopyRequest,
+    total_bytes: u64,
+    stage_tag: &str,
+) {
+    if job_id.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    match db.get_job(job_id) {
+        Ok(Some(_)) => {
+            let _ = db.mark_job_stage(job_id, Some(stage_tag), false, now);
+        }
+        Ok(None) => {
+            let request_json = serde_json::to_string(req).unwrap_or_else(|_| "{}".to_string());
+            let row = TransferJobRow {
+                id: job_id.to_string(),
+                kind: JOB_KIND_BROWSER_COPY.to_string(),
+                request_json,
+                status: JOB_STATUS_RUNNING.to_string(),
+                attempt: 1,
+                max_attempts: 5,
+                next_retry_at_ms: None,
+                bytes_done: 0,
+                bytes_total: total_bytes,
+                resumed_bytes: 0,
+                stage_tag: Some(stage_tag.to_string()),
+                destination_changed: false,
+                verified: None,
+                error: None,
+                error_kind: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            if let Err(e) = db.upsert_job(&row) {
+                log::warn!("browser copy: failed to initialize StateDb job row {job_id}: {e}");
+            }
+        }
+        Err(e) => {
+            log::warn!("browser copy: failed to query StateDb job row {job_id}: {e}");
+        }
+    }
+}
+
+fn build_staging_lease(
+    dst: &Side<'_>,
+    req: &CopyRequest,
+    job_id: &str,
+    stage_tag: &str,
+    created_at_ms: i64,
+) -> StagingLeaseRow {
+    let stage_name = stage_dir_name(stage_tag);
+    let lease_id = if job_id.is_empty() {
+        stage_name.clone()
+    } else {
+        format!("{job_id}:{stage_tag}")
+    };
+    let kind = match dst {
+        Side::Local => "local_browser",
+        Side::Remote { .. } => "remote_browser",
+    };
+    StagingLeaseRow {
+        lease_id,
+        kind: kind.to_string(),
+        host_key: req.dst_target.clone(),
+        user_name: req.dst_user.clone().unwrap_or_default(),
+        dir_path: req.dst_dir.clone(),
+        stage_name,
+        job_id: if job_id.is_empty() {
+            None
+        } else {
+            Some(job_id.to_string())
+        },
+        created_at_ms,
+        expires_at_ms: created_at_ms.saturating_add(STAGING_LEASE_TTL_MS),
+    }
+}
+
+/// Pre-flight destination free-space, FAT32 4 GiB, `NAME_MAX`, and missing
+/// SFTP hardlink guard — runs BEFORE creating staging or streaming byte 1.
+#[allow(clippy::too_many_arguments)]
+async fn preflight_destination_resources(
+    req: &CopyRequest,
+    dst: &Side<'_>,
+    required_bytes: u64,
+    max_file_bytes: u64,
+    max_component_bytes: usize,
+    top_has_regular_file: &HashSet<String>,
+    use_win_v2: bool,
+    cancel: &CancellationToken,
+) -> Result<(), BrowserError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_err().with_destination_changed(false));
+    }
+    // 1. NAME_MAX (255-byte component limit) before touching destination.
+    check_preflight_limits(
+        None,
+        None,
+        required_bytes,
+        max_file_bytes,
+        false,
+        max_component_bytes,
+        &req.dst_dir,
+    )?;
+
+    match dst {
+        Side::Local => {
+            let dst_dir = req.dst_dir.clone();
+            let check_bytes = required_bytes.max(max_file_bytes);
+            let res = tokio::task::spawn_blocking(move || {
+                crate::tailscale::check_local_free_space(
+                    std::path::Path::new(&dst_dir),
+                    check_bytes,
+                )
+            })
+            .await
+            .map_err(|e| {
+                BrowserError::other(format!("local free-space preflight task failed: {e}"))
+                    .with_destination_changed(false)
+            })?;
+            if let Err(msg) = res {
+                return Err(
+                    BrowserError::new(ErrorKind::Other, msg).with_destination_changed(false)
+                );
+            }
+            Ok(())
+        }
+        Side::Remote { transport, windows } => {
+            // 2. Pre-flight SFTP missing-hardlink guard BEFORE streaming byte 1
+            //    (previously failed only after uploading 100% of bytes).
+            if !*windows && transport.agent_cap() != AgentCap::PerlExec {
+                let needs_hardlink = place::remote_keep_requires_hardlink(
+                    transport.has_hardlink(),
+                    req.replace,
+                    req.replace_names.as_deref(),
+                    &req.names,
+                    |name| top_has_regular_file.contains(name),
+                );
+                if needs_hardlink {
+                    return Err(BrowserError::unsupported(
+                        "the remote server lacks atomic no-replace placement (no Perl agent and no \
+                         hardlink@openssh.com support); refusing unsafe keep-mode copy",
+                    )
+                    .with_destination_changed(false));
+                }
+            }
+
+            // 3. Best-effort remote agent free-space pre-flight when available.
+            if required_bytes > 0 {
+                let space_res = if *windows && use_win_v2 {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(cancelled_err().with_destination_changed(false));
+                        }
+                        res = crate::browser::win_agent::win_agent_free_space(*transport, &req.dst_dir) => {
+                            Some(res)
+                        }
+                    }
+                } else if !*windows && transport.agent_cap() == AgentCap::PerlExec {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(cancelled_err().with_destination_changed(false));
+                        }
+                        res = crate::browser::agent::agent_free_space(*transport, &req.dst_dir) => {
+                            Some(res)
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(res) = space_res {
+                    match res {
+                        Ok(avail) => {
+                            check_preflight_limits(
+                                Some(avail),
+                                None,
+                                required_bytes,
+                                max_file_bytes,
+                                false,
+                                max_component_bytes,
+                                &req.dst_dir,
+                            )?;
+                        }
+                        Err(e) if crate::browser::agent::is_perl_too_old(&e) => {
+                            return Err(e.with_destination_changed(false));
+                        }
+                        Err(e) => {
+                            log::debug!(
+                                "browser copy: remote free-space preflight skipped for {}: {e}",
+                                req.dst_dir
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn run_copy_single(
     req: &CopyRequest,
     src: &Side<'_>,
@@ -846,6 +1727,7 @@ async fn run_copy_single(
     cancel: CancellationToken,
     emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
     batch: Option<BatchProgress>,
+    resume: Option<CopyResumeConfig>,
 ) -> Result<CopyOutcome, BrowserError> {
     if cancel.is_cancelled() {
         return Err(cancelled_err().with_destination_changed(false));
@@ -861,6 +1743,25 @@ async fn run_copy_single(
     if windows {
         preflight_with_cap(req, true, proven)?;
     }
+
+    let isolate_file_errors = resume.as_ref().is_some_and(|c| c.isolate_file_errors);
+    let resumable_stage = resume
+        .as_ref()
+        .is_some_and(|c| c.stage_tag.is_some() || c.state_db.is_some());
+    let job_id = resume
+        .as_ref()
+        .map(|c| c.job_id.clone())
+        .unwrap_or_default();
+    let state_db = resume.as_ref().and_then(|c| c.state_db.clone());
+    let supplied_stage_tag = resume.as_ref().and_then(|c| c.stage_tag.clone());
+    let caller_supplied_tag = supplied_stage_tag.is_some();
+    let stage_tag = match supplied_stage_tag {
+        Some(tag) => {
+            validate_stage_tag(&tag)?;
+            tag
+        }
+        None => new_stage_tag(),
+    };
 
     // Finding #30 & Audit Bug #13: resolved-identity local copy-into-itself
     // check before any planning or staging dir creation, plus tracking `dst_id`
@@ -882,8 +1783,11 @@ async fn run_copy_single(
         }
     }
 
-    // ---- 1. Pre-walk for the progress total (Finding #19: cancellable & off-thread)
-    let (total, remote_plan) = match (src, dst) {
+    // ---- 1. Pre-walk for the progress total & pre-flight metadata ----
+    let mut plan_failed_items: Vec<FailedTransferItem> = Vec::new();
+    let (total, max_file_bytes, max_component_bytes, top_has_regular_file, remote_plan) = match (
+        src, dst,
+    ) {
         (Side::Local, _) => {
             #[cfg(unix)]
             {
@@ -893,9 +1797,15 @@ async fn run_copy_single(
                 let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let flag_worker = Arc::clone(&cancel_flag);
                 let mut handle = tokio::task::spawn_blocking(move || {
-                    local_side::total_size_cancellable(&src_dir, &names, &flag_worker, &forbidden)
+                    local_side::local_inventory_cancellable(
+                        &src_dir,
+                        &names,
+                        &flag_worker,
+                        &forbidden,
+                        isolate_file_errors,
+                    )
                 });
-                let total = tokio::select! {
+                let inv = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
                         cancel_flag.store(true, std::sync::atomic::Ordering::Release);
@@ -910,7 +1820,13 @@ async fn run_copy_single(
                         res.map_err(|e| BrowserError::other(format!("local inventory failed: {e}")))??
                     }
                 };
-                (total, None)
+                (
+                    inv.total_bytes,
+                    inv.max_file_bytes,
+                    inv.max_component_bytes,
+                    inv.top_has_regular_file,
+                    None,
+                )
             }
             #[cfg(not(unix))]
             return Err(local_unsupported());
@@ -925,10 +1841,30 @@ async fn run_copy_single(
                 windows: dst_win,
             },
         ) if req.src_target == req.dst_target => {
-            let plan =
-                plan_same_host_remote_checked(req, *src_t, *src_win, *dst_t, *dst_win, &cancel)
-                    .await?;
-            (plan.total, Some(plan))
+            let plan = plan_same_host_remote_checked(
+                req,
+                *src_t,
+                *src_win,
+                *dst_t,
+                *dst_win,
+                &cancel,
+                isolate_file_errors,
+                &mut plan_failed_items,
+            )
+            .await?;
+            let top_files: HashSet<String> = req
+                .names
+                .iter()
+                .filter(|n| plan.top_has_regular_file(n))
+                .cloned()
+                .collect();
+            (
+                plan.total,
+                plan.max_file_size(),
+                plan.max_component_bytes(),
+                top_files,
+                Some(plan),
+            )
         }
         (
             Side::Remote {
@@ -937,29 +1873,65 @@ async fn run_copy_single(
             },
             _,
         ) => {
-            let plan = remote_side::build_plan_cancellable(
+            let plan = remote_side::build_plan_with_isolation(
                 *transport,
                 &req.src_dir,
                 &req.names,
                 *src_win,
                 &cancel,
                 None,
+                isolate_file_errors,
+                &mut plan_failed_items,
             )
             .await?;
-            (plan.total, Some(plan))
+            let top_files: HashSet<String> = req
+                .names
+                .iter()
+                .filter(|n| plan.top_has_regular_file(n))
+                .cloned()
+                .collect();
+            (
+                plan.total,
+                plan.max_file_size(),
+                plan.max_component_bytes(),
+                top_files,
+                Some(plan),
+            )
         }
     };
     if cancel.is_cancelled() {
         return Err(cancelled_err().with_destination_changed(false));
     }
 
-    // ---- 2. Destination staging: exclusive, identity-checked ----
-    let stage_tag = new_stage_tag();
+    // ---- 1b. Pre-flight destination free space, FAT32/NAME_MAX & hardlink guards ----
+    let use_win_v2 = resume.is_some();
+    preflight_destination_resources(
+        req,
+        dst,
+        total,
+        max_file_bytes,
+        max_component_bytes,
+        &top_has_regular_file,
+        use_win_v2,
+        &cancel,
+    )
+    .await?;
+
+    // ---- 2. Destination staging: exclusive (or verified resumable), identity-checked ----
+    let txid = resumable_txid(&job_id, &stage_tag);
+    if let Some(ref db) = state_db {
+        ensure_state_db_job_row(db, &job_id, req, total, &stage_tag);
+    }
     let mut sink: Box<dyn CopySink> = match dst {
         Side::Local => {
             #[cfg(unix)]
             {
-                let local_sink = local_side::LocalSink::open(&req.dst_dir, &stage_tag)?;
+                let local_sink = if resumable_stage {
+                    local_side::LocalSink::open_resumable_async(&req.dst_dir, &stage_tag, &txid)
+                        .await?
+                } else {
+                    local_side::LocalSink::open_async(&req.dst_dir, &stage_tag).await?
+                };
                 if let Some(stage_id) = local_sink.stage_id() {
                     local_forbidden_ids.push(stage_id);
                 }
@@ -972,24 +1944,85 @@ async fn run_copy_single(
             // Windows is C#-only, never SFTP destination writes. POSIX uses
             // the Perl helper when proven and otherwise its unchanged SFTP tiers.
             if *windows {
-                Box::new(
-                    crate::browser::win_agent::WinAgentSink::open_with_cancel(
+                if use_win_v2 {
+                    let stage_existed = if resumable_stage {
+                        let stage_path = join_remote(&req.dst_dir, &stage_dir_name(&stage_tag));
+                        match transport.lstat(&stage_path).await {
+                            Ok(Some(_)) => true,
+                            Ok(None) => false,
+                            Err(_) => caller_supplied_tag,
+                        }
+                    } else {
+                        false
+                    };
+                    let opts = AgentRecvOptions {
+                        v2: true,
+                        resumable_txid: resumable_stage.then(|| txid.clone()),
+                        stream_acks: resumable_stage,
+                    };
+                    let inner = crate::browser::win_agent::WinAgentSink::open_v2(
                         *transport,
                         &req.dst_dir,
                         &stage_tag,
                         req.replace,
+                        opts,
                         cancel.clone(),
                     )
-                    .await?,
+                    .await?;
+                    Box::new(WinAgentSinkV2 {
+                        inner,
+                        resumable: resumable_stage,
+                        reopened: stage_existed,
+                    })
+                } else {
+                    Box::new(
+                        crate::browser::win_agent::WinAgentSink::open_with_cancel(
+                            *transport,
+                            &req.dst_dir,
+                            &stage_tag,
+                            req.replace,
+                            cancel.clone(),
+                        )
+                        .await?,
+                    )
+                }
+            } else if transport.agent_cap() == AgentCap::PerlExec {
+                let stage_existed = if resumable_stage {
+                    let stage_path = join_remote(&req.dst_dir, &stage_dir_name(&stage_tag));
+                    match transport.lstat(&stage_path).await {
+                        Ok(Some(_)) => true,
+                        Ok(None) => false,
+                        Err(_) => caller_supplied_tag,
+                    }
+                } else {
+                    false
+                };
+                let opts = AgentRecvOptions {
+                    v2: true,
+                    resumable_txid: resumable_stage.then(|| txid.clone()),
+                    stream_acks: resumable_stage,
+                };
+                let inner = crate::browser::agent::AgentSink::open_v2(
+                    *transport,
+                    &req.dst_dir,
+                    &stage_tag,
+                    req.replace,
+                    opts,
+                    cancel.clone(),
                 )
-            } else if transport.agent_cap() == crate::browser::agent::AgentCap::PerlExec {
+                .await?;
+                Box::new(AgentSinkV2 {
+                    inner,
+                    resumable: resumable_stage,
+                    reopened: stage_existed,
+                })
+            } else if resumable_stage {
                 Box::new(
-                    crate::browser::agent::AgentSink::open_with_cancel(
+                    remote_side::RemoteSink::open_resumable(
                         *transport,
                         &req.dst_dir,
                         &stage_tag,
-                        req.replace,
-                        cancel.clone(),
+                        &txid,
                     )
                     .await?,
                 )
@@ -999,9 +2032,36 @@ async fn run_copy_single(
         }
     };
 
-    // From here, EVERY exit path removes the stage before returning unless
-    // the sink explicitly retained recoverable staging after a failed replace
-    // commit (Finding #3).
+    // Record active staging lease in StateDb for resumable transfers.
+    let lease = if resumable_stage && state_db.is_some() {
+        let row = build_staging_lease(dst, req, &job_id, &stage_tag, now_ms());
+        if let Some(ref db) = state_db {
+            if let Err(e) = db.upsert_staging_lease(&row) {
+                log::warn!("browser copy: failed to record staging lease: {e}");
+            }
+        }
+        Some(row)
+    } else {
+        None
+    };
+
+    let mut ctx = TransferContext {
+        job_id: job_id.clone(),
+        state_db: state_db.clone(),
+        reopened_stage: sink.reopened_existing_stage(),
+        isolate_file_errors,
+        use_ring_buffer: matches!((src, dst), (Side::Remote { .. }, Side::Remote { .. })),
+        resumed_bytes: 0,
+        failed_items: plan_failed_items,
+        staged_files: Vec::new(),
+    };
+
+    // From here, EVERY exit path either:
+    //   - preserves the stage on transient `ErrorKind::Unreachable` disconnect
+    //     when `resumable_stage` is true (refreshing its lease in `StateDb`), OR
+    //   - retains recoverable stage after failed replace commit (Finding #3), OR
+    //   - deletes the stage (explicit cancel via `cancel_explicit`, or normal
+    //     completion / non-transient error via `remove`) and clears its lease.
     let mut result = stream_place_aggregate(
         req,
         src,
@@ -1013,6 +2073,7 @@ async fn run_copy_single(
         emit,
         batch,
         &local_forbidden_ids,
+        &mut ctx,
     )
     .await;
     if let Err(ref mut err) = result {
@@ -1020,7 +2081,30 @@ async fn run_copy_single(
             err.destination_changed = Some(true);
         }
     }
-    if let Some(retained) = sink.retained_stage_for_recovery().map(str::to_string) {
+
+    let is_explicit_cancel = cancel.is_cancelled() || result.as_ref().is_err_and(is_cancelled);
+    let preserve_for_resume = resumable_stage
+        && !is_explicit_cancel
+        && result
+            .as_ref()
+            .is_err_and(|e| e.kind == ErrorKind::Unreachable);
+
+    if preserve_for_resume {
+        if let Err(e) = sink.disconnect_preserve_stage().await {
+            log::debug!("browser copy: preserve-stage flush reported: {e}");
+        }
+        if let (Some(ref db), Some(mut lease_row)) = (&state_db, lease) {
+            let now = now_ms();
+            lease_row.expires_at_ms = now.saturating_add(STAGING_LEASE_TTL_MS);
+            if let Err(e) = db.upsert_staging_lease(&lease_row) {
+                log::warn!("browser copy: failed to refresh resumable staging lease: {e}");
+            }
+        }
+        log::info!(
+            "browser copy: preserved resumable stage '{}' after transient disconnect",
+            stage_dir_name(&stage_tag)
+        );
+    } else if let Some(retained) = sink.retained_stage_for_recovery().map(str::to_string) {
         log::warn!(
             "browser copy: retaining recoverable staging '{}' after commit failure",
             retained
@@ -1034,24 +2118,33 @@ async fn run_copy_single(
             }
             err.destination_changed = Some(true);
         }
-    } else if let Err(e) = sink.remove().await {
-        log::warn!("browser copy: staging cleanup reported: {e}");
-        if let Err(ref mut err) = result {
-            if let Some(rc) = e.agent_rc {
-                err.agent_rc = Some(rc);
-                if crate::browser::agent::is_perl_too_old(&e) {
-                    err.kind = ErrorKind::Unsupported;
-                }
-            }
-            // Finding #24: cleanup could not confirm removal of the staging
-            // folder inside dst_dir — mark destination_changed and surface the
-            // retained-stage warning.
-            err.destination_changed = Some(true);
-            if !err.message.contains("cleanup") && !err.message.contains("retained") {
-                err.message = format!("{} (staging cleanup incomplete: {})", err.message, e);
-            }
+    } else {
+        let cleanup_res = if is_explicit_cancel {
+            sink.cancel_explicit().await
         } else {
-            result = Err(e.with_destination_changed(true));
+            sink.remove().await
+        };
+        if let Err(e) = cleanup_res {
+            log::warn!("browser copy: staging cleanup reported: {e}");
+            if let Err(ref mut err) = result {
+                if let Some(rc) = e.agent_rc {
+                    err.agent_rc = Some(rc);
+                    if crate::browser::agent::is_perl_too_old(&e) {
+                        err.kind = ErrorKind::Unsupported;
+                    }
+                }
+                // Finding #24: cleanup could not confirm removal of the staging
+                // folder inside dst_dir — mark destination_changed and surface the
+                // retained-stage warning.
+                err.destination_changed = Some(true);
+                if !err.message.contains("cleanup") && !err.message.contains("retained") {
+                    err.message = format!("{} (staging cleanup incomplete: {})", err.message, e);
+                }
+            } else {
+                result = Err(e.with_destination_changed(true));
+            }
+        } else if let (Some(ref db), Some(ref lease_row)) = (&state_db, &lease) {
+            let _ = db.delete_staging_lease(&lease_row.lease_id);
         }
     }
     result
@@ -1069,21 +2162,24 @@ async fn stream_place_aggregate(
     emit: Arc<dyn Fn(u8, String, String) + Send + Sync>,
     batch: Option<BatchProgress>,
     #[cfg_attr(not(unix), allow(unused_variables))] local_forbidden_ids: &[(u64, u64)],
+    ctx: &mut TransferContext,
 ) -> Result<CopyOutcome, BrowserError> {
     let mut prog = ProgressReporter::new_with_batch(total, emit, batch);
+    let verification_tier = sink.verification_tier().to_string();
 
     // ---- 3. Stream in DFS order (walker drives the sink) ----
     let skipped = match src {
         Side::Local => {
             #[cfg(unix)]
             {
-                local_side::stream_names(
+                local_side::stream_names_with_ctx(
                     &req.src_dir,
                     &req.names,
                     sink,
                     &mut prog,
                     cancel,
                     local_forbidden_ids,
+                    ctx,
                 )
                 .await?
             }
@@ -1092,8 +2188,16 @@ async fn stream_place_aggregate(
         }
         Side::Remote { transport, .. } => {
             let plan = remote_plan.expect("remote plan built in run_copy");
-            remote_side::stream_plan(*transport, &req.src_dir, plan, sink, &mut prog, cancel)
-                .await?
+            remote_side::stream_plan_with_ctx(
+                *transport,
+                &req.src_dir,
+                plan,
+                sink,
+                &mut prog,
+                cancel,
+                ctx,
+            )
+            .await?
         }
     };
     if cancel.is_cancelled() {
@@ -1200,9 +2304,13 @@ async fn stream_place_aggregate(
         )
         .with_destination_changed(true));
     }
+    ctx.mark_staged_items_committed();
     Ok(CopyOutcome {
         skipped: skipped + prog_skipped_adjust(),
         bytes: prog.done_bytes(),
+        verified: Some(verification_tier),
+        resumed_bytes: ctx.resumed_bytes,
+        failed_items: std::mem::take(&mut ctx.failed_items),
     })
 }
 
@@ -1536,6 +2644,458 @@ mod tests {
             "replace mismatch 'dirA' must still be surfaced: {err2:?}"
         );
         assert_eq!(std::fs::read(dst.join("fileC")).unwrap(), b"copied-ok");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preflight_limits_rejects_insufficient_space_fat32_and_name_max() {
+        // Healthy case passes.
+        assert!(check_preflight_limits(
+            Some(1024 * 1024 * 1024),
+            Some(2 * 1024 * 1024 * 1024),
+            10 * 1024 * 1024,
+            10 * 1024 * 1024,
+            false,
+            255,
+            "/dst",
+        )
+        .is_ok());
+
+        // NAME_MAX > 255 rejected.
+        let err_name =
+            check_preflight_limits(Some(1024 * 1024 * 1024), None, 100, 100, false, 256, "/dst")
+                .expect_err("NAME_MAX > 255 must fail pre-flight");
+        assert!(err_name.message.contains("NAME_MAX"), "{err_name:?}");
+        assert_eq!(err_name.destination_changed, Some(false));
+
+        // FAT32 > 4 GiB - 1 rejected; exact 4 GiB - 1 allowed.
+        assert!(check_preflight_limits(
+            Some(10 * 1024 * 1024 * 1024),
+            Some(16 * 1024 * 1024 * 1024),
+            FAT32_MAX_FILE_BYTES,
+            FAT32_MAX_FILE_BYTES,
+            true,
+            16,
+            "/fat32",
+        )
+        .is_ok());
+        let err_fat = check_preflight_limits(
+            Some(10 * 1024 * 1024 * 1024),
+            Some(16 * 1024 * 1024 * 1024),
+            FAT32_MAX_FILE_BYTES + 1,
+            FAT32_MAX_FILE_BYTES + 1,
+            true,
+            16,
+            "/fat32",
+        )
+        .expect_err("FAT32 > 4 GiB must fail pre-flight");
+        assert!(err_fat.message.contains("FAT32"), "{err_fat:?}");
+        assert_eq!(err_fat.destination_changed, Some(false));
+
+        // Insufficient free space (including 16 MiB margin on non-tiny volume) rejected.
+        let err_space = check_preflight_limits(
+            Some(20 * 1024 * 1024),
+            Some(500 * 1024 * 1024),
+            10 * 1024 * 1024,
+            10 * 1024 * 1024,
+            false,
+            16,
+            "/dst",
+        )
+        .expect_err("insufficient space with safety margin must fail pre-flight");
+        assert!(
+            err_space.message.contains("Not enough free space"),
+            "{err_space:?}"
+        );
+        assert_eq!(err_space.destination_changed, Some(false));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resumable_stage_preserved_on_unreachable_resumes_from_state_db_and_deletes_on_cancel()
+    {
+        use crate::browser::fake::{temp_root, FakeConfig, FakeServer};
+        use crate::browser::transport::{RemoteNode, RemoteReader};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        /// Wrapper reader that drops with `ErrorKind::Unreachable` once a
+        /// threshold of bytes has been read across the transfer.
+        struct DroppingReader {
+            inner: Box<dyn RemoteReader>,
+            budget: Arc<AtomicU64>,
+            drop_enabled: bool,
+        }
+        #[async_trait]
+        impl RemoteReader for DroppingReader {
+            async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+                if self.drop_enabled {
+                    let rem = self.budget.load(Ordering::SeqCst);
+                    if rem == 0 {
+                        return Err(BrowserError::new(
+                            ErrorKind::Unreachable,
+                            "simulated mid-stream TCP drop",
+                        ));
+                    }
+                    let cap = (rem as usize).min(buf.len());
+                    let n = self.inner.read(&mut buf[..cap]).await?;
+                    self.budget.fetch_sub(n as u64, Ordering::SeqCst);
+                    return Ok(n);
+                }
+                self.inner.read(buf).await
+            }
+            async fn stat(&self) -> Result<Option<RemoteNode>, BrowserError> {
+                self.inner.stat().await
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                self.inner.close().await
+            }
+        }
+
+        struct DroppingTransport<'a> {
+            inner: &'a dyn SftpTransport,
+            budget: Arc<AtomicU64>,
+            drop_enabled: bool,
+        }
+        #[async_trait]
+        impl SftpTransport for DroppingTransport<'_> {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.realpath(p).await
+            }
+            async fn read_dir(&self, p: &str) -> Result<Vec<RemoteNode>, BrowserError> {
+                self.inner.read_dir(p).await
+            }
+            async fn stat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                self.inner.stat(p).await
+            }
+            async fn lstat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                self.inner.lstat(p).await
+            }
+            async fn mkdir(&self, p: &str, perm: u32) -> Result<(), BrowserError> {
+                self.inner.mkdir(p, perm).await
+            }
+            async fn remove_file(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_file(p).await
+            }
+            async fn remove_dir(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_dir(p).await
+            }
+            async fn rename(&self, f: &str, t: &str) -> Result<(), BrowserError> {
+                self.inner.rename(f, t).await
+            }
+            async fn posix_rename(&self, f: &str, t: &str) -> Result<(), BrowserError> {
+                self.inner.posix_rename(f, t).await
+            }
+            async fn hardlink(&self, f: &str, t: &str) -> Result<(), BrowserError> {
+                self.inner.hardlink(f, t).await
+            }
+            async fn symlink(&self, t: &str, p: &str) -> Result<(), BrowserError> {
+                self.inner.symlink(t, p).await
+            }
+            async fn read_link(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.read_link(p).await
+            }
+            async fn open_read(&self, p: &str) -> Result<Box<dyn RemoteReader>, BrowserError> {
+                let r = self.inner.open_read(p).await?;
+                Ok(Box::new(DroppingReader {
+                    inner: r,
+                    budget: Arc::clone(&self.budget),
+                    drop_enabled: self.drop_enabled,
+                }))
+            }
+            async fn create_exclusive(
+                &self,
+                p: &str,
+                perm: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                self.inner.create_exclusive(p, perm).await
+            }
+            async fn set_attrs(
+                &self,
+                p: &str,
+                m: Option<u32>,
+                mt: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                self.inner.set_attrs(p, m, mt).await
+            }
+            fn has_hardlink(&self) -> bool {
+                self.inner.has_hardlink()
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.inner.has_posix_rename()
+            }
+            fn extensions(&self) -> &BTreeMap<String, String> {
+                self.inner.extensions()
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("resume-e2e-src"))).await;
+        let dst = temp_root("resume-e2e-dst");
+        // File 1: 4.5 MiB (crosses 4 MiB checkpoint cadence), File 2: 512 KiB.
+        let mut big = vec![0u8; 4 * 1024 * 1024 + 512 * 1024];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = ((i * 17 + 3) & 0xff) as u8;
+        }
+        let small = vec![0x5Au8; 512 * 1024];
+        std::fs::write(srv.root.join("big.bin"), &big).unwrap();
+        std::fs::write(srv.root.join("small.bin"), &small).unwrap();
+
+        let t_raw = srv.connect(&temp_root("trustRESUMEE2E")).await;
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let tag = new_stage_tag();
+        let job_id = "job-resume-e2e".to_string();
+        let req = CopyRequest {
+            src_target: "peer".into(),
+            src_user: Some("alice".into()),
+            src_dir: "/".into(),
+            dst_target: "local".into(),
+            dst_user: None,
+            dst_dir: dst.to_str().unwrap().into(),
+            names: vec!["big.bin".into(), "small.bin".into()],
+            replace: false,
+            replace_names: None,
+        };
+        let cfg = CopyResumeConfig {
+            job_id: job_id.clone(),
+            stage_tag: Some(tag.clone()),
+            state_db: Some(Arc::clone(&db)),
+            isolate_file_errors: false,
+        };
+
+        // Attempt 1: drop after 4 MiB + 256 KiB (so big.bin has >= 4 MiB checkpointed).
+        let t_drop = DroppingTransport {
+            inner: &t_raw,
+            budget: Arc::new(AtomicU64::new(CHECKPOINT_INTERVAL_BYTES + CHUNK as u64)),
+            drop_enabled: true,
+        };
+        let err1 = run_copy_resumable(
+            &req,
+            &Side::Remote {
+                transport: &t_drop,
+                windows: false,
+            },
+            &Side::Local,
+            CancellationToken::new(),
+            Arc::new(|_, _, _| {}),
+            Some(cfg.clone()),
+        )
+        .await
+        .expect_err("attempt 1 must fail with Unreachable");
+        assert_eq!(err1.kind, ErrorKind::Unreachable);
+
+        // Stage MUST be preserved on disk with .tailfiles-txid, lease persisted,
+        // and big.bin checkpointed in StateDb!
+        let stage_path = dst.join(stage_dir_name(&tag));
+        assert!(
+            stage_path.is_dir(),
+            "stage must survive transient Unreachable"
+        );
+        assert!(stage_path.join(TXID_MARKER_NAME).is_file());
+        let leases = db.load_staging_leases_for_job(&job_id).unwrap();
+        assert_eq!(leases.len(), 1);
+        let ckpt = db
+            .get_item(&job_id, "big.bin")
+            .unwrap()
+            .expect("big.bin checkpoint");
+        assert_eq!(ckpt.status, ITEM_STATUS_IN_PROGRESS);
+        assert!(ckpt.bytes_committed >= CHECKPOINT_INTERVAL_BYTES);
+        assert!(ckpt.prefix_hash.is_some());
+
+        // Attempt 2: clean transport resumes from the verified stage & completes!
+        let outcome = run_copy_resumable(
+            &req,
+            &Side::Remote {
+                transport: &t_raw,
+                windows: false,
+            },
+            &Side::Local,
+            CancellationToken::new(),
+            Arc::new(|_, _, _| {}),
+            Some(cfg),
+        )
+        .await
+        .expect("attempt 2 must resume and complete cleanly");
+        assert_eq!(outcome.verified.as_deref(), Some(VERIFIED_END_TO_END));
+        assert!(
+            outcome.resumed_bytes >= CHECKPOINT_INTERVAL_BYTES,
+            "expected >= 4 MiB resumed, got {}",
+            outcome.resumed_bytes
+        );
+        assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), big);
+        assert_eq!(std::fs::read(dst.join("small.bin")).unwrap(), small);
+        assert!(!stage_path.exists(), "stage must be deleted on completion");
+        assert!(
+            db.load_staging_leases_for_job(&job_id).unwrap().is_empty(),
+            "staging lease must be removed on completion"
+        );
+        assert_eq!(
+            db.get_item(&job_id, "big.bin").unwrap().unwrap().status,
+            ITEM_STATUS_COMMITTED
+        );
+
+        // Explicit cancel on a resumable transfer MUST delete the stage & lease!
+        let tag_cancel = new_stage_tag();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let cfg_cancel = CopyResumeConfig {
+            job_id: "job-cancel-resumable".into(),
+            stage_tag: Some(tag_cancel.clone()),
+            state_db: Some(Arc::clone(&db)),
+            isolate_file_errors: false,
+        };
+        let req_cancel = CopyRequest {
+            replace: true,
+            ..req
+        };
+        let emit_cancel = Arc::new(move |_pct: u8, _f: String, _r: String| {
+            cancel_trigger.cancel();
+        });
+        // Cancel immediately after first progress flush or pre-cancel during stream.
+        cancel.cancel();
+        let err_c = run_copy_resumable(
+            &req_cancel,
+            &Side::Remote {
+                transport: &t_raw,
+                windows: false,
+            },
+            &Side::Local,
+            cancel,
+            emit_cancel,
+            Some(cfg_cancel),
+        )
+        .await
+        .expect_err("explicit cancel must error");
+        assert!(is_cancelled(&err_c));
+        assert!(!dst.join(stage_dir_name(&tag_cancel)).exists());
+        assert!(db
+            .load_staging_leases_for_job("job-cancel-resumable")
+            .unwrap()
+            .is_empty());
+
+        Box::new(t_raw).close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resumable_agent_v2_end_to_end_offset_resume_and_sha256_verified() {
+        let base =
+            std::env::temp_dir().join(format!("taildrop-agentv2-resume-{}", new_stage_tag()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let payload = vec![0x3Cu8; 1024 * 1024]; // 1 MiB
+        std::fs::write(src.join("data.bin"), &payload).unwrap();
+        let meta_fs = std::fs::metadata(src.join("data.bin")).unwrap();
+        use std::os::unix::fs::MetadataExt as _;
+        let mtime = meta_fs.mtime();
+
+        let tag = new_stage_tag();
+        let job_id = "job-agent-v2-resume".to_string();
+        let txid = resumable_txid(&job_id, &tag);
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+
+        // Pre-seed a verified resumable stage with the first 256 KiB via AgentSink::open_v2
+        // + disconnect_preserve_stage (simulating a mid-file network drop on attempt 1!).
+        let t = crate::browser::agent::loopback::LoopTransport::new();
+        let split = CHUNK;
+        let prefix_sha = sha256_hex(&payload[..split]);
+        {
+            let mut s1 = crate::browser::agent::AgentSink::open_v2(
+                &t,
+                dst.to_str().unwrap(),
+                &tag,
+                false,
+                AgentRecvOptions {
+                    v2: true,
+                    resumable_txid: Some(txid.clone()),
+                    stream_acks: true,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let fm = FileMeta {
+                size: payload.len() as u64,
+                mode: 0o644,
+                mtime,
+            };
+            s1.file_begin("data.bin", &fm).await.unwrap();
+            s1.file_chunk(&payload[..split]).await.unwrap();
+            // Simulate transient disconnect: close stdin WITHOUT sending X.
+            s1.disconnect_preserve_stage().await.unwrap();
+        }
+
+        let stage_dir = dst.join(stage_dir_name(&tag));
+        assert!(
+            stage_dir.is_dir(),
+            "agent.pl must preserve resumable stage on EOF"
+        );
+        assert!(stage_dir.join(TXID_MARKER_NAME).is_file());
+
+        // Record the checkpoint in StateDb for attempt 2.
+        let req = CopyRequest {
+            src_target: "local".into(),
+            src_user: None,
+            src_dir: src.to_str().unwrap().into(),
+            dst_target: "peer".into(),
+            dst_user: Some("alice".into()),
+            dst_dir: dst.to_str().unwrap().into(),
+            names: vec!["data.bin".into()],
+            replace: false,
+            replace_names: None,
+        };
+        ensure_state_db_job_row(&db, &job_id, &req, payload.len() as u64, &tag);
+        db.upsert_item_checkpoint(&TransferItemRow {
+            job_id: job_id.clone(),
+            rel_path: "data.bin".into(),
+            item_kind: "file".into(),
+            size: payload.len() as u64,
+            mtime,
+            bytes_committed: split as u64,
+            prefix_hash: Some(prefix_sha),
+            final_sha256: None,
+            status: ITEM_STATUS_IN_PROGRESS.into(),
+            error: None,
+            error_kind: None,
+            updated_at_ms: now_ms(),
+        })
+        .unwrap();
+
+        // Attempt 2 via run_copy_resumable: reopens stage via Agent v2, sends `R`
+        // offset-resume with prefix SHA-256, streams tail, verifies `H <sha256>`,
+        // receives `O` ACK, places atomically, and deletes stage!
+        let cfg = CopyResumeConfig {
+            job_id: job_id.clone(),
+            stage_tag: Some(tag.clone()),
+            state_db: Some(Arc::clone(&db)),
+            isolate_file_errors: false,
+        };
+        let outcome = run_copy_resumable(
+            &req,
+            &Side::Local,
+            &Side::Remote {
+                transport: &t,
+                windows: false,
+            },
+            CancellationToken::new(),
+            Arc::new(|_, _, _| {}),
+            Some(cfg),
+        )
+        .await
+        .expect("Agent v2 resumable retry must succeed");
+
+        assert_eq!(outcome.verified.as_deref(), Some(VERIFIED_END_TO_END));
+        assert_eq!(outcome.resumed_bytes, split as u64);
+        assert_eq!(std::fs::read(dst.join("data.bin")).unwrap(), payload);
+        assert!(!stage_dir.exists(), "stage cleaned on completion");
+        assert!(!dst.join(TXID_MARKER_NAME).exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

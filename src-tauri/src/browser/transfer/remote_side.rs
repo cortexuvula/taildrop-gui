@@ -23,16 +23,22 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use crate::browser::agent::{is_resume_mismatch, validate_txid};
 use crate::browser::guards;
 use crate::browser::listing::safe_remote_name;
-use crate::browser::transfer::place::{remote_tier, PlaceAction, RemoteTier};
+use crate::browser::transfer::place::{
+    remote_keep_requires_hardlink, remote_tier, PlaceAction, RemoteTier,
+};
 use crate::browser::transfer::plan::{CopyPlan, PlanBuilder, PlanItem, PlanKind, MAX_REMOTE_SIZE};
 use crate::browser::transfer::{
-    join_remote, stage_dir_name, CopySink, FileMeta, ProgressReporter, CHUNK,
+    is_isolatable_file_error, join_remote, sha256_hex_bytes, stage_dir_name, CopySink,
+    FailedTransferItem, FileMeta, ProgressReporter, TransferContext, CHECKPOINT_INTERVAL_BYTES,
+    CHUNK, RING_BUFFER_SLOTS, TXID_MARKER_NAME,
 };
-use crate::browser::transport::SftpTransport;
+use crate::browser::transport::{RemoteNode, RemoteReader, SftpTransport};
 use crate::browser::{BrowserError, ErrorKind, MAX_DEPTH};
 
 // ---------------------------------------------------------------------------
@@ -66,6 +72,34 @@ pub async fn build_plan_cancellable(
     cancel: &CancellationToken,
     forbidden_probe: Option<&str>,
 ) -> Result<CopyPlan, BrowserError> {
+    let mut ignored_failed = Vec::new();
+    build_plan_with_isolation(
+        t,
+        src_dir,
+        names,
+        windows,
+        cancel,
+        forbidden_probe,
+        false,
+        &mut ignored_failed,
+    )
+    .await
+}
+
+/// Cancellable source planner with optional permanent per-file error isolation
+/// (`Denied`/`Notfound`/`Unsupported` recorded into `failed_items` instead of
+/// aborting the entire batch).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_plan_with_isolation(
+    t: &dyn SftpTransport,
+    src_dir: &str,
+    names: &[String],
+    windows: bool,
+    cancel: &CancellationToken,
+    forbidden_probe: Option<&str>,
+    isolate_file_errors: bool,
+    failed_items: &mut Vec<FailedTransferItem>,
+) -> Result<CopyPlan, BrowserError> {
     let mut b = PlanBuilder::new(names);
     for n in names {
         if cancel.is_cancelled() {
@@ -85,6 +119,8 @@ pub async fn build_plan_cancellable(
             windows,
             cancel,
             forbidden_probe,
+            isolate_file_errors,
+            failed_items,
             0,
         )
         .await?;
@@ -113,6 +149,8 @@ fn walk_node<'a>(
     windows: bool,
     cancel: &'a CancellationToken,
     forbidden_probe: Option<&'a str>,
+    isolate_file_errors: bool,
+    failed_items: &'a mut Vec<FailedTransferItem>,
     depth: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BrowserError>> + Send + 'a>> {
     Box::pin(async move {
@@ -136,16 +174,37 @@ fn walk_node<'a>(
                 return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
                     .with_destination_changed(false));
             }
-            res = t.lstat(&path) => res?,
+            res = t.lstat(&path) => match res {
+                Ok(v) => v,
+                Err(err) if isolate_file_errors && is_isolatable_file_error(&err, cancel) => {
+                    failed_items.push(FailedTransferItem {
+                        rel_path: rel,
+                        error: err.message,
+                        kind: err.kind,
+                    });
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            },
         };
-        let st = st_opt
-            .ok_or_else(|| {
-                BrowserError::new(
+        let st = match st_opt {
+            Some(s) => s.with_name(&name),
+            None => {
+                let err = BrowserError::new(
                     ErrorKind::Notfound,
                     format!("{rel} disappeared while it was being copied"),
-                )
-            })?
-            .with_name(&name);
+                );
+                if isolate_file_errors && is_isolatable_file_error(&err, cancel) {
+                    failed_items.push(FailedTransferItem {
+                        rel_path: rel,
+                        error: err.message,
+                        kind: err.kind,
+                    });
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
         if st.is_symlink {
             if windows {
                 // Windows sources: directory symlinks (and junctions, which
@@ -193,13 +252,6 @@ fn walk_node<'a>(
                     }
                 }
             }
-            b.push(PlanItem {
-                rel: rel.clone(),
-                kind: PlanKind::Dir,
-                size: 0,
-                mode: st.perm & 0o7777,
-                mtime: st.mtime,
-            })?;
             // Single listing pass: partition into safe children vs skipped
             // (unsafe/non-UTF-8 names counted exactly once each — M0 rule).
             let raw = tokio::select! {
@@ -208,8 +260,26 @@ fn walk_node<'a>(
                     return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
                         .with_destination_changed(false));
                 }
-                res = t.read_dir(&path) => res?,
+                res = t.read_dir(&path) => match res {
+                    Ok(v) => v,
+                    Err(err) if isolate_file_errors && is_isolatable_file_error(&err, cancel) => {
+                        failed_items.push(FailedTransferItem {
+                            rel_path: rel,
+                            error: err.message,
+                            kind: err.kind,
+                        });
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                },
             };
+            b.push(PlanItem {
+                rel: rel.clone(),
+                kind: PlanKind::Dir,
+                size: 0,
+                mode: st.perm & 0o7777,
+                mtime: st.mtime,
+            })?;
             let mut children: Vec<_> = Vec::with_capacity(raw.len());
             for c in raw {
                 // Audit Bug #8: `.` and `..` are structural directory entries
@@ -249,6 +319,8 @@ fn walk_node<'a>(
                     windows,
                     cancel,
                     forbidden_probe,
+                    isolate_file_errors,
+                    &mut *failed_items,
                     depth + 1,
                 )
                 .await?;
@@ -311,6 +383,7 @@ impl WithName for crate::browser::transport::RemoteNode {
 /// SFTP in chunks. Enforces the planned size exactly (a file that changed
 /// mid-copy fails the copy — the SFTP ceiling for the plugin's dev/ino
 /// re-check, documented in report §6.4). Returns the skipped count.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn stream_plan(
     t: &dyn SftpTransport,
     src_dir: &str,
@@ -318,6 +391,54 @@ pub async fn stream_plan(
     sink: &mut dyn CopySink,
     prog: &mut ProgressReporter,
     cancel: &CancellationToken,
+) -> Result<u32, BrowserError> {
+    let mut ctx = TransferContext::default();
+    stream_plan_with_ctx(t, src_dir, plan, sink, prog, cancel, &mut ctx).await
+}
+
+fn remote_stat_matches(st: &RemoteNode, item: &PlanItem) -> bool {
+    st.is_regular
+        && !st.is_symlink
+        && !st.is_dir
+        && !st.is_unknown
+        && st.size == item.size
+        && st.mtime == item.mtime
+}
+
+async fn verify_remote_post_read(
+    t: &dyn SftpTransport,
+    path: &str,
+    item: &PlanItem,
+    post_fstat: Result<Option<RemoteNode>, BrowserError>,
+) -> Result<(), BrowserError> {
+    let post = match post_fstat? {
+        Some(st) => Some(st),
+        None => t.lstat(path).await?,
+    };
+    let ok = post
+        .as_ref()
+        .is_some_and(|st| remote_stat_matches(st, item));
+    if !ok {
+        return Err(BrowserError::new(
+            ErrorKind::Other,
+            format!("Source file modified during transfer: {}", item.rel),
+        ));
+    }
+    Ok(())
+}
+
+/// Resumable, SHA-256 verified, torn-read checked, fault-isolated remote
+/// source streamer. Uses a bounded `16 × 256 KiB` async ring buffer when
+/// `ctx.use_ring_buffer` is true (remote-to-remote copies) so source SFTP
+/// reads and destination writes overlap concurrently.
+pub(crate) async fn stream_plan_with_ctx(
+    t: &dyn SftpTransport,
+    src_dir: &str,
+    plan: &CopyPlan,
+    sink: &mut dyn CopySink,
+    prog: &mut ProgressReporter,
+    cancel: &CancellationToken,
+    ctx: &mut TransferContext,
 ) -> Result<u32, BrowserError> {
     let mut open_dirs: Vec<String> = vec![String::new()]; // stack of dir rels
     let mut sink_skipped: u32 = 0;
@@ -358,33 +479,91 @@ pub async fn stream_plan(
                 // Finding #25: re-stat right before open and require a known
                 // regular file (never a symlink/dir/unknown) with matching size
                 // and mtime, then verify opened-handle fstat when supported.
-                let st = t.lstat(&path).await?.ok_or_else(|| {
-                    BrowserError::new(
-                        ErrorKind::Notfound,
-                        format!("{} disappeared while it was being copied", item.rel),
-                    )
-                })?;
-                if !st.is_regular
-                    || st.is_symlink
-                    || st.is_dir
-                    || st.is_unknown
-                    || st.size != item.size
-                    || st.mtime != item.mtime
-                {
+                let st_res = t.lstat(&path).await;
+                let st_opt = match st_res {
+                    Ok(v) => v,
+                    Err(err)
+                        if ctx.isolate_file_errors && is_isolatable_file_error(&err, cancel) =>
+                    {
+                        ctx.record_isolated_failure(&item.rel, "file", item.size, item.mtime, &err);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let st = match st_opt {
+                    Some(st) => st,
+                    None => {
+                        let err = BrowserError::new(
+                            ErrorKind::Notfound,
+                            format!("{} disappeared while it was being copied", item.rel),
+                        );
+                        if ctx.isolate_file_errors && is_isolatable_file_error(&err, cancel) {
+                            ctx.record_isolated_failure(
+                                &item.rel, "file", item.size, item.mtime, &err,
+                            );
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+                if !remote_stat_matches(&st, item) {
                     return Err(BrowserError::new(
                         ErrorKind::Other,
                         format!("{} changed while it was being copied", item.rel),
                     ));
                 }
-                let mut reader = t.open_read(&path).await?;
-                if let Some(fst) = reader.stat().await? {
-                    if !fst.is_regular
-                        || fst.is_symlink
-                        || fst.is_dir
-                        || fst.is_unknown
-                        || fst.size != item.size
-                        || fst.mtime != item.mtime
+
+                let meta = FileMeta {
+                    size: item.size,
+                    mode: item.mode,
+                    mtime: item.mtime,
+                };
+
+                // Fast path for already-staged complete files on resumable retry:
+                // verify staged digest on destination without re-downloading a
+                // single byte over SFTP!
+                let resume_ckpt = if sink.supports_resume() {
+                    ctx.load_resume_checkpoint(&item.rel, item.size, item.mtime)
+                } else {
+                    None
+                };
+                if let Some((ckpt_off, ref ckpt_sha)) = resume_ckpt {
+                    if ckpt_off == item.size && item.size > 0 {
+                        match sink
+                            .file_resume_begin(&item.rel, &meta, item.size, ckpt_sha)
+                            .await
+                        {
+                            Ok(()) => {
+                                sink.file_end_verified(item.mode, item.mtime, Some(ckpt_sha))
+                                    .await?;
+                                ctx.resumed_bytes = ctx.resumed_bytes.saturating_add(item.size);
+                                prog.add(item.size, &item.rel);
+                                ctx.checkpoint_staged(&item.rel, item.size, item.mtime, ckpt_sha);
+                                continue;
+                            }
+                            Err(err) => {
+                                if is_resume_mismatch(&err) {
+                                    ctx.clear_item_checkpoint(&item.rel, item.size, item.mtime);
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+
+                let reader_res = t.open_read(&path).await;
+                let mut reader = match reader_res {
+                    Ok(r) => r,
+                    Err(err)
+                        if ctx.isolate_file_errors && is_isolatable_file_error(&err, cancel) =>
                     {
+                        ctx.record_isolated_failure(&item.rel, "file", item.size, item.mtime, &err);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if let Some(fst) = reader.stat().await? {
+                    if !remote_stat_matches(&fst, item) {
                         let _ = reader.close().await;
                         return Err(BrowserError::new(
                             ErrorKind::Other,
@@ -392,11 +571,117 @@ pub async fn stream_plan(
                         ));
                     }
                 }
-                let r = sink_file(t, sink, &item.rel, item, &mut reader, prog, cancel).await;
-                let close = reader.close().await;
-                r?;
-                close?;
-                sink.file_end(item.mode, item.mtime).await?;
+
+                // Partial-file resume (`0 < offset < item.size`) when supported.
+                let mut resume_offset = 0u64;
+                let mut seeded_hasher = Sha256::new();
+                if let Some((ckpt_off, ckpt_prefix)) = resume_ckpt {
+                    if ckpt_off > 0 && ckpt_off < item.size {
+                        let mut skip_left = ckpt_off;
+                        let mut buf = vec![0u8; CHUNK];
+                        let mut prefix_hasher = Sha256::new();
+                        let mut prefix_read_err: Option<BrowserError> = None;
+                        while skip_left > 0 {
+                            if cancel.is_cancelled() {
+                                prefix_read_err =
+                                    Some(BrowserError::new(ErrorKind::Other, "Cancelled"));
+                                break;
+                            }
+                            let want = std::cmp::min(buf.len() as u64, skip_left) as usize;
+                            match reader.read(&mut buf[..want]).await {
+                                Ok(0) => {
+                                    prefix_read_err = Some(BrowserError::new(
+                                        ErrorKind::Other,
+                                        format!(
+                                            "{} got shorter while it was being copied",
+                                            item.rel
+                                        ),
+                                    ));
+                                    break;
+                                }
+                                Ok(n) => {
+                                    prefix_hasher.update(&buf[..n]);
+                                    skip_left -= n as u64;
+                                }
+                                Err(e) => {
+                                    prefix_read_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = prefix_read_err {
+                            let _ = reader.close().await;
+                            return Err(err);
+                        }
+                        let src_prefix = sha256_hex_bytes(&prefix_hasher.clone().finalize());
+                        if src_prefix.eq_ignore_ascii_case(&ckpt_prefix) {
+                            match sink
+                                .file_resume_begin(&item.rel, &meta, ckpt_off, &ckpt_prefix)
+                                .await
+                            {
+                                Ok(()) => {
+                                    seeded_hasher = prefix_hasher;
+                                    resume_offset = ckpt_off;
+                                    ctx.resumed_bytes = ctx.resumed_bytes.saturating_add(ckpt_off);
+                                    prog.add(ckpt_off, &item.rel);
+                                }
+                                Err(err) => {
+                                    let _ = reader.close().await;
+                                    if is_resume_mismatch(&err) {
+                                        ctx.clear_item_checkpoint(&item.rel, item.size, item.mtime);
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            // Source prefix changed despite matching (size, mtime); reopen from 0.
+                            let _ = reader.close().await;
+                            reader = t.open_read(&path).await?;
+                            sink.file_begin(&item.rel, &meta).await?;
+                        }
+                    } else {
+                        sink.file_begin(&item.rel, &meta).await?;
+                    }
+                } else {
+                    sink.file_begin(&item.rel, &meta).await?;
+                }
+
+                let remaining = item.size.saturating_sub(resume_offset);
+                let (full_sha256, post_fstat, close_res) = if ctx.use_ring_buffer && remaining > 0 {
+                    sink_file_ring_buffered(
+                        sink,
+                        &item.rel,
+                        item,
+                        resume_offset,
+                        seeded_hasher,
+                        reader,
+                        prog,
+                        cancel,
+                        ctx,
+                    )
+                    .await
+                } else {
+                    sink_file_sequential(
+                        sink,
+                        &item.rel,
+                        item,
+                        resume_offset,
+                        seeded_hasher,
+                        reader,
+                        prog,
+                        cancel,
+                        ctx,
+                    )
+                    .await
+                };
+                // Primary streaming error MUST surface before close errors.
+                let full_sha256 = full_sha256?;
+                // Post-read (size, mtime) torn-read verification before close/finalize.
+                verify_remote_post_read(t, &path, item, post_fstat).await?;
+                close_res?;
+                sink.file_end_verified(item.mode, item.mtime, Some(&full_sha256))
+                    .await?;
+                ctx.checkpoint_staged(&item.rel, item.size, item.mtime, &full_sha256);
             }
         }
     }
@@ -408,43 +693,217 @@ pub async fn stream_plan(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn sink_file(
-    _t: &dyn SftpTransport,
+async fn sink_file_sequential(
     sink: &mut dyn CopySink,
     rel: &str,
     item: &PlanItem,
-    reader: &mut Box<dyn crate::browser::transport::RemoteReader>,
+    start_offset: u64,
+    mut hasher: Sha256,
+    mut reader: Box<dyn RemoteReader>,
     prog: &mut ProgressReporter,
     cancel: &CancellationToken,
-) -> Result<(), BrowserError> {
-    sink.file_begin(
-        rel,
-        &FileMeta {
-            size: item.size,
-            mode: item.mode,
-            mtime: item.mtime,
-        },
-    )
-    .await?;
+    ctx: &TransferContext,
+) -> (
+    Result<String, BrowserError>,
+    Result<Option<RemoteNode>, BrowserError>,
+    Result<(), BrowserError>,
+) {
     let mut buf = vec![0u8; CHUNK];
-    let mut done = 0u64;
+    let mut done = start_offset;
+    let mut last_ckpt = start_offset;
+    let mut stream_err: Option<BrowserError> = None;
+
     while done < item.size {
         if cancel.is_cancelled() {
-            return Err(BrowserError::new(ErrorKind::Other, "Cancelled"));
+            stream_err = Some(BrowserError::new(ErrorKind::Other, "Cancelled"));
+            break;
         }
         let want = std::cmp::min(buf.len() as u64, item.size - done) as usize;
-        let n = reader.read(&mut buf[..want]).await?;
-        if n == 0 {
-            return Err(BrowserError::new(
-                ErrorKind::Other,
-                format!("{rel} got shorter while it was being copied"),
-            ));
+        let n = match reader.read(&mut buf[..want]).await {
+            Ok(0) => {
+                stream_err = Some(BrowserError::new(
+                    ErrorKind::Other,
+                    format!("{rel} got shorter while it was being copied"),
+                ));
+                break;
+            }
+            Ok(n) => n,
+            Err(e) => {
+                // If source read dropped transiently after confirmed sink writes,
+                // persist the exact prefix checkpoint so retry resumes here.
+                if e.kind == ErrorKind::Unreachable && done > last_ckpt {
+                    let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+                    ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
+                }
+                stream_err = Some(e);
+                break;
+            }
+        };
+        if let Err(e) = sink.file_chunk(&buf[..n]).await {
+            stream_err = Some(e);
+            break;
         }
-        sink.file_chunk(&buf[..n]).await?;
+        hasher.update(&buf[..n]);
         prog.add(n as u64, rel);
         done += n as u64;
+        if done.saturating_sub(last_ckpt) >= CHECKPOINT_INTERVAL_BYTES && done < item.size {
+            let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+            ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
+            last_ckpt = done;
+        }
     }
-    Ok(())
+
+    let post_stat = if stream_err.is_none() {
+        reader.stat().await
+    } else {
+        Ok(None)
+    };
+    let close_res = reader.close().await;
+    let sha_res = match stream_err {
+        Some(e) => Err(e),
+        None => Ok(sha256_hex_bytes(&hasher.finalize())),
+    };
+    (sha_res, post_stat, close_res)
+}
+
+/// Decoupled remote-to-remote streaming using a bounded `RING_BUFFER_SLOTS`
+/// (`16 × 256 KiB = 4 MiB`) async channel ring buffer with buffer recycling so
+/// source SFTP reads and destination writes overlap concurrently.
+#[allow(clippy::too_many_arguments)]
+async fn sink_file_ring_buffered(
+    sink: &mut dyn CopySink,
+    rel: &str,
+    item: &PlanItem,
+    start_offset: u64,
+    mut hasher: Sha256,
+    mut reader: Box<dyn RemoteReader>,
+    prog: &mut ProgressReporter,
+    cancel: &CancellationToken,
+    ctx: &TransferContext,
+) -> (
+    Result<String, BrowserError>,
+    Result<Option<RemoteNode>, BrowserError>,
+    Result<(), BrowserError>,
+) {
+    let (data_tx, mut data_rx) =
+        tokio::sync::mpsc::channel::<Result<Vec<u8>, BrowserError>>(RING_BUFFER_SLOTS);
+    let (pool_tx, mut pool_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(RING_BUFFER_SLOTS);
+    let remaining = item.size.saturating_sub(start_offset);
+    let cancel_prod = cancel.clone();
+    let rel_prod = rel.to_string();
+
+    let producer = tokio::spawn(async move {
+        let mut left = remaining;
+        let mut prod_ok = true;
+        while left > 0 {
+            if cancel_prod.is_cancelled() {
+                let _ = data_tx
+                    .send(Err(BrowserError::new(ErrorKind::Other, "Cancelled")))
+                    .await;
+                prod_ok = false;
+                break;
+            }
+            let want = std::cmp::min(CHUNK as u64, left) as usize;
+            let mut buf = match pool_rx.try_recv() {
+                Ok(mut b) => {
+                    b.resize(want, 0);
+                    b
+                }
+                Err(_) => vec![0u8; want],
+            };
+            match reader.read(&mut buf[..want]).await {
+                Ok(0) => {
+                    let _ = data_tx
+                        .send(Err(BrowserError::new(
+                            ErrorKind::Other,
+                            format!("{rel_prod} got shorter while it was being copied"),
+                        )))
+                        .await;
+                    prod_ok = false;
+                    break;
+                }
+                Ok(n) => {
+                    buf.truncate(n);
+                    left -= n as u64;
+                    if data_tx.send(Ok(buf)).await.is_err() {
+                        // Consumer stopped early (sink error or cancel).
+                        prod_ok = false;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = data_tx.send(Err(e)).await;
+                    prod_ok = false;
+                    break;
+                }
+            }
+        }
+        let post_stat = if prod_ok {
+            reader.stat().await
+        } else {
+            Ok(None)
+        };
+        let close_res = reader.close().await;
+        (post_stat, close_res)
+    });
+
+    let mut done = start_offset;
+    let mut last_ckpt = start_offset;
+    let mut stream_err: Option<BrowserError> = None;
+
+    while let Some(msg) = data_rx.recv().await {
+        if cancel.is_cancelled() {
+            stream_err = Some(BrowserError::new(ErrorKind::Other, "Cancelled"));
+            break;
+        }
+        let chunk = match msg {
+            Ok(c) => c,
+            Err(e) => {
+                if e.kind == ErrorKind::Unreachable && done > last_ckpt {
+                    let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+                    ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
+                }
+                stream_err = Some(e);
+                break;
+            }
+        };
+        if let Err(e) = sink.file_chunk(&chunk).await {
+            stream_err = Some(e);
+            break;
+        }
+        let n = chunk.len() as u64;
+        hasher.update(&chunk);
+        let _ = pool_tx.try_send(chunk);
+        prog.add(n, rel);
+        done += n;
+        if done.saturating_sub(last_ckpt) >= CHECKPOINT_INTERVAL_BYTES && done < item.size {
+            let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+            ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
+            last_ckpt = done;
+        }
+    }
+
+    // Drop receiver first so producer unblocks immediately on any early exit,
+    // then ALWAYS await producer so `reader.close().await` completes cleanly.
+    drop(data_rx);
+    let (post_stat, close_res) = match producer.await {
+        Ok(pair) => pair,
+        Err(e) => (
+            Ok(None),
+            Err(BrowserError::other(format!(
+                "ring-buffer reader task failed: {e}"
+            ))),
+        ),
+    };
+    let sha_res = match stream_err {
+        Some(e) => Err(e),
+        None if done != item.size => Err(BrowserError::new(
+            ErrorKind::Other,
+            format!("{rel} got shorter while it was being copied"),
+        )),
+        None => Ok(sha256_hex_bytes(&hasher.finalize())),
+    };
+    (sha_res, post_stat, close_res)
 }
 
 // ---------------------------------------------------------------------------
@@ -502,6 +961,8 @@ pub struct RemoteSink<'a> {
     deferred_dirs: BTreeMap<String, (u32, i64)>,
     writer: Option<Box<dyn crate::browser::transport::RemoteWriter>>,
     writer_rel: String,
+    resumable: bool,
+    reopened: bool,
     mutated: bool,
     /// Finding #3: set when a replace commit fails so `run_copy` retains the
     /// recoverable staging tree instead of deleting it.
@@ -540,6 +1001,8 @@ impl<'a> RemoteSink<'a> {
             deferred_dirs: BTreeMap::new(),
             writer: None,
             writer_rel: String::new(),
+            resumable: false,
+            reopened: false,
             mutated: false,
             retain_stage_for_recovery: false,
             removed: false,
@@ -590,6 +1053,115 @@ impl<'a> RemoteSink<'a> {
             .with_destination_changed(true));
         }
         Ok(sink)
+    }
+
+    /// Open or reopen a resumable SFTP staging directory bound to `txid`
+    /// via a `.tailfiles-txid` marker inside the staging directory.
+    pub async fn open_resumable(
+        t: &'a dyn SftpTransport,
+        dst_dir: &str,
+        tag: &str,
+        txid: &str,
+    ) -> Result<Self, BrowserError> {
+        validate_txid(txid)?;
+        let stage_name = stage_dir_name(tag);
+        let stage = join_remote(dst_dir, &stage_name);
+        let marker_path = join_remote(&stage, TXID_MARKER_NAME);
+        match t.mkdir(&stage, 0o700).await {
+            Ok(()) => {
+                let mut sink = Self {
+                    t,
+                    dst_dir: dst_dir.to_string(),
+                    stage_name,
+                    stage,
+                    stack: vec![(String::new(), 0, 0)],
+                    manifest: BTreeMap::new(),
+                    deferred_dirs: BTreeMap::new(),
+                    writer: None,
+                    writer_rel: String::new(),
+                    resumable: true,
+                    reopened: false,
+                    mutated: false,
+                    retain_stage_for_recovery: false,
+                    removed: false,
+                };
+                let st = match sink.t.lstat(&sink.stage).await {
+                    Ok(st) => st,
+                    Err(e) => return Err(sink.cleanup_unverified_stage(e).await),
+                };
+                if !st.is_some_and(|s| s.is_dir && !s.is_symlink) {
+                    return Err(sink
+                        .cleanup_unverified_stage(BrowserError::other(
+                            "The copy's new folder changed before anything was written",
+                        ))
+                        .await);
+                }
+                let mut w = match sink.t.create_exclusive(&marker_path, 0o600).await {
+                    Ok(w) => w,
+                    Err(e) => return Err(sink.cleanup_unverified_stage(e).await),
+                };
+                let data = format!("{txid}\n");
+                let wr = w.write_all(data.as_bytes()).await;
+                let cl = w.close().await;
+                if let Err(e) = wr.and(cl) {
+                    let _ = sink.t.remove_file(&marker_path).await;
+                    return Err(sink.cleanup_unverified_stage(e).await);
+                }
+                sink.record_staged(TXID_MARKER_NAME, StagedKind::File);
+                Ok(sink)
+            }
+            Err(e) if e.kind == ErrorKind::Exists => {
+                // Reopen existing resumable stage only after verifying real dir
+                // + matching regular `.tailfiles-txid` marker.
+                let st = t.lstat(&stage).await?;
+                if !st.is_some_and(|s| s.is_dir && !s.is_symlink) {
+                    return Err(BrowserError::other(
+                        "Existing remote stage is not a valid directory",
+                    ));
+                }
+                let mst = t.lstat(&marker_path).await?;
+                if !mst.is_some_and(|s| s.is_regular && !s.is_symlink && s.size <= 256) {
+                    return Err(BrowserError::other(
+                        "Existing remote stage failed .tailfiles-txid marker check",
+                    ));
+                }
+                let mut reader = t.open_read(&marker_path).await?;
+                let mut buf = vec![0u8; 256];
+                let n = reader.read(&mut buf).await;
+                let close = reader.close().await;
+                let n = n?;
+                close?;
+                let text = std::str::from_utf8(&buf[..n])
+                    .map_err(|_| {
+                        BrowserError::other("Remote .tailfiles-txid marker is invalid UTF-8")
+                    })?
+                    .trim_end_matches(['\r', '\n']);
+                if text != txid {
+                    return Err(BrowserError::other(
+                        "Existing remote stage .tailfiles-txid marker does not match",
+                    ));
+                }
+                let mut sink = Self {
+                    t,
+                    dst_dir: dst_dir.to_string(),
+                    stage_name,
+                    stage,
+                    stack: vec![(String::new(), 0, 0)],
+                    manifest: BTreeMap::new(),
+                    deferred_dirs: BTreeMap::new(),
+                    writer: None,
+                    writer_rel: String::new(),
+                    resumable: true,
+                    reopened: true,
+                    mutated: false,
+                    retain_stage_for_recovery: false,
+                    removed: false,
+                };
+                sink.record_staged(TXID_MARKER_NAME, StagedKind::File);
+                Ok(sink)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Awaited non-recursive cleanup for `RemoteSink::open` init failures
@@ -1256,9 +1828,25 @@ impl CopySink for RemoteSink<'_> {
                 format!("{rel} has folders nested more than {MAX_DEPTH} deep"),
             ));
         }
+        if rel == TXID_MARKER_NAME {
+            return Err(BrowserError::other(format!(
+                "Unexpected item in the copy: {rel}"
+            )));
+        }
         self.align(rel).await?;
         let path = self.staged(rel);
-        self.t.mkdir(&path, 0o700).await?;
+        match self.t.mkdir(&path, 0o700).await {
+            Ok(()) => {}
+            Err(e) if self.resumable && e.kind == ErrorKind::Exists => {
+                let st = self.t.lstat(&path).await?;
+                if !st.is_some_and(|s| s.is_dir && !s.is_symlink) {
+                    return Err(BrowserError::other(format!(
+                        "staged directory {rel} changed during resume"
+                    )));
+                }
+            }
+            Err(e) => return Err(e),
+        }
         self.record_staged(rel, StagedKind::Dir);
         self.stack.push((rel.to_string(), mode, mtime));
         Ok(())
@@ -1272,11 +1860,31 @@ impl CopySink for RemoteSink<'_> {
         // `_meta` is the exec-agent's up-front size channel; the SFTP sink
         // enforces the planned size in `stream_plan` and applies attrs at
         // file_end (best effort — servers may ignore SETSTAT).
+        if rel == TXID_MARKER_NAME {
+            return Err(BrowserError::other(format!(
+                "Unexpected item in the copy: {rel}"
+            )));
+        }
         self.align(rel).await?;
         let path = self.staged(rel);
         // Exclusive create (CREATE|EXCLUDE): a case-variant or exact clash
-        // inside staging fails here rather than clobbering.
-        self.writer = Some(self.t.create_exclusive(&path, 0o600).await?);
+        // inside staging fails here rather than clobbering. In resumable mode,
+        // replace a previously staged partial regular file owned by this stage.
+        let writer = match self.t.create_exclusive(&path, 0o600).await {
+            Ok(w) => w,
+            Err(e) if self.resumable && e.kind == ErrorKind::Exists => {
+                let st = self.t.lstat(&path).await?;
+                if !st.is_some_and(|s| s.is_regular && !s.is_symlink) {
+                    return Err(BrowserError::other(format!(
+                        "staged file {rel} changed during resume"
+                    )));
+                }
+                self.t.remove_file(&path).await?;
+                self.t.create_exclusive(&path, 0o600).await?
+            }
+            Err(e) => return Err(e),
+        };
+        self.writer = Some(writer);
         self.record_staged(rel, StagedKind::File);
         self.writer_rel = rel.to_string();
         Ok(())
@@ -1287,18 +1895,22 @@ impl CopySink for RemoteSink<'_> {
             .writer
             .as_mut()
             .ok_or_else(|| BrowserError::other("no staged file open"))?;
-        w.write_all(data).await?;
-        // ACK barrier: flush so reported progress = acknowledged bytes (M0).
-        w.flush().await
+        // Stream without an extra per-256 KiB flush() RTT barrier; close()
+        // drains and confirms all writes at file_end.
+        w.write_all(data).await
     }
 
     async fn file_end(&mut self, mode: u32, mtime: i64) -> Result<(), BrowserError> {
-        let w = self
+        let mut w = self
             .writer
             .take()
             .ok_or_else(|| BrowserError::other("no staged file open"))?;
         let rel = std::mem::take(&mut self.writer_rel);
-        w.close().await?;
+        // Flush once at file_end (never per 256 KiB chunk!) before closing.
+        let flush_res = w.flush().await;
+        let close_res = w.close().await;
+        flush_res?;
+        close_res?;
         // Source mode/date best effort (fidelity; servers may ignore).
         // FILES masked 0o777 (W1): setuid/setgid/sticky never propagate.
         let path = self.staged(&rel);
@@ -1314,9 +1926,32 @@ impl CopySink for RemoteSink<'_> {
     }
 
     async fn symlink(&mut self, rel: &str, target: &str) -> Result<bool, BrowserError> {
+        if rel == TXID_MARKER_NAME {
+            return Err(BrowserError::other(format!(
+                "Unexpected item in the copy: {rel}"
+            )));
+        }
         self.align(rel).await?;
         let path = self.staged(rel);
-        match self.t.symlink(target, &path).await {
+        let res = match self.t.symlink(target, &path).await {
+            Err(e) if self.resumable && e.kind == ErrorKind::Exists => {
+                if self
+                    .t
+                    .lstat(&path)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.is_symlink)
+                {
+                    let _ = self.t.remove_file(&path).await;
+                    self.t.symlink(target, &path).await
+                } else {
+                    Err(e)
+                }
+            }
+            other => other,
+        };
+        match res {
             Ok(()) => {
                 self.record_staged(rel, StagedKind::Symlink);
                 Ok(true)
@@ -1343,6 +1978,18 @@ impl CopySink for RemoteSink<'_> {
         }
     }
 
+    fn reopened_existing_stage(&self) -> bool {
+        self.reopened
+    }
+
+    async fn disconnect_preserve_stage(&mut self) -> Result<(), BrowserError> {
+        if let Some(w) = self.writer.take() {
+            let _ = w.close().await;
+        }
+        self.removed = true;
+        Ok(())
+    }
+
     async fn place_selective(
         &mut self,
         top_names: &[String],
@@ -1354,27 +2001,30 @@ impl CopySink for RemoteSink<'_> {
         while self.stack.len() > 1 {
             self.pop().await?;
         }
-        // Audit Bug #37: fail closed BEFORE any destination mutation if this
-        // server lacks `hardlink@openssh.com` and any non-replace-allowed item
-        // in the batch stages a regular file.
-        if remote_tier(self.t.has_hardlink()) != RemoteTier::HardlinkNoReplace {
-            let needs_keep_file = top_names.iter().any(|name| {
-                let item_replace =
-                    replace && replace_allow.is_none_or(|allow| allow.iter().any(|a| a == name));
-                !item_replace && self.manifest_subtree_has_file(name)
-            });
-            if needs_keep_file {
-                return Err(BrowserError::unsupported(
-                    "the remote server lacks atomic no-replace placement (no Perl agent and no \
-                     hardlink@openssh.com support); refusing unsafe keep-mode copy",
-                )
-                .with_destination_changed(false));
-            }
+        // Audit Bug #37: defense-in-depth fail closed BEFORE any destination
+        // mutation if this server lacks `hardlink@openssh.com` and any
+        // non-replace-allowed item stages a regular file (also checked
+        // pre-flight before streaming byte 1 in `transfer::run_copy_single`).
+        if remote_keep_requires_hardlink(
+            self.t.has_hardlink(),
+            replace,
+            replace_allow,
+            top_names,
+            |name| self.manifest_subtree_has_file(name),
+        ) {
+            return Err(BrowserError::unsupported(
+                "the remote server lacks atomic no-replace placement (no Perl agent and no \
+                 hardlink@openssh.com support); refusing unsafe keep-mode copy",
+            )
+            .with_destination_changed(false));
         }
         let mut conflicts = Vec::new();
         let mut errors = Vec::new();
         let result: Result<(), BrowserError> = async {
             for name in top_names {
+                if name == TXID_MARKER_NAME {
+                    continue;
+                }
                 if cancel.is_cancelled() {
                     return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
                         .with_destination_changed(self.mutated));
@@ -3030,5 +3680,564 @@ mod tests {
         .await
         .expect("SFTP-level permission denied on symlink should skip");
         assert_eq!(plan_perm.skipped, 1);
+    }
+
+    #[tokio::test]
+    async fn remote_torn_read_post_read_drift_rejected() {
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("remote-torn"))).await;
+        let src_path = srv.root.join("live.bin");
+        std::fs::write(&src_path, vec![b'A'; 4096]).unwrap();
+        let t = srv.connect(&temp_root("trustREMOTETORN")).await;
+        let plan = build_plan(&t, "/", &["live.bin".into()], false)
+            .await
+            .unwrap();
+
+        struct MutateRemoteOnChunk {
+            path: std::path::PathBuf,
+            done: bool,
+        }
+        #[async_trait]
+        impl CopySink for MutateRemoteOnChunk {
+            async fn dir_begin(&mut self, _: &str, _: u32, _: i64) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn dir_end(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn file_begin(&mut self, _: &str, _: &FileMeta) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn file_chunk(&mut self, _: &[u8]) -> Result<(), BrowserError> {
+                if !self.done {
+                    self.done = true;
+                    use std::io::Write as _;
+                    let mut f = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&self.path)
+                        .unwrap();
+                    f.write_all(b"APPENDED_DURING_READ").unwrap();
+                }
+                Ok(())
+            }
+            async fn file_end(&mut self, _: u32, _: i64) -> Result<(), BrowserError> {
+                panic!("file_end must not run on torn read")
+            }
+            async fn symlink(&mut self, _: &str, _: &str) -> Result<bool, BrowserError> {
+                Ok(true)
+            }
+            async fn place_selective(
+                &mut self,
+                _: &[String],
+                _: bool,
+                _: Option<&[String]>,
+                _: &CancellationToken,
+            ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+                Ok((vec![], vec![]))
+            }
+            async fn remove(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let mut sink = MutateRemoteOnChunk {
+            path: src_path,
+            done: false,
+        };
+        let mut prog = ProgressReporter::new(plan.total, noop_emit());
+        let err = stream_plan(
+            &t,
+            "/",
+            &plan,
+            &mut sink,
+            &mut prog,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("post-read size drift on remote source must be rejected");
+        assert!(
+            err.message.contains("Source file modified during transfer"),
+            "unexpected error: {err:?}"
+        );
+        Box::new(t).close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_preflight_missing_hardlink_rejects_before_uploading_any_bytes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingNoHardlink<'a> {
+            inner: &'a dyn SftpTransport,
+            creates: Arc<AtomicU64>,
+            mkdirs: Arc<AtomicU64>,
+        }
+        #[async_trait]
+        impl SftpTransport for CountingNoHardlink<'_> {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.realpath(p).await
+            }
+            async fn read_dir(&self, p: &str) -> Result<Vec<RemoteNode>, BrowserError> {
+                self.inner.read_dir(p).await
+            }
+            async fn stat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                self.inner.stat(p).await
+            }
+            async fn lstat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                self.inner.lstat(p).await
+            }
+            async fn mkdir(&self, p: &str, perm: u32) -> Result<(), BrowserError> {
+                self.mkdirs.fetch_add(1, Ordering::SeqCst);
+                self.inner.mkdir(p, perm).await
+            }
+            async fn remove_file(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_file(p).await
+            }
+            async fn remove_dir(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_dir(p).await
+            }
+            async fn rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.inner.rename(from, to).await
+            }
+            async fn posix_rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.inner.posix_rename(from, to).await
+            }
+            async fn hardlink(&self, _from: &str, _to: &str) -> Result<(), BrowserError> {
+                Err(BrowserError::unsupported("no hardlink"))
+            }
+            async fn symlink(&self, t: &str, p: &str) -> Result<(), BrowserError> {
+                self.inner.symlink(t, p).await
+            }
+            async fn read_link(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.read_link(p).await
+            }
+            async fn open_read(&self, p: &str) -> Result<Box<dyn RemoteReader>, BrowserError> {
+                self.inner.open_read(p).await
+            }
+            async fn create_exclusive(
+                &self,
+                p: &str,
+                perm: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                self.creates.fetch_add(1, Ordering::SeqCst);
+                self.inner.create_exclusive(p, perm).await
+            }
+            async fn set_attrs(
+                &self,
+                p: &str,
+                m: Option<u32>,
+                mt: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                self.inner.set_attrs(p, m, mt).await
+            }
+            fn has_hardlink(&self) -> bool {
+                false
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.inner.has_posix_rename()
+            }
+            fn extensions(&self) -> &BTreeMap<String, String> {
+                self.inner.extensions()
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let srv_src = FakeServer::start(FakeConfig::tailscale(temp_root("preflight-hl-src"))).await;
+        let srv_dst = FakeServer::start(FakeConfig::tailscale(temp_root("preflight-hl-dst"))).await;
+        std::fs::write(srv_src.root.join("huge.bin"), vec![7u8; CHUNK * 2]).unwrap();
+        let t_src = srv_src.connect(&temp_root("trustHLSRC")).await;
+        let t_dst_raw = srv_dst.connect(&temp_root("trustHLDST")).await;
+        let creates = Arc::new(AtomicU64::new(0));
+        let mkdirs = Arc::new(AtomicU64::new(0));
+        let t_dst = CountingNoHardlink {
+            inner: &t_dst_raw,
+            creates: Arc::clone(&creates),
+            mkdirs: Arc::clone(&mkdirs),
+        };
+        let req = crate::browser::CopyRequest {
+            src_target: "src-host".into(),
+            src_user: Some("u".into()),
+            src_dir: "/".into(),
+            dst_target: "dst-host".into(),
+            dst_user: Some("u".into()),
+            dst_dir: "/".into(),
+            names: vec!["huge.bin".into()],
+            replace: false,
+            replace_names: None,
+        };
+        let err = crate::browser::transfer::run_copy(
+            &req,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_src,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_dst,
+                windows: false,
+            },
+            CancellationToken::new(),
+            noop_emit(),
+        )
+        .await
+        .expect_err("missing hardlink in keep mode must fail pre-flight");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert_eq!(err.destination_changed, Some(false));
+        assert_eq!(
+            creates.load(Ordering::SeqCst),
+            0,
+            "ZERO files may be created/uploaded before preflight hardlink rejection"
+        );
+        assert_eq!(
+            mkdirs.load(Ordering::SeqCst),
+            0,
+            "ZERO staging directories may be created before preflight hardlink rejection"
+        );
+        assert!(stage_leftovers(&srv_dst.root).is_empty());
+        Box::new(t_src).close().await.unwrap();
+        Box::new(t_dst_raw).close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_sink_no_per_chunk_flush_barrier() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingWriter {
+            inner: Box<dyn crate::browser::transport::RemoteWriter>,
+            writes: Arc<AtomicU64>,
+            flushes: Arc<AtomicU64>,
+        }
+        #[async_trait]
+        impl crate::browser::transport::RemoteWriter for CountingWriter {
+            async fn write_all(&mut self, data: &[u8]) -> Result<(), BrowserError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.inner.write_all(data).await
+            }
+            async fn flush(&mut self) -> Result<(), BrowserError> {
+                self.flushes.fetch_add(1, Ordering::SeqCst);
+                self.inner.flush().await
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                self.inner.close().await
+            }
+        }
+
+        struct CountingWriteTransport<'a> {
+            inner: &'a dyn SftpTransport,
+            writes: Arc<AtomicU64>,
+            flushes: Arc<AtomicU64>,
+        }
+        #[async_trait]
+        impl SftpTransport for CountingWriteTransport<'_> {
+            async fn realpath(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.realpath(p).await
+            }
+            async fn read_dir(&self, p: &str) -> Result<Vec<RemoteNode>, BrowserError> {
+                self.inner.read_dir(p).await
+            }
+            async fn stat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                self.inner.stat(p).await
+            }
+            async fn lstat(&self, p: &str) -> Result<Option<RemoteNode>, BrowserError> {
+                self.inner.lstat(p).await
+            }
+            async fn mkdir(&self, p: &str, perm: u32) -> Result<(), BrowserError> {
+                self.inner.mkdir(p, perm).await
+            }
+            async fn remove_file(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_file(p).await
+            }
+            async fn remove_dir(&self, p: &str) -> Result<(), BrowserError> {
+                self.inner.remove_dir(p).await
+            }
+            async fn rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.inner.rename(from, to).await
+            }
+            async fn posix_rename(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.inner.posix_rename(from, to).await
+            }
+            async fn hardlink(&self, from: &str, to: &str) -> Result<(), BrowserError> {
+                self.inner.hardlink(from, to).await
+            }
+            async fn symlink(&self, t: &str, p: &str) -> Result<(), BrowserError> {
+                self.inner.symlink(t, p).await
+            }
+            async fn read_link(&self, p: &str) -> Result<String, BrowserError> {
+                self.inner.read_link(p).await
+            }
+            async fn open_read(&self, p: &str) -> Result<Box<dyn RemoteReader>, BrowserError> {
+                self.inner.open_read(p).await
+            }
+            async fn create_exclusive(
+                &self,
+                p: &str,
+                perm: u32,
+            ) -> Result<Box<dyn crate::browser::transport::RemoteWriter>, BrowserError>
+            {
+                let w = self.inner.create_exclusive(p, perm).await?;
+                Ok(Box::new(CountingWriter {
+                    inner: w,
+                    writes: Arc::clone(&self.writes),
+                    flushes: Arc::clone(&self.flushes),
+                }))
+            }
+            async fn set_attrs(
+                &self,
+                p: &str,
+                m: Option<u32>,
+                mt: Option<i64>,
+            ) -> Result<(), BrowserError> {
+                self.inner.set_attrs(p, m, mt).await
+            }
+            fn has_hardlink(&self) -> bool {
+                self.inner.has_hardlink()
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.inner.has_posix_rename()
+            }
+            fn extensions(&self) -> &BTreeMap<String, String> {
+                self.inner.extensions()
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let srv = FakeServer::start(FakeConfig::tailscale(temp_root("no-flush-barrier"))).await;
+        let t_raw = srv.connect(&temp_root("trustNOFLUSH")).await;
+        let writes = Arc::new(AtomicU64::new(0));
+        let flushes = Arc::new(AtomicU64::new(0));
+        let t = CountingWriteTransport {
+            inner: &t_raw,
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+        };
+        let mut sink = RemoteSink::open(&t, "/", &crate::browser::transfer::new_stage_tag())
+            .await
+            .unwrap();
+        let meta = FileMeta {
+            size: (CHUNK * 4) as u64,
+            mode: 0o644,
+            mtime: 0,
+        };
+        sink.file_begin("stream.bin", &meta).await.unwrap();
+        let chunk = vec![0xABu8; CHUNK];
+        for _ in 0..4 {
+            sink.file_chunk(&chunk).await.unwrap();
+        }
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            0,
+            "file_chunk must NOT flush every 256 KiB"
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 4);
+        sink.file_end(0o644, 0).await.unwrap();
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            1,
+            "file_end flushes once before closing"
+        );
+        sink.remove().await.unwrap();
+        Box::new(t_raw).close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_to_remote_ring_buffer_streams_multichunk_and_closes_reader_on_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Full multi-chunk remote-to-remote transfer through the bounded ring buffer.
+        let srv_src = FakeServer::start(FakeConfig::tailscale(temp_root("r2r-ring-src"))).await;
+        let srv_dst = FakeServer::start(FakeConfig::tailscale(temp_root("r2r-ring-dst"))).await;
+        let mut payload = vec![0u8; CHUNK * 5 + 12_345];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 31) & 0xff) as u8;
+        }
+        std::fs::write(srv_src.root.join("movie.bin"), &payload).unwrap();
+        let t_src = srv_src.connect(&temp_root("trustRINGSRC")).await;
+        let t_dst = srv_dst.connect(&temp_root("trustRINGDST")).await;
+
+        let req = crate::browser::CopyRequest {
+            src_target: "peer-a".into(),
+            src_user: Some("alice".into()),
+            src_dir: "/".into(),
+            dst_target: "peer-b".into(),
+            dst_user: Some("bob".into()),
+            dst_dir: "/".into(),
+            names: vec!["movie.bin".into()],
+            replace: false,
+            replace_names: None,
+        };
+        let outcome = crate::browser::transfer::run_copy_resumable(
+            &req,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_src,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_dst,
+                windows: false,
+            },
+            CancellationToken::new(),
+            noop_emit(),
+            None,
+        )
+        .await
+        .expect("ring-buffered remote-to-remote copy must succeed");
+        assert_eq!(outcome.bytes, payload.len() as u64);
+        assert_eq!(outcome.verified.as_deref(), Some("transport_only"));
+        assert_eq!(
+            std::fs::read(srv_dst.root.join("movie.bin")).unwrap(),
+            payload
+        );
+        assert!(stage_leftovers(&srv_dst.root).is_empty());
+
+        // 2. Consumer error mid-stream stops producer AND still awaits reader.close()!
+        let closed = Arc::new(AtomicBool::new(false));
+        struct TrackedReader {
+            remaining: usize,
+            closed: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl RemoteReader for TrackedReader {
+            async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+                let n = self.remaining.min(buf.len());
+                buf[..n].fill(0x55);
+                self.remaining -= n;
+                Ok(n)
+            }
+            async fn close(self: Box<Self>) -> Result<(), BrowserError> {
+                self.closed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        struct FailSecondChunkSink {
+            calls: usize,
+        }
+        #[async_trait]
+        impl CopySink for FailSecondChunkSink {
+            async fn dir_begin(&mut self, _: &str, _: u32, _: i64) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn dir_end(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn file_begin(&mut self, _: &str, _: &FileMeta) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn file_chunk(&mut self, _: &[u8]) -> Result<(), BrowserError> {
+                self.calls += 1;
+                if self.calls >= 2 {
+                    return Err(BrowserError::new(
+                        ErrorKind::Unreachable,
+                        "simulated destination drop",
+                    ));
+                }
+                Ok(())
+            }
+            async fn file_end(&mut self, _: u32, _: i64) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn symlink(&mut self, _: &str, _: &str) -> Result<bool, BrowserError> {
+                Ok(true)
+            }
+            async fn place_selective(
+                &mut self,
+                _: &[String],
+                _: bool,
+                _: Option<&[String]>,
+                _: &CancellationToken,
+            ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+                Ok((vec![], vec![]))
+            }
+            async fn remove(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+        let item = PlanItem {
+            rel: "stream.bin".into(),
+            kind: PlanKind::File,
+            size: (CHUNK * 10) as u64,
+            mode: 0o644,
+            mtime: 0,
+        };
+        let mut failing_sink = FailSecondChunkSink { calls: 0 };
+        let mut prog = ProgressReporter::new(item.size, noop_emit());
+        let ctx = TransferContext::default();
+        let (sha_res, _, close_res) = sink_file_ring_buffered(
+            &mut failing_sink,
+            "stream.bin",
+            &item,
+            0,
+            Sha256::new(),
+            Box::new(TrackedReader {
+                remaining: item.size as usize,
+                closed: Arc::clone(&closed),
+            }),
+            &mut prog,
+            &CancellationToken::new(),
+            &ctx,
+        )
+        .await;
+        assert_eq!(sha_res.unwrap_err().kind, ErrorKind::Unreachable);
+        close_res.unwrap();
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "ring-buffer producer MUST await reader.close() even on consumer error"
+        );
+
+        Box::new(t_src).close().await.unwrap();
+        Box::new(t_dst).close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_per_file_fault_isolation_continues_past_missing_files() {
+        let srv_src = FakeServer::start(FakeConfig::tailscale(temp_root("r-iso-src"))).await;
+        let srv_dst = FakeServer::start(FakeConfig::tailscale(temp_root("r-iso-dst"))).await;
+        std::fs::write(srv_src.root.join("ok.txt"), b"remote-ok").unwrap();
+        let t_src = srv_src.connect(&temp_root("trustRISOSRC")).await;
+        let t_dst = srv_dst.connect(&temp_root("trustRISODST")).await;
+
+        let req = crate::browser::CopyRequest {
+            src_target: "peer-a".into(),
+            src_user: Some("alice".into()),
+            src_dir: "/".into(),
+            dst_target: "peer-b".into(),
+            dst_user: Some("bob".into()),
+            dst_dir: "/".into(),
+            names: vec!["missing.txt".into(), "ok.txt".into()],
+            replace: false,
+            replace_names: None,
+        };
+        let cfg = crate::browser::transfer::CopyResumeConfig {
+            job_id: "job-remote-iso".into(),
+            stage_tag: None,
+            state_db: None,
+            isolate_file_errors: true,
+        };
+        let outcome = crate::browser::transfer::run_copy_resumable(
+            &req,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_src,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_dst,
+                windows: false,
+            },
+            CancellationToken::new(),
+            noop_emit(),
+            Some(cfg),
+        )
+        .await
+        .expect("isolated remote batch must succeed for healthy files");
+        assert_eq!(
+            std::fs::read(srv_dst.root.join("ok.txt")).unwrap(),
+            b"remote-ok"
+        );
+        assert_eq!(outcome.failed_items.len(), 1);
+        assert_eq!(outcome.failed_items[0].rel_path, "missing.txt");
+        assert_eq!(outcome.failed_items[0].kind, ErrorKind::Notfound);
+        Box::new(t_src).close().await.unwrap();
+        Box::new(t_dst).close().await.unwrap();
     }
 }

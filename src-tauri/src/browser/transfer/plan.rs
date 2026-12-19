@@ -45,6 +45,36 @@ pub struct CopyPlan {
     pub skipped: u32,
 }
 
+impl CopyPlan {
+    /// Largest single regular file size in this plan (for FAT32 4 GiB pre-flight).
+    pub fn max_file_size(&self) -> u64 {
+        self.items
+            .iter()
+            .filter(|i| matches!(i.kind, PlanKind::File))
+            .map(|i| i.size)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Largest single path-component byte length across all items (for `NAME_MAX` pre-flight).
+    pub fn max_component_bytes(&self) -> usize {
+        self.items
+            .iter()
+            .flat_map(|i| i.rel.split('/'))
+            .map(str::len)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// True if any planned regular file belongs to top-level selection `top_name`.
+    pub fn top_has_regular_file(&self, top_name: &str) -> bool {
+        self.items.iter().any(|i| {
+            matches!(i.kind, PlanKind::File)
+                && i.rel.split('/').next().is_some_and(|top| top == top_name)
+        })
+    }
+}
+
 fn bad(message: &str) -> BrowserError {
     BrowserError::new(ErrorKind::Other, message.to_string())
 }
@@ -297,5 +327,21 @@ mod tests {
         let p = b.finish();
         assert_eq!(p.skipped, 2);
         assert_eq!(p.total, 3);
+    }
+
+    #[test]
+    fn copy_plan_preflight_helpers() {
+        let mut b = PlanBuilder::new(&["docs".to_string(), "empty".to_string()]);
+        b.push(dir("docs")).unwrap();
+        b.push(file("docs/small.txt", 10)).unwrap();
+        b.push(file("docs/longer_component_name.bin", 4096))
+            .unwrap();
+        b.push(dir("empty")).unwrap();
+        b.push(link("empty/l", "target")).unwrap();
+        let p = b.finish();
+        assert_eq!(p.max_file_size(), 4096);
+        assert_eq!(p.max_component_bytes(), "longer_component_name.bin".len());
+        assert!(p.top_has_regular_file("docs"));
+        assert!(!p.top_has_regular_file("empty"));
     }
 }

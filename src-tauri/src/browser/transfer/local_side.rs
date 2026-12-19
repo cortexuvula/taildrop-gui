@@ -24,19 +24,152 @@
 //! Non-Unix platforms: the whole module is #[cfg(unix)]; callers fail closed
 //! with an `unsupported` error rather than shipping a weaker local engine.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsString};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use crate::browser::agent::{
+    is_resume_mismatch, validate_sha256_hex, validate_txid, AGENT_RC_CHECKSUM_MISMATCH,
+    AGENT_RC_RESUME_MISMATCH,
+};
 use crate::browser::guards;
 use crate::browser::transfer::place::{
     place_action, rename_errno_outcome, ItemKind, PlaceAction, RenameOutcome,
 };
-use crate::browser::transfer::{stage_dir_name, CopySink, FileMeta, ProgressReporter, CHUNK};
+use crate::browser::transfer::{
+    is_isolatable_file_error, sha256_hex_bytes, stage_dir_name, CopySink, FileMeta,
+    ProgressReporter, TransferContext, CHECKPOINT_INTERVAL_BYTES, CHUNK, EMPTY_SHA256_HEX,
+    TXID_MARKER_NAME,
+};
 use crate::browser::{BrowserError, ErrorKind, MAX_DEPTH};
+
+/// Injectable `fsync` + `close` seam for `LocalSink` durability tests (so `EIO`
+/// / `ENOSPC` propagation on `fsync` and `close(fd)` is deterministically
+/// tested without corrupting a real disk).
+pub trait FileSyncClose: Send + Sync {
+    fn fsync(&self, fd: RawFd) -> std::io::Result<()>;
+    fn close(&self, fd: RawFd) -> std::io::Result<()>;
+}
+
+pub struct RealSyncClose;
+
+impl FileSyncClose for RealSyncClose {
+    fn fsync(&self, fd: RawFd) -> std::io::Result<()> {
+        loop {
+            let rc = unsafe { libc::fsync(fd) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(e);
+        }
+    }
+
+    fn close(&self, fd: RawFd) -> std::io::Result<()> {
+        let rc = unsafe { libc::close(fd) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        // Per POSIX/Linux, EINTR on close leaves the fd closed; propagate all
+        // real writeback/storage errors (EIO, ENOSPC, EDQUOT, etc.).
+        if e.raw_os_error() == Some(libc::EINTR) {
+            return Ok(());
+        }
+        Err(e)
+    }
+}
+
+async fn run_blocking<F, T>(f: F) -> Result<T, BrowserError>
+where
+    F: FnOnce() -> Result<T, BrowserError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| BrowserError::other(format!("local I/O worker failed: {e}")))?
+}
+
+fn write_all_fd(fd: RawFd, data: &[u8]) -> std::io::Result<()> {
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = unsafe { libc::write(fd, data[off..].as_ptr().cast(), data.len() - off) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short write to staged file",
+            ));
+        }
+        off += n as usize;
+    }
+    Ok(())
+}
+
+fn read_chunk_fd(fd: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(e);
+        }
+        return Ok(n as usize);
+    }
+}
+
+fn hash_prefix_fd(fd: RawFd, offset: u64) -> std::io::Result<Option<Sha256>> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut left = offset;
+    while left > 0 {
+        let want = std::cmp::min(left, CHUNK as u64) as usize;
+        let n = read_chunk_fd(fd, &mut buf[..want])?;
+        if n == 0 {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+        left -= n as u64;
+    }
+    Ok(Some(hasher))
+}
+
+fn finalize_fd_sync_close(
+    fd: OwnedFd,
+    mode: u32,
+    mtime: i64,
+    sync_close: &dyn FileSyncClose,
+) -> Result<(), BrowserError> {
+    let raw = fd.into_raw_fd();
+    // Source mode/date through the held fd, then fsync + checked close.
+    // FILES are masked 0o777 (W1): setuid/setgid/sticky never propagate.
+    unsafe {
+        libc::fchmod(raw, (mode & 0o777) as libc::mode_t);
+    }
+    set_times(raw, mtime);
+    let sync_res = sync_close.fsync(raw);
+    let close_res = sync_close.close(raw);
+    sync_res.map_err(|e| map_io(e, "fsyncing staged file"))?;
+    close_res.map_err(|e| map_io(e, "closing staged file"))?;
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // fd primitives
@@ -317,6 +450,18 @@ pub fn check_local_copy_into_self(
     Ok(dst_id)
 }
 
+/// Pre-walked metadata for local sources: byte total, max single-file size
+/// (for FAT32 4 GiB pre-flight), max path component byte length (for `NAME_MAX`),
+/// and which top-level names contain regular files (for `RemoteSink` missing-
+/// hardlink pre-flight).
+#[derive(Debug, Default)]
+pub struct LocalInventory {
+    pub total_bytes: u64,
+    pub max_file_bytes: u64,
+    pub max_component_bytes: usize,
+    pub top_has_regular_file: HashSet<String>,
+}
+
 /// Pre-walked byte total for the progress denominator (the plugin's `T`
 /// record for local sources). Symlinks and specials contribute 0.
 #[allow(dead_code)]
@@ -335,6 +480,18 @@ pub fn total_size_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
     forbidden_ids: &[(u64, u64)],
 ) -> Result<u64, BrowserError> {
+    Ok(local_inventory_cancellable(dir, names, cancel, forbidden_ids, false)?.total_bytes)
+}
+
+/// Full pre-flight local inventory (size totals, max single-file size,
+/// `NAME_MAX` component length, and top-level regular-file flags).
+pub fn local_inventory_cancellable(
+    dir: &str,
+    names: &[String],
+    cancel: &std::sync::atomic::AtomicBool,
+    forbidden_ids: &[(u64, u64)],
+    isolate_file_errors: bool,
+) -> Result<LocalInventory, BrowserError> {
     use std::sync::atomic::Ordering;
     if cancel.load(Ordering::Acquire) {
         return Err(
@@ -342,26 +499,40 @@ pub fn total_size_cancellable(
         );
     }
     let pfd = open_top(dir)?;
-    let mut total = 0u64;
+    let mut inv = LocalInventory::default();
     for n in names {
         if cancel.load(Ordering::Acquire) {
             return Err(
                 BrowserError::new(ErrorKind::Other, "Cancelled").with_destination_changed(false)
             );
         }
+        inv.max_component_bytes = inv.max_component_bytes.max(n.len());
         let c = cstr(n)?;
-        total += size_at(pfd.as_raw_fd(), &c, 0, cancel, forbidden_ids)?;
+        inventory_at(
+            pfd.as_raw_fd(),
+            &c,
+            n,
+            0,
+            cancel,
+            forbidden_ids,
+            isolate_file_errors,
+            &mut inv,
+        )?;
     }
-    Ok(total)
+    Ok(inv)
 }
 
-fn size_at(
+#[allow(clippy::too_many_arguments)]
+fn inventory_at(
     pfd: RawFd,
     name: &CStr,
+    top_name: &str,
     depth: usize,
     cancel: &std::sync::atomic::AtomicBool,
     forbidden_ids: &[(u64, u64)],
-) -> Result<u64, BrowserError> {
+    isolate_file_errors: bool,
+    inv: &mut LocalInventory,
+) -> Result<(), BrowserError> {
     use std::sync::atomic::Ordering;
     if cancel.load(Ordering::Acquire) {
         return Err(
@@ -374,13 +545,18 @@ fn size_at(
             "folders nested too deeply to copy",
         ));
     }
+    inv.max_component_bytes = inv.max_component_bytes.max(name.to_bytes().len());
     let st = match statat(pfd, name, false) {
         Ok(st) => st,
-        Err(_) => return Ok(0), // vanished; the streaming walk reports it
+        Err(_) => return Ok(()), // vanished/unreadable; the streaming walk reports it
     };
     let fmt = st.st_mode & libc::S_IFMT;
     if fmt == libc::S_IFREG {
-        return Ok(st.st_size.max(0) as u64);
+        let sz = st.st_size.max(0) as u64;
+        inv.total_bytes = inv.total_bytes.saturating_add(sz);
+        inv.max_file_bytes = inv.max_file_bytes.max(sz);
+        inv.top_has_regular_file.insert(top_name.to_string());
+        return Ok(());
     }
     if fmt == libc::S_IFDIR {
         #[allow(clippy::unnecessary_cast)]
@@ -391,7 +567,20 @@ fn size_at(
                     .with_destination_changed(false),
             );
         }
-        if let Some(fd) = open_dir_at(pfd, name).map_err(|e| map_io(e, "folder changed"))? {
+        let open_res = open_dir_at(pfd, name);
+        let fd_opt = match open_res {
+            Ok(fd) => fd,
+            Err(e)
+                if isolate_file_errors
+                    && matches!(io_err_kind(&e), ErrorKind::Denied | ErrorKind::Notfound) =>
+            {
+                // Defer per-item fault isolation to the streaming walk so the
+                // failed item is accurately recorded in `failed_items`.
+                return Ok(());
+            }
+            Err(e) => return Err(map_io(e, "folder changed")),
+        };
+        if let Some(fd) = fd_opt {
             if let Ok(fst) = fstat_fd(fd.as_raw_fd()) {
                 #[allow(clippy::unnecessary_cast)]
                 let fd_id = (fst.st_dev as u64, fst.st_ino as u64);
@@ -403,18 +592,35 @@ fn size_at(
                     .with_destination_changed(false));
                 }
             }
-            let mut total = 0u64;
-            for entry in names_at(fd.as_raw_fd()).map_err(|e| map_io(e, "listing"))? {
+            let entries = match names_at(fd.as_raw_fd()) {
+                Ok(e) => e,
+                Err(e)
+                    if isolate_file_errors
+                        && matches!(io_err_kind(&e), ErrorKind::Denied | ErrorKind::Notfound) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(map_io(e, "listing")),
+            };
+            for entry in entries {
                 if cancel.load(Ordering::Acquire) {
                     return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
                         .with_destination_changed(false));
                 }
-                total += size_at(fd.as_raw_fd(), &entry.raw, depth + 1, cancel, forbidden_ids)?;
+                inventory_at(
+                    fd.as_raw_fd(),
+                    &entry.raw,
+                    top_name,
+                    depth + 1,
+                    cancel,
+                    forbidden_ids,
+                    isolate_file_errors,
+                    inv,
+                )?;
             }
-            return Ok(total);
         }
     }
-    Ok(0)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +631,7 @@ fn size_at(
 /// Returns the skipped count (specials, control-char names, non-UTF-8 names).
 /// Audit Bug #13: aborts with `"Can't copy a folder into itself"` if any
 /// descended directory matches `forbidden_ids` (`dst_id` or `stage_id`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn stream_names(
     dir: &str,
     names: &[String],
@@ -433,30 +640,63 @@ pub async fn stream_names(
     cancel: &CancellationToken,
     forbidden_ids: &[(u64, u64)],
 ) -> Result<u32, BrowserError> {
-    let pfd = open_top(dir)?;
+    let mut ctx = TransferContext::default();
+    stream_names_with_ctx(dir, names, sink, prog, cancel, forbidden_ids, &mut ctx).await
+}
+
+/// Resumable, SHA-256 verified, torn-read checked, fault-isolated local source
+/// walker. All blocking POSIX syscalls run via `tokio::task::spawn_blocking`.
+pub(crate) async fn stream_names_with_ctx(
+    dir: &str,
+    names: &[String],
+    sink: &mut dyn CopySink,
+    prog: &mut ProgressReporter,
+    cancel: &CancellationToken,
+    forbidden_ids: &[(u64, u64)],
+    ctx: &mut TransferContext,
+) -> Result<u32, BrowserError> {
+    let dir_owned = dir.to_string();
+    let pfd = Arc::new(run_blocking(move || open_top(&dir_owned)).await?);
     let mut skipped = 0u32;
     for n in names {
         if let Some(why) = guards::control_char_problem(n) {
             return Err(BrowserError::new(ErrorKind::Other, format!("{n:?} {why}")));
         }
         let c = cstr(n)?;
-        skipped += walk_at(pfd.as_raw_fd(), &c, n, sink, prog, cancel, 0, forbidden_ids).await?;
+        skipped += walk_at(
+            Arc::clone(&pfd),
+            c,
+            n,
+            sink,
+            prog,
+            cancel,
+            0,
+            forbidden_ids,
+            ctx,
+        )
+        .await?;
     }
     Ok(skipped)
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_mtime_pair(st: &libc::stat) -> (i64, i64) {
+    (st.st_mtime as i64, st.st_mtime_nsec as i64)
 }
 
 /// Boxed return: recursive async walk (E0733) + provably Send for the
 /// spawned copy task.
 #[allow(clippy::too_many_arguments)]
 fn walk_at<'a>(
-    pfd: RawFd,
-    name: &'a CStr,
+    pfd: Arc<OwnedFd>,
+    name: CString,
     rel: &'a str,
     sink: &'a mut dyn CopySink,
     prog: &'a mut ProgressReporter,
     cancel: &'a CancellationToken,
     depth: usize,
     forbidden_ids: &'a [(u64, u64)],
+    ctx: &'a mut TransferContext,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u32, BrowserError>> + Send + 'a>> {
     Box::pin(async move {
         if cancel.is_cancelled() {
@@ -470,12 +710,31 @@ fn walk_at<'a>(
                 ),
             ));
         }
-        let st = statat(pfd, name, false).map_err(|_| {
-            BrowserError::new(
-                ErrorKind::Notfound,
-                format!("{rel} disappeared while it was being copied"),
-            )
-        })?;
+        let pfd_stat = Arc::clone(&pfd);
+        let name_stat = name.clone();
+        let rel_stat = rel.to_string();
+        let st_res = run_blocking(move || {
+            statat(pfd_stat.as_raw_fd(), &name_stat, false).map_err(|e| {
+                let kind = io_err_kind(&e);
+                if kind == ErrorKind::Notfound {
+                    BrowserError::new(
+                        ErrorKind::Notfound,
+                        format!("{rel_stat} disappeared while it was being copied"),
+                    )
+                } else {
+                    map_io(e, &rel_stat)
+                }
+            })
+        })
+        .await;
+        let st = match st_res {
+            Ok(st) => st,
+            Err(err) if ctx.isolate_file_errors && is_isolatable_file_error(&err, cancel) => {
+                ctx.record_isolated_failure(rel, "file", 0, 0, &err);
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
+        };
         let fmt = st.st_mode & libc::S_IFMT;
         let mut skipped = 0u32;
 
@@ -483,8 +742,22 @@ fn walk_at<'a>(
             // Copied as a link, never followed. Finding #23: preserve raw
             // target bytes on byte-capable sinks; UTF-8 transports skip+count
             // non-UTF-8 targets rather than corrupting them to U+FFFD.
-            let target =
-                readlink_at(pfd, name).map_err(|e| map_io(e, &format!("{rel} (readlink)")))?;
+            let pfd_rl = Arc::clone(&pfd);
+            let name_rl = name.clone();
+            let rel_rl = rel.to_string();
+            let target_res = run_blocking(move || {
+                readlink_at(pfd_rl.as_raw_fd(), &name_rl)
+                    .map_err(|e| map_io(e, &format!("{rel_rl} (readlink)")))
+            })
+            .await;
+            let target = match target_res {
+                Ok(t) => t,
+                Err(err) if ctx.isolate_file_errors && is_isolatable_file_error(&err, cancel) => {
+                    ctx.record_isolated_failure(rel, "symlink", 0, 0, &err);
+                    return Ok(0);
+                }
+                Err(err) => return Err(err),
+            };
             if !sink.symlink_bytes(rel, &target).await? {
                 skipped += 1;
             }
@@ -497,27 +770,43 @@ fn walk_at<'a>(
                     "Can't copy a folder into itself",
                 ));
             }
-            let fd = open_dir_at(pfd, name)
-                .map_err(|e| map_io(e, &format!("{rel} changed")))?
-                .ok_or_else(|| {
-                    BrowserError::new(
-                        ErrorKind::Other,
-                        format!("{rel} changed while it was being copied"),
-                    )
-                })?;
-            if let Ok(fst) = fstat_fd(fd.as_raw_fd()) {
-                #[allow(clippy::unnecessary_cast)]
-                let fd_id = (fst.st_dev as u64, fst.st_ino as u64);
-                if forbidden_ids.contains(&fd_id) {
-                    return Err(BrowserError::new(
-                        ErrorKind::Other,
-                        "Can't copy a folder into itself",
-                    ));
+            let pfd_dir = Arc::clone(&pfd);
+            let name_dir = name.clone();
+            let rel_dir = rel.to_string();
+            let forbidden_vec = forbidden_ids.to_vec();
+            let dir_open_res = run_blocking(move || {
+                let fd = open_dir_at(pfd_dir.as_raw_fd(), &name_dir)
+                    .map_err(|e| map_io(e, &format!("{rel_dir} changed")))?
+                    .ok_or_else(|| {
+                        BrowserError::new(
+                            ErrorKind::Other,
+                            format!("{rel_dir} changed while it was being copied"),
+                        )
+                    })?;
+                if let Ok(fst) = fstat_fd(fd.as_raw_fd()) {
+                    #[allow(clippy::unnecessary_cast)]
+                    let fd_id = (fst.st_dev as u64, fst.st_ino as u64);
+                    if forbidden_vec.contains(&fd_id) {
+                        return Err(BrowserError::new(
+                            ErrorKind::Other,
+                            "Can't copy a folder into itself",
+                        ));
+                    }
                 }
-            }
+                let entries = names_at(fd.as_raw_fd()).map_err(|e| map_io(e, "listing"))?;
+                Ok((Arc::new(fd), entries))
+            })
+            .await;
+            let (fd, entries) = match dir_open_res {
+                Ok(pair) => pair,
+                Err(err) if ctx.isolate_file_errors && is_isolatable_file_error(&err, cancel) => {
+                    ctx.record_isolated_failure(rel, "dir", 0, st.st_mtime as i64, &err);
+                    return Ok(0);
+                }
+                Err(err) => return Err(err),
+            };
             sink.dir_begin(rel, st.st_mode as u32 & 0o7777, st.st_mtime as i64)
                 .await?;
-            let entries = names_at(fd.as_raw_fd()).map_err(|e| map_io(e, "listing"))?;
             for entry in entries {
                 let text = match &entry.text {
                     Some(t) if guards::control_char_problem(t).is_none() => t.clone(),
@@ -530,58 +819,192 @@ fn walk_at<'a>(
                 };
                 let child_rel = format!("{rel}/{text}");
                 skipped += walk_at(
-                    fd.as_raw_fd(),
-                    &entry.raw,
+                    Arc::clone(&fd),
+                    entry.raw,
                     &child_rel,
                     &mut *sink,
                     &mut *prog,
                     cancel,
                     depth + 1,
                     forbidden_ids,
+                    ctx,
                 )
                 .await?;
             }
             sink.dir_end().await?;
         } else if fmt == libc::S_IFREG {
-            let fd = {
+            let pfd_f = Arc::clone(&pfd);
+            let name_f = name.clone();
+            let rel_f = rel.to_string();
+            let st_dev = st.st_dev;
+            let st_ino = st.st_ino;
+            let open_res = run_blocking(move || {
                 let f = unsafe {
                     libc::openat(
-                        pfd,
-                        name.as_ptr(),
+                        pfd_f.as_raw_fd(),
+                        name_f.as_ptr(),
                         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
                     )
                 };
                 if f < 0 {
+                    let e = std::io::Error::last_os_error();
+                    let kind = io_err_kind(&e);
+                    if matches!(kind, ErrorKind::Denied | ErrorKind::Notfound) {
+                        return Err(map_io(e, &format!("opening {rel_f}")));
+                    }
                     return Err(BrowserError::new(
                         ErrorKind::Other,
-                        format!("{rel} changed while it was being copied"),
+                        format!("{rel_f} changed while it was being copied"),
                     ));
                 }
                 // SAFETY: successful openat.
-                unsafe { OwnedFd::from_raw_fd(f) }
+                let owned = unsafe { OwnedFd::from_raw_fd(f) };
+                let fst = fstat_fd(owned.as_raw_fd())
+                    .map_err(|e| map_io(e, &format!("{rel_f} (fstat)")))?;
+                if fst.st_mode & libc::S_IFMT != libc::S_IFREG
+                    || (fst.st_dev, fst.st_ino) != (st_dev, st_ino)
+                {
+                    return Err(BrowserError::new(
+                        ErrorKind::Other,
+                        format!("{rel_f} changed while it was being copied"),
+                    ));
+                }
+                Ok((Arc::new(owned), fst))
+            })
+            .await;
+            let (fd, fst) = match open_res {
+                Ok(pair) => pair,
+                Err(err) if ctx.isolate_file_errors && is_isolatable_file_error(&err, cancel) => {
+                    ctx.record_isolated_failure(
+                        rel,
+                        "file",
+                        st.st_size.max(0) as u64,
+                        st.st_mtime as i64,
+                        &err,
+                    );
+                    return Ok(0);
+                }
+                Err(err) => return Err(err),
             };
-            let fst = fstat_fd(fd.as_raw_fd()).map_err(|e| map_io(e, &format!("{rel} (fstat)")))?;
-            if fst.st_mode & libc::S_IFMT != libc::S_IFREG
-                || (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
-            {
+            let orig_size = fst.st_size.max(0) as u64;
+            let orig_mtime_pair = stat_mtime_pair(&fst);
+            let meta = FileMeta {
+                size: orig_size,
+                mode: fst.st_mode as u32 & 0o7777,
+                mtime: orig_mtime_pair.0,
+            };
+
+            // Determine whether we can resume from a verified checkpointed byte offset.
+            let mut resume_offset = 0u64;
+            let mut seeded_hasher = Sha256::new();
+            if sink.supports_resume() {
+                if let Some((ckpt_off, ckpt_prefix)) =
+                    ctx.load_resume_checkpoint(rel, orig_size, meta.mtime)
+                {
+                    let fd_hash = Arc::clone(&fd);
+                    let rel_h = rel.to_string();
+                    let prefix_res = run_blocking(move || {
+                        let maybe_hasher = hash_prefix_fd(fd_hash.as_raw_fd(), ckpt_off)
+                            .map_err(|e| map_io(e, &format!("hashing prefix of {rel_h}")))?;
+                        Ok(maybe_hasher)
+                    })
+                    .await?;
+                    let source_matches = match prefix_res {
+                        Some(h) => {
+                            let src_prefix = sha256_hex_bytes(&h.clone().finalize());
+                            if src_prefix.eq_ignore_ascii_case(&ckpt_prefix) {
+                                seeded_hasher = h;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        None => false,
+                    };
+                    if source_matches {
+                        match sink
+                            .file_resume_begin(rel, &meta, ckpt_off, &ckpt_prefix)
+                            .await
+                        {
+                            Ok(()) => {
+                                resume_offset = ckpt_off;
+                                ctx.resumed_bytes = ctx.resumed_bytes.saturating_add(ckpt_off);
+                                prog.add(ckpt_off, rel);
+                            }
+                            Err(err) => {
+                                if is_resume_mismatch(&err) {
+                                    ctx.clear_item_checkpoint(rel, orig_size, meta.mtime);
+                                }
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        // Source prefix changed despite matching (size, mtime); rewind to 0.
+                        let fd_seek = Arc::clone(&fd);
+                        run_blocking(move || {
+                            let pos =
+                                unsafe { libc::lseek(fd_seek.as_raw_fd(), 0, libc::SEEK_SET) };
+                            if pos != 0 {
+                                return Err(map_io(
+                                    std::io::Error::last_os_error(),
+                                    "rewinding source",
+                                ));
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                        seeded_hasher = Sha256::new();
+                        sink.file_begin(rel, &meta).await?;
+                    }
+                } else {
+                    sink.file_begin(rel, &meta).await?;
+                }
+            } else {
+                sink.file_begin(rel, &meta).await?;
+            }
+
+            let stream_res = stream_fd(
+                Arc::clone(&fd),
+                orig_size,
+                resume_offset,
+                meta.mtime,
+                seeded_hasher,
+                rel,
+                sink,
+                prog,
+                cancel,
+                ctx,
+            )
+            .await;
+            let full_sha256 = match stream_res {
+                Ok(sha) => sha,
+                Err(e) => {
+                    drop(fd);
+                    return Err(e);
+                }
+            };
+
+            // Post-read (size, mtime) torn-read detection BEFORE closing fd or finalizing sink!
+            let fd_post = Arc::clone(&fd);
+            let rel_post = rel.to_string();
+            let post_st = run_blocking(move || {
+                fstat_fd(fd_post.as_raw_fd())
+                    .map_err(|e| map_io(e, &format!("{rel_post} (post-read fstat)")))
+            })
+            .await?;
+            drop(fd);
+            let post_size = post_st.st_size.max(0) as u64;
+            let post_mtime_pair = stat_mtime_pair(&post_st);
+            if post_size != orig_size || post_mtime_pair != orig_mtime_pair {
                 return Err(BrowserError::new(
                     ErrorKind::Other,
-                    format!("{rel} changed while it was being copied"),
+                    format!("Source file modified during transfer: {rel}"),
                 ));
             }
-            let size = fst.st_size.max(0) as u64;
-            let meta = FileMeta {
-                size,
-                mode: fst.st_mode as u32 & 0o7777,
-                mtime: fst.st_mtime as i64,
-            };
-            sink.file_begin(rel, &meta).await?;
-            let r = stream_fd(fd.as_raw_fd(), size, rel, sink, prog, cancel).await;
-            // Close (drop fd) on every path, then surface the error.
-            drop(fd);
-            r?;
-            sink.file_end(fst.st_mode as u32 & 0o7777, fst.st_mtime as i64)
+
+            sink.file_end_verified(meta.mode, meta.mtime, Some(&full_sha256))
                 .await?;
+            ctx.checkpoint_staged(rel, orig_size, meta.mtime, &full_sha256);
         } else {
             // Sockets, devices, pipes: skipped and counted (the plugin's S).
             skipped += 1;
@@ -590,42 +1013,58 @@ fn walk_at<'a>(
     })
 }
 
-/// Read exactly `size` bytes, chunk by chunk, feeding the sink. A short read
-/// means the file shrank mid-copy: fail, never deliver partial content.
+/// Read remaining `size - start_offset` bytes on `spawn_blocking`, computing
+/// streaming SHA-256, checkpointing every 4 MiB, and feeding `sink`. A short
+/// read means the file shrank mid-copy: fail, never deliver partial content.
+#[allow(clippy::too_many_arguments)]
 async fn stream_fd(
-    fd: RawFd,
+    fd: Arc<OwnedFd>,
     size: u64,
+    start_offset: u64,
+    mtime: i64,
+    mut hasher: Sha256,
     rel: &str,
     sink: &mut dyn CopySink,
     prog: &mut ProgressReporter,
     cancel: &CancellationToken,
-) -> Result<(), BrowserError> {
+    ctx: &TransferContext,
+) -> Result<String, BrowserError> {
     let mut buf = vec![0u8; CHUNK];
-    let mut left = size;
-    while left > 0 {
+    let mut done = start_offset;
+    let mut last_ckpt = start_offset;
+    while done < size {
         if cancel.is_cancelled() {
             return Err(BrowserError::new(ErrorKind::Other, "Cancelled"));
         }
-        let want = std::cmp::min(left, CHUNK as u64) as usize;
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), want) };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(map_io(e, &format!("reading {rel}")));
-        }
+        let want = std::cmp::min(size - done, CHUNK as u64) as usize;
+        let fd_r = Arc::clone(&fd);
+        let rel_r = rel.to_string();
+        let (returned_buf, read_res) = tokio::task::spawn_blocking(move || {
+            let res = read_chunk_fd(fd_r.as_raw_fd(), &mut buf[..want])
+                .map_err(|e| map_io(e, &format!("reading {rel_r}")));
+            (buf, res)
+        })
+        .await
+        .map_err(|e| BrowserError::other(format!("local read worker failed: {e}")))?;
+        buf = returned_buf;
+        let n = read_res?;
         if n == 0 {
             return Err(BrowserError::new(
                 ErrorKind::Other,
                 format!("{rel} got shorter while it was being copied"),
             ));
         }
-        sink.file_chunk(&buf[..n as usize]).await?;
+        hasher.update(&buf[..n]);
+        sink.file_chunk(&buf[..n]).await?;
         prog.add(n as u64, rel);
-        left -= n as u64;
+        done += n as u64;
+        if done.saturating_sub(last_ckpt) >= CHECKPOINT_INTERVAL_BYTES && done < size {
+            let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+            ctx.checkpoint_progress(rel, size, mtime, done, &prefix_hex);
+            last_ckpt = done;
+        }
     }
-    Ok(())
+    Ok(sha256_hex_bytes(&hasher.finalize()))
 }
 
 // ---------------------------------------------------------------------------
@@ -770,9 +1209,94 @@ struct StackEntry {
     rel: String,
     /// None for the root entry (its fd is `sfd`, owned separately and held
     /// until removal — the plugin's stack root does the same).
-    fd: Option<OwnedFd>,
+    fd: Option<Arc<OwnedFd>>,
     mode: u32,
     mtime: i64,
+}
+
+fn write_txid_marker(
+    sfd: RawFd,
+    txid: &str,
+    sync_close: &dyn FileSyncClose,
+) -> Result<(), BrowserError> {
+    validate_txid(txid)?;
+    let marker = cstr(TXID_MARKER_NAME)?;
+    let fd = unsafe {
+        libc::openat(
+            sfd,
+            marker.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(map_io(
+            std::io::Error::last_os_error(),
+            "Can't write stage txid marker",
+        ));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let data = format!("{txid}\n");
+    if let Err(e) = write_all_fd(owned.as_raw_fd(), data.as_bytes()) {
+        return Err(map_io(e, "Can't write stage txid marker"));
+    }
+    let raw = owned.into_raw_fd();
+    let sync_res = sync_close.fsync(raw);
+    let close_res = sync_close.close(raw);
+    sync_res.map_err(|e| map_io(e, "Can't fsync stage txid marker"))?;
+    close_res.map_err(|e| map_io(e, "Can't close stage txid marker"))?;
+    Ok(())
+}
+
+fn verify_resumable_stage(sfd: RawFd, txid: &str) -> Result<(), BrowserError> {
+    validate_txid(txid)?;
+    let fst = fstat_fd(sfd).map_err(|e| map_io(e, "resumable stage (fstat)"))?;
+    let euid = unsafe { libc::geteuid() };
+    // Allow inherited S_ISGID (02000) while rejecting S_ISUID/S_ISVTX/group/other bits.
+    if (fst.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || fst.st_uid != euid
+        || (fst.st_mode & 0o5777) != 0o700
+    {
+        return Err(BrowserError::new(
+            ErrorKind::Other,
+            "Existing stage failed resumable owner/mode verification",
+        ));
+    }
+    let marker = cstr(TXID_MARKER_NAME)?;
+    let fd = unsafe {
+        libc::openat(
+            sfd,
+            marker.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(BrowserError::new(
+            ErrorKind::Other,
+            "Existing stage is missing a valid .tailfiles-txid marker",
+        ));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let ts = fstat_fd(owned.as_raw_fd()).map_err(|e| map_io(e, "stage txid marker (fstat)"))?;
+    if (ts.st_mode & libc::S_IFMT) != libc::S_IFREG || ts.st_uid != euid || ts.st_size > 256 {
+        return Err(BrowserError::new(
+            ErrorKind::Other,
+            "Existing stage .tailfiles-txid marker failed identity verification",
+        ));
+    }
+    let mut buf = vec![0u8; 256];
+    let n = read_chunk_fd(owned.as_raw_fd(), &mut buf)
+        .map_err(|e| map_io(e, "reading stage txid marker"))?;
+    let text = std::str::from_utf8(&buf[..n])
+        .map_err(|_| BrowserError::other("Existing stage .tailfiles-txid marker is not UTF-8"))?
+        .trim_end_matches(['\r', '\n']);
+    if text != txid {
+        return Err(BrowserError::new(
+            ErrorKind::Other,
+            "Existing stage .tailfiles-txid marker does not match this transfer",
+        ));
+    }
+    Ok(())
 }
 
 /// Handle-bound local destination (plugin LocalSink). The staging folder is
@@ -780,12 +1304,22 @@ struct StackEntry {
 /// while in use; the name is unlinked at the end only while it still IS the
 /// held folder (dev/ino match).
 pub struct LocalSink {
-    dfd: OwnedFd,
+    dfd: Arc<OwnedFd>,
     stage_name: CString,
-    sfd: OwnedFd,
+    sfd: Arc<OwnedFd>,
     stack: Vec<StackEntry>,
     current: Option<OwnedFd>,
-    renamer: Box<dyn RenameNoReplace>,
+    /// Parent dir-fd, basename, and rel path of the open staged file (used to
+    /// unlink a corrupted staged file if end-to-end SHA-256 verification fails).
+    current_rel: Option<(Arc<OwnedFd>, CString, String)>,
+    /// Streaming SHA-256 digest computed while writing to the staged fd.
+    current_hasher: Option<Sha256>,
+    /// Finalized SHA-256 hex digest of the most recently finalized file.
+    last_file_sha256: Option<String>,
+    renamer: Arc<dyn RenameNoReplace>,
+    sync_close: Arc<dyn FileSyncClose>,
+    resumable: bool,
+    reopened: bool,
     mutated: bool,
     removed: bool,
 }
@@ -799,6 +1333,149 @@ impl std::fmt::Debug for LocalSink {
 impl LocalSink {
     pub fn open(dst_dir: &str, tag: &str) -> Result<Self, BrowserError> {
         Self::open_with(dst_dir, tag, Box::new(RealRename))
+    }
+
+    /// Async wrapper running `LocalSink::open` on `tokio::task::spawn_blocking`.
+    pub async fn open_async(dst_dir: &str, tag: &str) -> Result<Self, BrowserError> {
+        let dst = dst_dir.to_string();
+        let tag = tag.to_string();
+        run_blocking(move || Self::open(&dst, &tag)).await
+    }
+
+    /// Open a resumable local staging directory bound to `txid`:
+    /// - If the stage does not exist yet: creates it exclusively (`0700`),
+    ///   verifies identity, and writes `.tailfiles-txid` (`O_NOFOLLOW`, `0600`).
+    /// - If the stage already exists (`EEXIST`): opens via `O_NOFOLLOW` +
+    ///   `(dev, ino)` check, verifies `st_uid == euid`, `(mode & 05777) == 0700`,
+    ///   and verifies `.tailfiles-txid` matches `txid` before reusing it!
+    pub fn open_resumable(dst_dir: &str, tag: &str, txid: &str) -> Result<Self, BrowserError> {
+        Self::open_resumable_with(
+            dst_dir,
+            tag,
+            txid,
+            Arc::new(RealRename),
+            Arc::new(RealSyncClose),
+        )
+    }
+
+    /// Async wrapper running `LocalSink::open_resumable` on `spawn_blocking`.
+    pub async fn open_resumable_async(
+        dst_dir: &str,
+        tag: &str,
+        txid: &str,
+    ) -> Result<Self, BrowserError> {
+        let dst = dst_dir.to_string();
+        let tag = tag.to_string();
+        let txid = txid.to_string();
+        run_blocking(move || Self::open_resumable(&dst, &tag, &txid)).await
+    }
+
+    fn open_resumable_with(
+        dst_dir: &str,
+        tag: &str,
+        txid: &str,
+        renamer: Arc<dyn RenameNoReplace>,
+        sync_close: Arc<dyn FileSyncClose>,
+    ) -> Result<Self, BrowserError> {
+        validate_txid(txid)?;
+        let dfd = open_top(dst_dir)?;
+        let stage_name = cstr(&stage_dir_name(tag))?;
+        let r = unsafe { libc::mkdirat(dfd.as_raw_fd(), stage_name.as_ptr(), 0o700) };
+        if r == 0 {
+            let sfd = match open_dir_at(dfd.as_raw_fd(), &stage_name) {
+                Ok(Some(fd)) => fd,
+                Ok(None) => {
+                    return Err(BrowserError::new(
+                        ErrorKind::Other,
+                        "The copy's new folder changed before anything was written",
+                    ));
+                }
+                Err(e) => return Err(map_io(e, "staging folder")),
+            };
+            let fst = fstat_fd(sfd.as_raw_fd()).map_err(|e| map_io(e, "staging folder (fstat)"))?;
+            let empty = names_at(sfd.as_raw_fd())
+                .map_err(|e| map_io(e, "staging folder"))?
+                .is_empty();
+            let euid = unsafe { libc::geteuid() };
+            if fst.st_uid != euid || (fst.st_mode & 0o5777) != 0o700 || !empty {
+                return Err(BrowserError::new(
+                    ErrorKind::Other,
+                    "The copy's new folder was swapped for another one, so nothing was copied",
+                ));
+            }
+            if let Err(e) = write_txid_marker(sfd.as_raw_fd(), txid, sync_close.as_ref()) {
+                let _ = Self::remove_at(sfd.as_raw_fd(), 0);
+                let _ = unsafe {
+                    libc::unlinkat(dfd.as_raw_fd(), stage_name.as_ptr(), libc::AT_REMOVEDIR)
+                };
+                return Err(e);
+            }
+            Ok(Self {
+                dfd: Arc::new(dfd),
+                stage_name,
+                sfd: Arc::new(sfd),
+                stack: vec![StackEntry {
+                    rel: String::new(),
+                    fd: None,
+                    mode: 0,
+                    mtime: 0,
+                }],
+                current: None,
+                current_rel: None,
+                current_hasher: None,
+                last_file_sha256: None,
+                renamer,
+                sync_close,
+                resumable: true,
+                reopened: false,
+                mutated: false,
+                removed: false,
+            })
+        } else {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EEXIST) {
+                let kind = if e.raw_os_error() == Some(libc::EACCES) {
+                    ErrorKind::Denied
+                } else {
+                    io_err_kind(&e)
+                };
+                return Err(BrowserError::new(kind, format!("Can't write there ({e})")));
+            }
+            // Reopen existing stage only after strict O_NOFOLLOW + (dev, ino) +
+            // owner UID + 0700/02700 + .tailfiles-txid verification.
+            let sfd = match open_dir_at(dfd.as_raw_fd(), &stage_name) {
+                Ok(Some(fd)) => fd,
+                Ok(None) => {
+                    return Err(BrowserError::new(
+                        ErrorKind::Other,
+                        "Existing stage is not a valid directory (symlink or swapped)",
+                    ));
+                }
+                Err(err) => return Err(map_io(err, "reopening resumable stage")),
+            };
+            verify_resumable_stage(sfd.as_raw_fd(), txid)?;
+            Ok(Self {
+                dfd: Arc::new(dfd),
+                stage_name,
+                sfd: Arc::new(sfd),
+                stack: vec![StackEntry {
+                    rel: String::new(),
+                    fd: None,
+                    mode: 0,
+                    mtime: 0,
+                }],
+                current: None,
+                current_rel: None,
+                current_hasher: None,
+                last_file_sha256: None,
+                renamer,
+                sync_close,
+                resumable: true,
+                reopened: true,
+                mutated: false,
+                removed: false,
+            })
+        }
     }
 
     /// `(st_dev, st_ino)` of the held staging directory handle, used by
@@ -817,6 +1494,18 @@ impl LocalSink {
         renamer: Box<dyn RenameNoReplace>,
     ) -> Result<Self, BrowserError> {
         Self::open_with_post_mkdir_hook(dst_dir, tag, renamer, None)
+    }
+
+    /// Test seam: inject `fsync` + `close` durability behavior (`EIO`/`ENOSPC`).
+    #[cfg(test)]
+    pub fn open_with_sync_close(
+        dst_dir: &str,
+        tag: &str,
+        sync_close: Arc<dyn FileSyncClose>,
+    ) -> Result<Self, BrowserError> {
+        let mut sink = Self::open_with(dst_dir, tag, Box::new(RealRename))?;
+        sink.sync_close = sync_close;
+        Ok(sink)
     }
 
     /// Audit Bug #19: install a provisional RAII cleanup guard immediately
@@ -977,9 +1666,9 @@ impl LocalSink {
         guard.sfd = Some(sfd);
         let sfd = guard.disarm().expect("sfd armed");
         Ok(Self {
-            dfd,
+            dfd: Arc::new(dfd),
             stage_name,
-            sfd,
+            sfd: Arc::new(sfd),
             stack: vec![StackEntry {
                 rel: String::new(),
                 fd: None,
@@ -987,7 +1676,13 @@ impl LocalSink {
                 mtime: 0,
             }],
             current: None,
-            renamer,
+            current_rel: None,
+            current_hasher: None,
+            last_file_sha256: None,
+            renamer: Arc::from(renamer),
+            sync_close: Arc::new(RealSyncClose),
+            resumable: false,
+            reopened: false,
             mutated: false,
             removed: false,
         })
@@ -998,21 +1693,25 @@ impl LocalSink {
         self.stage_name.to_string_lossy().into_owned()
     }
 
-    fn top_fd(&self) -> RawFd {
+    fn top_fd_arc(&self) -> Arc<OwnedFd> {
         match self.stack.last().and_then(|e| e.fd.as_ref()) {
-            Some(fd) => fd.as_raw_fd(),
-            None => self.sfd.as_raw_fd(),
+            Some(fd) => Arc::clone(fd),
+            None => Arc::clone(&self.sfd),
         }
     }
 
     /// Pop to the parent folder of `rel` (plugin LocalSink.parent). Out of
     /// order streams are a hard error, never an implicit mkdir -p.
-    fn align(&mut self, rel: &str) -> Result<(RawFd, CString), BrowserError> {
+    fn align(&mut self, rel: &str) -> Result<(Arc<OwnedFd>, CString), BrowserError> {
         let (parent, name) = match rel.rsplit_once('/') {
             Some((p, n)) => (p, n),
             None => ("", rel),
         };
-        if name.is_empty() || name == "." || name == ".." {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || (parent.is_empty() && name == TXID_MARKER_NAME)
+        {
             return Err(BrowserError::new(
                 ErrorKind::Other,
                 format!("Unexpected item in the copy: {rel}"),
@@ -1027,7 +1726,7 @@ impl LocalSink {
                 format!("Unexpected item in the copy: {rel}"),
             ));
         }
-        Ok((self.top_fd(), cstr(name)?))
+        Ok((self.top_fd_arc(), cstr(name)?))
     }
 
     fn pop(&mut self) -> Result<(), BrowserError> {
@@ -1050,15 +1749,16 @@ impl LocalSink {
     }
 
     /// place_local port: move everything staged into the destination folder.
-    #[allow(clippy::too_many_arguments)] // port of the plugin's place_local signature
-    fn place_in(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn place_in_blocking(
+        renamer: &dyn RenameNoReplace,
         sfd: RawFd,
         dfd: RawFd,
         rel: &str,
         replace: bool,
         replace_allow: Option<&[String]>,
         cancel: &CancellationToken,
+        mutated: &mut bool,
         conflicts: &mut Vec<String>,
         errors: &mut Vec<(String, String)>,
         depth: usize,
@@ -1066,12 +1766,16 @@ impl LocalSink {
         for entry in names_at(sfd).map_err(|e| map_io(e, "staged folder"))? {
             if cancel.is_cancelled() {
                 return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
-                    .with_destination_changed(self.mutated));
+                    .with_destination_changed(*mutated));
             }
             let name = match &entry.text {
                 Some(t) => t.clone(),
                 None => continue, // cannot happen (we created these names)
             };
+            // Never place our internal resumable stage marker into dst_dir.
+            if depth == 0 && name == TXID_MARKER_NAME {
+                continue;
+            }
             let item_replace = if depth == 0 {
                 replace && replace_allow.is_none_or(|allow| allow.iter().any(|a| a == &name))
             } else {
@@ -1086,12 +1790,9 @@ impl LocalSink {
                 Ok(st) => st.st_mode,
                 Err(_) => continue,
             };
-            let outcome = match self
-                .renamer
-                .rename_noreplace(sfd, &entry.raw, dfd, &entry.raw)
-            {
+            let outcome = match renamer.rename_noreplace(sfd, &entry.raw, dfd, &entry.raw) {
                 Ok(()) => {
-                    self.mutated = true;
+                    *mutated = true;
                     RenameOutcome::Placed
                 }
                 Err(errno) => rename_errno_outcome(errno),
@@ -1118,7 +1819,7 @@ impl LocalSink {
                 PlaceAction::MergeDirs => {
                     if cancel.is_cancelled() {
                         return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
-                            .with_destination_changed(self.mutated));
+                            .with_destination_changed(*mutated));
                     }
                     let cs =
                         open_dir_at(sfd, &entry.raw).map_err(|e| map_io(e, "staged folder"))?;
@@ -1126,13 +1827,15 @@ impl LocalSink {
                         .map_err(|e| map_io(e, "destination folder"))?;
                     match (cs, cd) {
                         (Some(cs), Some(cd)) => {
-                            self.place_in(
+                            Self::place_in_blocking(
+                                renamer,
                                 cs.as_raw_fd(),
                                 cd.as_raw_fd(),
                                 &r,
                                 true,
                                 None,
                                 cancel,
+                                mutated,
                                 conflicts,
                                 errors,
                                 depth + 1,
@@ -1144,15 +1847,12 @@ impl LocalSink {
                 PlaceAction::ReplaceAtomic => {
                     if cancel.is_cancelled() {
                         return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
-                            .with_destination_changed(self.mutated));
+                            .with_destination_changed(*mutated));
                     }
                     // One atomic rename replaces the file or the link itself
                     // (never follows it).
-                    match self
-                        .renamer
-                        .rename_replace(sfd, &entry.raw, dfd, &entry.raw)
-                    {
-                        Ok(()) => self.mutated = true,
+                    match renamer.rename_replace(sfd, &entry.raw, dfd, &entry.raw) {
+                        Ok(()) => *mutated = true,
                         Err(_) => conflicts.push(r),
                     }
                 }
@@ -1220,36 +1920,16 @@ impl LocalSink {
         }
     }
 
-    /// LocalSink.remove port: empty through the held handle, then unlink the
-    /// NAME only while lstat(name) still matches the held fd's dev/ino. A
-    /// planted lookalike (attacker removed our stage and symlinked the name)
-    /// is NEVER touched.
-    /// Finding #24: propagates cleanup failures and marks `self.removed = true`
-    /// only after the stage directory is confirmed removed (or replaced).
-    fn do_remove(&mut self) -> Result<(), BrowserError> {
-        if self.removed {
-            return Ok(());
-        }
-        // Drop any open file/dir stack entries first.
-        self.current = None;
-        while self.stack.len() > 1 {
-            let _ = self.pop();
-        }
-        let stage_label = self.stage_name.to_string_lossy().into_owned();
-        let inner_err = Self::remove_at(self.sfd.as_raw_fd(), 0).err();
-        let mine = fstat_fd(self.sfd.as_raw_fd()).ok();
-        let named = statat(self.dfd.as_raw_fd(), &self.stage_name, false);
+    fn remove_stage_handles(dfd: RawFd, sfd: RawFd, stage_name: &CStr) -> Result<(), BrowserError> {
+        let stage_label = stage_name.to_string_lossy().into_owned();
+        let inner_err = Self::remove_at(sfd, 0).err();
+        let mine = fstat_fd(sfd).ok();
+        let named = statat(dfd, stage_name, false);
         let mut root_err: Option<std::io::Error> = None;
         match (mine, named) {
             (Some(mine), Ok(named)) => {
                 if (mine.st_dev, mine.st_ino) == (named.st_dev, named.st_ino)
-                    && unsafe {
-                        libc::unlinkat(
-                            self.dfd.as_raw_fd(),
-                            self.stage_name.as_ptr(),
-                            libc::AT_REMOVEDIR,
-                        )
-                    } != 0
+                    && unsafe { libc::unlinkat(dfd, stage_name.as_ptr(), libc::AT_REMOVEDIR) } != 0
                 {
                     let e = std::io::Error::last_os_error();
                     if e.kind() != std::io::ErrorKind::NotFound {
@@ -1270,6 +1950,27 @@ impl LocalSink {
                 &format!("staging cleanup failed; retained '{stage_label}'"),
             ));
         }
+        Ok(())
+    }
+
+    /// LocalSink.remove port: empty through the held handle, then unlink the
+    /// NAME only while lstat(name) still matches the held fd's dev/ino. A
+    /// planted lookalike (attacker removed our stage and symlinked the name)
+    /// is NEVER touched.
+    /// Finding #24: propagates cleanup failures and marks `self.removed = true`
+    /// only after the stage directory is confirmed removed (or replaced).
+    fn do_remove(&mut self) -> Result<(), BrowserError> {
+        if self.removed {
+            return Ok(());
+        }
+        // Drop any open file/dir stack entries first.
+        self.current = None;
+        self.current_rel = None;
+        self.current_hasher = None;
+        while self.stack.len() > 1 {
+            let _ = self.pop();
+        }
+        Self::remove_stage_handles(self.dfd.as_raw_fd(), self.sfd.as_raw_fd(), &self.stage_name)?;
         self.removed = true;
         Ok(())
     }
@@ -1278,7 +1979,8 @@ impl LocalSink {
 impl Drop for LocalSink {
     fn drop(&mut self) {
         // Last-resort cleanup on panic/unwind paths; run_copy always calls
-        // remove() explicitly on every normal exit path.
+        // remove() explicitly on every normal exit path (or sets `self.removed`
+        // via `disconnect_preserve_stage` when preserving a resumable stage).
         if !self.removed {
             let _ = self.do_remove();
         }
@@ -1298,18 +2000,36 @@ impl CopySink for LocalSink {
             ));
         }
         let (pfd, name) = self.align(rel)?;
-        if unsafe { libc::mkdirat(pfd, name.as_ptr(), 0o700) } != 0 {
-            let e = std::io::Error::last_os_error();
-            return Err(map_io(e, &format!("Couldn't write {rel}")));
-        }
-        let fd = open_dir_at(pfd, &name)
-            .map_err(|e| map_io(e, rel))?
-            .ok_or_else(|| {
-                BrowserError::new(
-                    ErrorKind::Other,
-                    format!("{rel} changed while it was being written"),
-                )
-            })?;
+        let resumable = self.resumable;
+        let rel_owned = rel.to_string();
+        let fd = run_blocking(move || {
+            if unsafe { libc::mkdirat(pfd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if !(resumable && e.raw_os_error() == Some(libc::EEXIST)) {
+                    return Err(map_io(e, &format!("Couldn't write {rel_owned}")));
+                }
+            }
+            let fd = open_dir_at(pfd.as_raw_fd(), &name)
+                .map_err(|e| map_io(e, &rel_owned))?
+                .ok_or_else(|| {
+                    BrowserError::new(
+                        ErrorKind::Other,
+                        format!("{rel_owned} changed while it was being written"),
+                    )
+                })?;
+            if resumable {
+                let fst = fstat_fd(fd.as_raw_fd()).map_err(|e| map_io(e, &rel_owned))?;
+                let euid = unsafe { libc::geteuid() };
+                if fst.st_uid != euid {
+                    return Err(BrowserError::new(
+                        ErrorKind::Other,
+                        format!("{rel_owned} changed while it was being written"),
+                    ));
+                }
+            }
+            Ok(Arc::new(fd))
+        })
+        .await?;
         self.stack.push(StackEntry {
             rel: rel.to_string(),
             fd: Some(fd),
@@ -1320,63 +2040,276 @@ impl CopySink for LocalSink {
     }
 
     async fn dir_end(&mut self) -> Result<(), BrowserError> {
-        self.pop()
+        if self.stack.len() <= 1 {
+            return Ok(());
+        }
+        let entry = self.stack.pop().expect("len > 1");
+        if let Some(fd) = entry.fd {
+            let mode = entry.mode;
+            let mtime = entry.mtime;
+            run_blocking(move || {
+                unsafe {
+                    libc::fchmod(fd.as_raw_fd(), ((mode & 0o777) | 0o700) as libc::mode_t);
+                }
+                set_times(fd.as_raw_fd(), mtime);
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     async fn file_begin(&mut self, rel: &str, _meta: &FileMeta) -> Result<(), BrowserError> {
         // `_meta` is the exec-agent's up-front size/mode/mtime channel; the
         // local sink applies source attrs at file_end through the held fd.
         let (pfd, name) = self.align(rel)?;
-        let fd = unsafe {
-            libc::openat(
-                pfd,
-                name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            let e = std::io::Error::last_os_error();
-            return Err(map_io(e, &format!("Couldn't write {rel}")));
+        let pfd_open = Arc::clone(&pfd);
+        let name_open = name.clone();
+        let rel_owned = rel.to_string();
+        let resumable = self.resumable;
+        let fd = run_blocking(move || {
+            let mut raw = unsafe {
+                libc::openat(
+                    pfd_open.as_raw_fd(),
+                    name_open.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if raw < 0 {
+                let e = std::io::Error::last_os_error();
+                if resumable && e.raw_os_error() == Some(libc::EEXIST) {
+                    let st = statat(pfd_open.as_raw_fd(), &name_open, false).map_err(|se| {
+                        map_io(se, &format!("Couldn't replace staged {rel_owned}"))
+                    })?;
+                    let euid = unsafe { libc::geteuid() };
+                    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != euid {
+                        return Err(BrowserError::new(
+                            ErrorKind::Other,
+                            format!("Can't replace staged {rel_owned}"),
+                        ));
+                    }
+                    if unsafe { libc::unlinkat(pfd_open.as_raw_fd(), name_open.as_ptr(), 0) } != 0 {
+                        return Err(map_io(
+                            std::io::Error::last_os_error(),
+                            &format!("Couldn't replace staged {rel_owned}"),
+                        ));
+                    }
+                    raw = unsafe {
+                        libc::openat(
+                            pfd_open.as_raw_fd(),
+                            name_open.as_ptr(),
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            0o600,
+                        )
+                    };
+                    if raw < 0 {
+                        return Err(map_io(
+                            std::io::Error::last_os_error(),
+                            &format!("Couldn't write {rel_owned}"),
+                        ));
+                    }
+                } else {
+                    return Err(map_io(e, &format!("Couldn't write {rel_owned}")));
+                }
+            }
+            // SAFETY: successful openat.
+            Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+        })
+        .await?;
+        self.current = Some(fd);
+        self.current_rel = Some((pfd, name, rel.to_string()));
+        self.current_hasher = Some(Sha256::new());
+        self.last_file_sha256 = None;
+        Ok(())
+    }
+
+    async fn file_resume_begin(
+        &mut self,
+        rel: &str,
+        meta: &FileMeta,
+        offset: u64,
+        prefix_sha256: &str,
+    ) -> Result<(), BrowserError> {
+        if offset > meta.size {
+            return Err(BrowserError::other(format!(
+                "resume offset {offset} exceeds file size {} for {rel}",
+                meta.size
+            )));
         }
-        // SAFETY: successful openat.
-        self.current = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+        let norm_prefix = validate_sha256_hex(prefix_sha256)?;
+        if offset == 0 {
+            if norm_prefix != EMPTY_SHA256_HEX {
+                return Err(BrowserError::other(format!(
+                    "resume prefix sha256 mismatch for {rel}"
+                ))
+                .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+            }
+            return self.file_begin(rel, meta).await;
+        }
+        let (pfd, name) = self.align(rel)?;
+        let pfd_open = Arc::clone(&pfd);
+        let name_open = name.clone();
+        let rel_owned = rel.to_string();
+        let (fd, hasher) = run_blocking(move || {
+            let raw = unsafe {
+                libc::openat(
+                    pfd_open.as_raw_fd(),
+                    name_open.as_ptr(),
+                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(BrowserError::other(format!(
+                    "resume prefix mismatch: missing staged {rel_owned}"
+                ))
+                .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+            }
+            let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+            let st = fstat_fd(owned.as_raw_fd())
+                .map_err(|e| map_io(e, &format!("stat staged {rel_owned}")))?;
+            let euid = unsafe { libc::geteuid() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != euid {
+                return Err(BrowserError::other(format!(
+                    "resume prefix mismatch: staged {rel_owned} failed identity check"
+                ))
+                .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+            }
+            let staged_len = st.st_size.max(0) as u64;
+            if staged_len < offset {
+                return Err(BrowserError::other(format!(
+                    "resume prefix mismatch: staged {rel_owned} shorter than offset ({staged_len} < {offset})"
+                ))
+                .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+            }
+            let Some(hasher) = hash_prefix_fd(owned.as_raw_fd(), offset)
+                .map_err(|e| map_io(e, &format!("hashing staged prefix for {rel_owned}")))?
+            else {
+                return Err(BrowserError::other(format!(
+                    "resume prefix mismatch: unexpected EOF reading staged {rel_owned}"
+                ))
+                .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+            };
+            let got_prefix = sha256_hex_bytes(&hasher.clone().finalize());
+            if got_prefix != norm_prefix {
+                return Err(BrowserError::other(format!(
+                    "resume prefix sha256 mismatch for {rel_owned}"
+                ))
+                .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+            }
+            if staged_len > offset
+                && unsafe { libc::ftruncate(owned.as_raw_fd(), offset as libc::off_t) } != 0
+            {
+                return Err(map_io(
+                    std::io::Error::last_os_error(),
+                    &format!("truncating staged {rel_owned}"),
+                ));
+            }
+            let pos = unsafe { libc::lseek(owned.as_raw_fd(), offset as libc::off_t, libc::SEEK_SET) };
+            if pos < 0 || pos as u64 != offset {
+                return Err(map_io(
+                    std::io::Error::last_os_error(),
+                    &format!("seeking staged {rel_owned}"),
+                ));
+            }
+            Ok((owned, hasher))
+        })
+        .await?;
+        self.current = Some(fd);
+        self.current_rel = Some((pfd, name, rel.to_string()));
+        self.current_hasher = Some(hasher);
+        self.last_file_sha256 = None;
         Ok(())
     }
 
     async fn file_chunk(&mut self, data: &[u8]) -> Result<(), BrowserError> {
         let fd = self
             .current
-            .as_ref()
-            .ok_or_else(|| BrowserError::new(ErrorKind::Other, "no file open"))?
-            .as_raw_fd();
-        let mut off = 0usize;
-        while off < data.len() {
-            let n = unsafe { libc::write(fd, data[off..].as_ptr().cast(), data.len() - off) };
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                return Err(map_io(e, "writing staged file"));
-            }
-            off += n as usize;
+            .take()
+            .ok_or_else(|| BrowserError::new(ErrorKind::Other, "no file open"))?;
+        if let Some(ref mut hasher) = self.current_hasher {
+            hasher.update(data);
         }
-        Ok(())
+        let chunk = data.to_vec();
+        let (fd, res) = tokio::task::spawn_blocking(move || {
+            let r =
+                write_all_fd(fd.as_raw_fd(), &chunk).map_err(|e| map_io(e, "writing staged file"));
+            (fd, r)
+        })
+        .await
+        .map_err(|e| BrowserError::other(format!("local write worker failed: {e}")))?;
+        self.current = Some(fd);
+        res
     }
 
     async fn file_end(&mut self, mode: u32, mtime: i64) -> Result<(), BrowserError> {
+        self.file_end_verified(mode, mtime, None).await
+    }
+
+    async fn file_end_verified(
+        &mut self,
+        mode: u32,
+        mtime: i64,
+        expected_sha256: Option<&str>,
+    ) -> Result<(), BrowserError> {
         let fd = self
             .current
             .take()
             .ok_or_else(|| BrowserError::new(ErrorKind::Other, "no file open"))?;
-        // Source mode/date through the held fd, then closed (plugin F path).
-        // FILES are masked 0o777 (plugin bin/tailfiles:924): setuid/setgid/
-        // sticky bits must never propagate onto a copied file (W1).
-        unsafe {
-            libc::fchmod(fd.as_raw_fd(), (mode & 0o777) as libc::mode_t);
+        let current_rel = self.current_rel.take();
+        let actual_sha = self
+            .current_hasher
+            .take()
+            .map(|h| sha256_hex_bytes(&h.finalize()));
+        self.last_file_sha256 = actual_sha.clone();
+
+        // Verify end-to-end SHA-256 digest BEFORE fsync + close + placement!
+        if let (Some(expected), Some(actual)) = (expected_sha256, actual_sha.as_deref()) {
+            let norm = validate_sha256_hex(expected)?;
+            if actual != norm {
+                let rel_label = current_rel
+                    .as_ref()
+                    .map(|(_, _, r)| r.clone())
+                    .unwrap_or_else(|| "staged file".to_string());
+                let _ = run_blocking(move || {
+                    drop(fd);
+                    if let Some((pfd, name, _)) = current_rel {
+                        unsafe {
+                            libc::unlinkat(pfd.as_raw_fd(), name.as_ptr(), 0);
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+                return Err(BrowserError::other(format!(
+                    "SHA-256 checksum mismatch for {rel_label}: expected {norm}, got {actual}"
+                ))
+                .with_agent_rc(AGENT_RC_CHECKSUM_MISMATCH));
+            }
         }
-        set_times(fd.as_raw_fd(), mtime);
+
+        let sync_close = Arc::clone(&self.sync_close);
+        run_blocking(move || finalize_fd_sync_close(fd, mode, mtime, sync_close.as_ref())).await
+    }
+
+    async fn file_verify_sha256(&mut self, sha256_hex: &str) -> Result<(), BrowserError> {
+        let norm = validate_sha256_hex(sha256_hex)?;
+        if let Some(ref actual) = self.last_file_sha256 {
+            if actual != &norm {
+                return Err(BrowserError::other(format!(
+                    "SHA-256 checksum mismatch: expected {norm}, got {actual}"
+                ))
+                .with_agent_rc(AGENT_RC_CHECKSUM_MISMATCH));
+            }
+        }
         Ok(())
     }
 
@@ -1389,15 +2322,56 @@ impl CopySink for LocalSink {
         let Ok(t) = CString::new(target) else {
             return Ok(false);
         };
-        if unsafe { libc::symlinkat(t.as_ptr(), pfd, name.as_ptr()) } != 0 {
-            let e = std::io::Error::last_os_error();
-            return Err(map_io(e, &format!("Couldn't write link {rel}")));
-        }
-        Ok(true)
+        let resumable = self.resumable;
+        let rel_owned = rel.to_string();
+        run_blocking(move || {
+            if unsafe { libc::symlinkat(t.as_ptr(), pfd.as_raw_fd(), name.as_ptr()) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if resumable && e.raw_os_error() == Some(libc::EEXIST) {
+                    let st = statat(pfd.as_raw_fd(), &name, false)
+                        .map_err(|se| map_io(se, &format!("Couldn't replace link {rel_owned}")))?;
+                    let euid = unsafe { libc::geteuid() };
+                    if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK || st.st_uid != euid {
+                        return Err(BrowserError::new(
+                            ErrorKind::Other,
+                            format!("Can't replace staged link {rel_owned}"),
+                        ));
+                    }
+                    if unsafe { libc::unlinkat(pfd.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                        return Err(map_io(
+                            std::io::Error::last_os_error(),
+                            &format!("Couldn't replace link {rel_owned}"),
+                        ));
+                    }
+                    if unsafe { libc::symlinkat(t.as_ptr(), pfd.as_raw_fd(), name.as_ptr()) } != 0 {
+                        return Err(map_io(
+                            std::io::Error::last_os_error(),
+                            &format!("Couldn't write link {rel_owned}"),
+                        ));
+                    }
+                } else {
+                    return Err(map_io(e, &format!("Couldn't write link {rel_owned}")));
+                }
+            }
+            Ok(true)
+        })
+        .await
     }
 
     fn may_have_changed_destination(&self) -> bool {
         self.mutated
+    }
+
+    fn supports_end_to_end_hash(&self) -> bool {
+        true
+    }
+
+    fn supports_resume(&self) -> bool {
+        self.resumable
+    }
+
+    fn reopened_existing_stage(&self) -> bool {
+        self.reopened
     }
 
     async fn place_selective(
@@ -1411,24 +2385,83 @@ impl CopySink for LocalSink {
             return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
                 .with_destination_changed(self.mutated));
         }
-        let mut conflicts = Vec::new();
-        let mut errors = Vec::new();
-        self.place_in(
-            self.sfd.as_raw_fd(),
-            self.dfd.as_raw_fd(),
-            "",
-            replace,
-            replace_allow,
-            cancel,
-            &mut conflicts,
-            &mut errors,
-            0,
-        )?;
-        Ok((conflicts, errors))
+        // Close any open dir stack entries before placement.
+        while self.stack.len() > 1 {
+            self.dir_end().await?;
+        }
+        let sfd = Arc::clone(&self.sfd);
+        let dfd = Arc::clone(&self.dfd);
+        let renamer = Arc::clone(&self.renamer);
+        let allow_owned: Option<Vec<String>> = replace_allow.map(|s| s.to_vec());
+        let cancel_clone = cancel.clone();
+        let initial_mutated = self.mutated;
+        let (mutated, res) = tokio::task::spawn_blocking(move || {
+            let mut mutated = initial_mutated;
+            let mut conflicts = Vec::new();
+            let mut errors = Vec::new();
+            let r = Self::place_in_blocking(
+                renamer.as_ref(),
+                sfd.as_raw_fd(),
+                dfd.as_raw_fd(),
+                "",
+                replace,
+                allow_owned.as_deref(),
+                &cancel_clone,
+                &mut mutated,
+                &mut conflicts,
+                &mut errors,
+                0,
+            )
+            .map(|()| (conflicts, errors));
+            (mutated, r)
+        })
+        .await
+        .map_err(|e| BrowserError::other(format!("local placement worker failed: {e}")))?;
+        self.mutated = mutated;
+        res
+    }
+
+    async fn disconnect_preserve_stage(&mut self) -> Result<(), BrowserError> {
+        // Flush/fsync any partially written staged file so resume picks up
+        // cleanly from disk, then mark removed=true so Drop preserves stage.
+        self.current_rel = None;
+        self.current_hasher = None;
+        if let Some(fd) = self.current.take() {
+            let sync_close = Arc::clone(&self.sync_close);
+            let _ = run_blocking(move || {
+                let raw = fd.into_raw_fd();
+                let _ = sync_close.fsync(raw);
+                let _ = sync_close.close(raw);
+                Ok(())
+            })
+            .await;
+        }
+        while self.stack.len() > 1 {
+            let _ = self.dir_end().await;
+        }
+        self.removed = true;
+        Ok(())
     }
 
     async fn remove(&mut self) -> Result<(), BrowserError> {
-        self.do_remove()
+        if self.removed {
+            return Ok(());
+        }
+        self.current = None;
+        self.current_rel = None;
+        self.current_hasher = None;
+        while self.stack.len() > 1 {
+            let _ = self.dir_end().await;
+        }
+        let dfd = Arc::clone(&self.dfd);
+        let sfd = Arc::clone(&self.sfd);
+        let stage_name = self.stage_name.clone();
+        run_blocking(move || {
+            Self::remove_stage_handles(dfd.as_raw_fd(), sfd.as_raw_fd(), &stage_name)
+        })
+        .await?;
+        self.removed = true;
+        Ok(())
     }
 }
 
@@ -2316,5 +3349,383 @@ mod tests {
             "unexpected stage_id error: {err_stage:?}"
         );
         sink2.remove().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumable_local_sink_reuses_verified_stage_and_verifies_prefix_sha256() {
+        let root = TmpDir::new("resumable-local");
+        let dst = root.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let tag = crate::browser::transfer::new_stage_tag();
+        let txid = crate::browser::transfer::resumable_txid("job-local-resume", &tag);
+        let full_payload = b"hello-prefix-payload-and-tail-bytes!".to_vec();
+        let split = 12usize;
+        let prefix_sha = crate::browser::transfer::sha256_hex(&full_payload[..split]);
+        let full_sha = crate::browser::transfer::sha256_hex(&full_payload);
+
+        // Attempt 1: create resumable stage, write partial prefix, preserve stage on disconnect.
+        let mut sink1 = LocalSink::open_resumable(dst.to_str().unwrap(), &tag, &txid)
+            .expect("open_resumable fresh");
+        assert!(!sink1.reopened_existing_stage());
+        assert!(sink1.supports_resume());
+        let meta = FileMeta {
+            size: full_payload.len() as u64,
+            mode: 0o644,
+            mtime: 1_700_000_123,
+        };
+        sink1.file_begin("big.bin", &meta).await.unwrap();
+        sink1.file_chunk(&full_payload[..split]).await.unwrap();
+        sink1.disconnect_preserve_stage().await.unwrap();
+        drop(sink1);
+
+        let stage_dir = dst.join(stage_dir_name(&tag));
+        assert!(
+            stage_dir.is_dir(),
+            "stage must survive disconnect_preserve_stage"
+        );
+        assert!(stage_dir.join(TXID_MARKER_NAME).is_file());
+
+        // Wrong txid MUST be refused without deleting the stage.
+        let wrong_txid = crate::browser::transfer::resumable_txid("other-job", &tag);
+        assert!(
+            LocalSink::open_resumable(dst.to_str().unwrap(), &tag, &wrong_txid).is_err(),
+            "mismatched txid must be rejected"
+        );
+        assert!(stage_dir.is_dir(), "refused reopen must not delete stage");
+
+        // Reopen with matching txid -> prefix mismatch MUST return AGENT_RC_RESUME_MISMATCH.
+        let mut sink2 = LocalSink::open_resumable(dst.to_str().unwrap(), &tag, &txid)
+            .expect("reopen matching txid");
+        assert!(sink2.reopened_existing_stage());
+        let bad_prefix = "0".repeat(64);
+        let err_mismatch = sink2
+            .file_resume_begin("big.bin", &meta, split as u64, &bad_prefix)
+            .await
+            .expect_err("wrong prefix SHA-256 must fail");
+        assert_eq!(err_mismatch.agent_rc, Some(AGENT_RC_RESUME_MISMATCH));
+
+        // Now resume with exact matching prefix SHA-256, append remaining bytes, verify full SHA-256, place!
+        sink2
+            .file_resume_begin("big.bin", &meta, split as u64, &prefix_sha)
+            .await
+            .expect("matching prefix SHA-256 must resume");
+        sink2.file_chunk(&full_payload[split..]).await.unwrap();
+        sink2
+            .file_end_verified(meta.mode, meta.mtime, Some(&full_sha))
+            .await
+            .expect("end-to-end SHA-256 must verify");
+        let (conflicts, errors) = sink2
+            .place_selective(&["big.bin".into()], false, None, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(conflicts.is_empty() && errors.is_empty());
+        sink2.remove().await.unwrap();
+
+        assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), full_payload);
+        assert!(
+            !dst.join(TXID_MARKER_NAME).exists(),
+            ".tailfiles-txid must never be placed into destination"
+        );
+        assert!(stage_leftovers(&dst).is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_sink_end_to_end_sha256_corruption_rejected_and_unlinked() {
+        let root = TmpDir::new("sha256-corrupt");
+        let dst = root.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let tag = crate::browser::transfer::new_stage_tag();
+        let mut sink = LocalSink::open(dst.to_str().unwrap(), &tag).unwrap();
+        let meta = FileMeta {
+            size: 11,
+            mode: 0o644,
+            mtime: 1_700_000_000,
+        };
+        sink.file_begin("corrupt.bin", &meta).await.unwrap();
+        sink.file_chunk(b"good-bytes!").await.unwrap();
+        let wrong_sha = "f".repeat(64);
+        let err = sink
+            .file_end_verified(meta.mode, meta.mtime, Some(&wrong_sha))
+            .await
+            .expect_err("corrupted SHA-256 must be rejected before fsync/placement");
+        assert_eq!(err.agent_rc, Some(AGENT_RC_CHECKSUM_MISMATCH));
+        assert!(err.message.contains("SHA-256 checksum mismatch"));
+        assert!(
+            !dst.join(stage_dir_name(&tag)).join("corrupt.bin").exists(),
+            "corrupted staged file must be unlinked immediately"
+        );
+        sink.remove().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_sink_fsync_and_close_propagate_eio_and_enospc() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FaultSyncClose {
+            fsync_errno: Option<i32>,
+            close_errno: Option<i32>,
+            fsync_called: AtomicBool,
+            close_called: AtomicBool,
+        }
+        impl FileSyncClose for FaultSyncClose {
+            fn fsync(&self, fd: RawFd) -> std::io::Result<()> {
+                self.fsync_called.store(true, Ordering::SeqCst);
+                if let Some(code) = self.fsync_errno {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                RealSyncClose.fsync(fd)
+            }
+            fn close(&self, fd: RawFd) -> std::io::Result<()> {
+                self.close_called.store(true, Ordering::SeqCst);
+                let _ = RealSyncClose.close(fd);
+                if let Some(code) = self.close_errno {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                Ok(())
+            }
+        }
+
+        let root = TmpDir::new("fsync-close-err");
+        let dst = root.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+
+        // 1. fsync EIO propagates AND close is still called (no fd leak).
+        let fault1 = Arc::new(FaultSyncClose {
+            fsync_errno: Some(libc::EIO),
+            close_errno: None,
+            fsync_called: AtomicBool::new(false),
+            close_called: AtomicBool::new(false),
+        });
+        let mut sink1 = LocalSink::open_with_sync_close(
+            dst.to_str().unwrap(),
+            &crate::browser::transfer::new_stage_tag(),
+            fault1.clone(),
+        )
+        .unwrap();
+        let meta = FileMeta {
+            size: 4,
+            mode: 0o644,
+            mtime: 0,
+        };
+        sink1.file_begin("a.bin", &meta).await.unwrap();
+        sink1.file_chunk(b"test").await.unwrap();
+        let err1 = sink1
+            .file_end(0o644, 0)
+            .await
+            .expect_err("fsync EIO must propagate");
+        assert!(err1.message.contains("fsyncing"), "{err1:?}");
+        assert!(fault1.fsync_called.load(Ordering::SeqCst));
+        assert!(fault1.close_called.load(Ordering::SeqCst));
+        sink1.remove().await.unwrap();
+
+        // 2. close ENOSPC propagates instead of being silently dropped!
+        let fault2 = Arc::new(FaultSyncClose {
+            fsync_errno: None,
+            close_errno: Some(libc::ENOSPC),
+            fsync_called: AtomicBool::new(false),
+            close_called: AtomicBool::new(false),
+        });
+        let mut sink2 = LocalSink::open_with_sync_close(
+            dst.to_str().unwrap(),
+            &crate::browser::transfer::new_stage_tag(),
+            fault2.clone(),
+        )
+        .unwrap();
+        sink2.file_begin("b.bin", &meta).await.unwrap();
+        sink2.file_chunk(b"test").await.unwrap();
+        let err2 = sink2
+            .file_end(0o644, 0)
+            .await
+            .expect_err("close ENOSPC must propagate");
+        assert!(err2.message.contains("closing"), "{err2:?}");
+        assert!(fault2.fsync_called.load(Ordering::SeqCst));
+        assert!(fault2.close_called.load(Ordering::SeqCst));
+        sink2.remove().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_torn_read_size_and_mtime_drift_rejected() {
+        struct MutatingSink {
+            mutate_path: PathBuf,
+            change_size: bool,
+            mutated: bool,
+        }
+        #[async_trait]
+        impl CopySink for MutatingSink {
+            async fn dir_begin(&mut self, _: &str, _: u32, _: i64) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn dir_end(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn file_begin(&mut self, _: &str, _: &FileMeta) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn file_chunk(&mut self, _data: &[u8]) -> Result<(), BrowserError> {
+                if !self.mutated {
+                    self.mutated = true;
+                    if self.change_size {
+                        use std::io::Write as _;
+                        let mut f = std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(&self.mutate_path)
+                            .unwrap();
+                        f.write_all(b"EXTRA").unwrap();
+                    } else {
+                        set_mtime(&self.mutate_path, 1_700_999_999);
+                    }
+                }
+                Ok(())
+            }
+            async fn file_end(&mut self, _: u32, _: i64) -> Result<(), BrowserError> {
+                panic!("file_end must never run after torn-read detection")
+            }
+            async fn symlink(&mut self, _: &str, _: &str) -> Result<bool, BrowserError> {
+                Ok(true)
+            }
+            async fn place_selective(
+                &mut self,
+                _: &[String],
+                _: bool,
+                _: Option<&[String]>,
+                _: &CancellationToken,
+            ) -> Result<(Vec<String>, Vec<(String, String)>), BrowserError> {
+                Ok((vec![], vec![]))
+            }
+            async fn remove(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+        }
+
+        let root = TmpDir::new("torn-read");
+        let src_file = root.path().join("growing.bin");
+        std::fs::write(&src_file, b"initial-content").unwrap();
+        set_mtime(&src_file, 1_700_000_000);
+
+        // 1. Growing file during stream -> rejected!
+        let mut sink_grow = MutatingSink {
+            mutate_path: src_file.clone(),
+            change_size: true,
+            mutated: false,
+        };
+        let mut prog = ProgressReporter::new(15, Arc::new(|_, _, _| {}));
+        let err_grow = stream_names(
+            root.path().to_str().unwrap(),
+            &["growing.bin".into()],
+            &mut sink_grow,
+            &mut prog,
+            &CancellationToken::new(),
+            &[],
+        )
+        .await
+        .expect_err("growing file must trigger torn-read rejection");
+        assert!(
+            err_grow
+                .message
+                .contains("Source file modified during transfer"),
+            "unexpected error: {err_grow:?}"
+        );
+
+        // 2. Same-size mtime drift during stream -> rejected!
+        std::fs::write(&src_file, b"initial-content").unwrap();
+        set_mtime(&src_file, 1_700_000_000);
+        let mut sink_mtime = MutatingSink {
+            mutate_path: src_file.clone(),
+            change_size: false,
+            mutated: false,
+        };
+        let mut prog2 = ProgressReporter::new(15, Arc::new(|_, _, _| {}));
+        let err_mtime = stream_names(
+            root.path().to_str().unwrap(),
+            &["growing.bin".into()],
+            &mut sink_mtime,
+            &mut prog2,
+            &CancellationToken::new(),
+            &[],
+        )
+        .await
+        .expect_err("mtime drift must trigger torn-read rejection");
+        assert!(
+            err_mtime
+                .message
+                .contains("Source file modified during transfer"),
+            "unexpected error: {err_mtime:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_per_file_fault_isolation_copies_readable_files_and_records_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TmpDir::new("fault-isolate-local");
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("good.txt"), b"healthy-data").unwrap();
+        let denied_path = src.join("secret.txt");
+        std::fs::write(&denied_path, b"unreadable").unwrap();
+        std::fs::set_permissions(&denied_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let mut names = vec!["good.txt".to_string(), "missing.txt".to_string()];
+        if !is_root {
+            names.push("secret.txt".to_string());
+        }
+
+        let req = crate::browser::CopyRequest {
+            src_target: "local".into(),
+            src_user: None,
+            src_dir: src.to_str().unwrap().into(),
+            dst_target: "local".into(),
+            dst_user: None,
+            dst_dir: dst.to_str().unwrap().into(),
+            names,
+            replace: false,
+            replace_names: None,
+        };
+        let cfg = crate::browser::transfer::CopyResumeConfig {
+            job_id: "job-isolate-1".into(),
+            stage_tag: None,
+            state_db: None,
+            isolate_file_errors: true,
+        };
+        let outcome = crate::browser::transfer::run_copy_resumable(
+            &req,
+            &crate::browser::transfer::Side::Local,
+            &crate::browser::transfer::Side::Local,
+            CancellationToken::new(),
+            Arc::new(|_, _, _| {}),
+            Some(cfg),
+        )
+        .await
+        .expect("batch must succeed with isolated failures");
+
+        // Restore permissions so TmpDir cleanup removes secret.txt cleanly.
+        let _ = std::fs::set_permissions(&denied_path, std::fs::Permissions::from_mode(0o644));
+
+        assert_eq!(
+            std::fs::read(dst.join("good.txt")).unwrap(),
+            b"healthy-data"
+        );
+        assert_eq!(outcome.verified.as_deref(), Some("end_to_end"));
+        assert!(
+            outcome
+                .failed_items
+                .iter()
+                .any(|f| f.rel_path == "missing.txt" && f.kind == ErrorKind::Notfound),
+            "missing.txt must be isolated: {:?}",
+            outcome.failed_items
+        );
+        if !is_root {
+            assert!(
+                outcome
+                    .failed_items
+                    .iter()
+                    .any(|f| f.rel_path == "secret.txt" && f.kind == ErrorKind::Denied),
+                "secret.txt must be isolated: {:?}",
+                outcome.failed_items
+            );
+        }
     }
 }

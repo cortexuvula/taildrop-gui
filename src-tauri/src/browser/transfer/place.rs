@@ -122,6 +122,30 @@ pub fn remote_tier(has_hardlink_ext: bool) -> RemoteTier {
     }
 }
 
+/// Pre-flight & placement guard: true when an SFTP-only destination (no Perl
+/// agent) lacks `hardlink@openssh.com` AND at least one non-replace-consented
+/// top-level selection contains a regular file. Checked BOTH pre-flight (before
+/// uploading byte 1) and as defense-in-depth at placement.
+pub fn remote_keep_requires_hardlink<F>(
+    has_hardlink_ext: bool,
+    replace: bool,
+    replace_allow: Option<&[String]>,
+    top_names: &[String],
+    top_has_file: F,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    if remote_tier(has_hardlink_ext) == RemoteTier::HardlinkNoReplace {
+        return false;
+    }
+    top_names.iter().any(|name| {
+        let item_replace =
+            replace && replace_allow.is_none_or(|allow| allow.iter().any(|a| a == name));
+        !item_replace && top_has_file(name)
+    })
+}
+
 /// Map a raw errno from renameat2/renameatx_np into the outcome taxonomy.
 /// `can_not_be_atomic` port: EINVAL, ENOSYS, EOPNOTSUPP.
 #[cfg(unix)]
@@ -274,6 +298,50 @@ mod tests {
     fn tier_selection() {
         assert_eq!(remote_tier(true), RemoteTier::HardlinkNoReplace);
         assert_eq!(remote_tier(false), RemoteTier::CheckThenRename);
+    }
+
+    #[test]
+    fn remote_keep_requires_hardlink_matrix() {
+        let names = vec!["a.txt".to_string(), "dir_only".to_string()];
+        let has_file = |n: &str| n == "a.txt";
+        // Hardlink present -> never blocked.
+        assert!(!remote_keep_requires_hardlink(
+            true, false, None, &names, has_file
+        ));
+        // Missing hardlink + keep mode + regular file -> blocked pre-flight!
+        assert!(remote_keep_requires_hardlink(
+            false, false, None, &names, has_file
+        ));
+        // Missing hardlink + keep mode + dir-only -> allowed (dirs use exclusive mkdir).
+        assert!(!remote_keep_requires_hardlink(
+            false,
+            false,
+            None,
+            &["dir_only".to_string()],
+            has_file
+        ));
+        // Missing hardlink + replace mode -> allowed.
+        assert!(!remote_keep_requires_hardlink(
+            false, true, None, &names, has_file
+        ));
+        // Missing hardlink + selective replace allowlist excluding `a.txt` -> blocked!
+        let allow_only_dir = vec!["dir_only".to_string()];
+        assert!(remote_keep_requires_hardlink(
+            false,
+            true,
+            Some(&allow_only_dir),
+            &names,
+            has_file
+        ));
+        // Missing hardlink + selective replace allowlist including `a.txt` -> allowed.
+        let allow_file = vec!["a.txt".to_string()];
+        assert!(!remote_keep_requires_hardlink(
+            false,
+            true,
+            Some(&allow_file),
+            &names,
+            has_file
+        ));
     }
 
     #[cfg(unix)]
