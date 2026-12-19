@@ -60,7 +60,7 @@ pub const MAX_LINK_PROBES: usize = 200;
 /// (bin/tailfiles:221-236) plus `unsupported` for missing
 /// extensions/capabilities (report §7.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "lowercase")]
 pub enum ErrorKind {
     Auth,
     Hostkey,
@@ -89,10 +89,10 @@ impl ErrorKind {
             ErrorKind::Exists => "exists",
             ErrorKind::Account => "account",
             ErrorKind::Unsupported => "unsupported",
-            ErrorKind::DiskFull => "disk_full",
+            ErrorKind::DiskFull => "diskfull",
             ErrorKind::Timeout => "timeout",
-            ErrorKind::SourceMutated => "source_mutated",
-            ErrorKind::ChecksumMismatch => "checksum_mismatch",
+            ErrorKind::SourceMutated => "sourcemutated",
+            ErrorKind::ChecksumMismatch => "checksummismatch",
             ErrorKind::Other => "other",
         }
     }
@@ -1024,14 +1024,14 @@ mod tests {
             (ErrorKind::Exists, "\"exists\""),
             (ErrorKind::Account, "\"account\""),
             (ErrorKind::Unsupported, "\"unsupported\""),
-            (ErrorKind::DiskFull, "\"disk_full\""),
+            (ErrorKind::DiskFull, "\"diskfull\""),
             (ErrorKind::Timeout, "\"timeout\""),
-            (ErrorKind::SourceMutated, "\"source_mutated\""),
-            (ErrorKind::ChecksumMismatch, "\"checksum_mismatch\""),
+            (ErrorKind::SourceMutated, "\"sourcemutated\""),
+            (ErrorKind::ChecksumMismatch, "\"checksummismatch\""),
             (ErrorKind::Other, "\"other\""),
         ] {
             let encoded = serde_json::to_string(&kind).unwrap();
-            assert_eq!(encoded, expected, "snake_case serde mismatch for {kind:?}");
+            assert_eq!(encoded, expected, "lowercase serde mismatch for {kind:?}");
             let decoded: ErrorKind = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, kind);
             assert_eq!(format!("\"{}\"", kind.as_str()), expected);

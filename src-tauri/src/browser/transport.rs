@@ -275,7 +275,10 @@ pub fn classify_message(msg: &str) -> crate::browser::ErrorKind {
         K::DiskFull
     } else if m.contains("checksum mismatch") || m.contains("hash mismatch") {
         K::ChecksumMismatch
-    } else if m.contains("source mutated") || m.contains("file changed while") {
+    } else if m.contains("source mutated")
+        || m.contains("source file modified")
+        || m.contains("file changed while")
+    {
         K::SourceMutated
     } else if m.contains("no such file") || m.contains("nosuchfile") || m.contains("not found") {
         K::Notfound

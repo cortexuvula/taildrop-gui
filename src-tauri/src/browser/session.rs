@@ -3188,10 +3188,14 @@ mod tests {
             assert!(BrowserError::new(kind, msg).is_transient());
         }
 
-        // Disk full classification
+        // Disk full & torn-read classification
         assert_eq!(
             classify_message("write: No space left on device"),
             ErrorKind::DiskFull
+        );
+        assert_eq!(
+            classify_message("source file modified during transfer"),
+            ErrorKind::SourceMutated
         );
         assert_eq!(
             sftp_err(
