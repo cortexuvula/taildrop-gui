@@ -339,7 +339,7 @@ const UPSTREAM_AGENT_SHA256: &str =
     "cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133";
 /// Pin of the ACTIVE successor bytes (owner-approved busy-file replacement
 /// divergence + Agent Protocol v2; see agents/THIRD_PARTY.md for the reviewed delta).
-const AGENT_CS_SHA256: &str = "ae0900083ce3e3fa0295240a5163ad52d5b62f46fe2b169ef5761adff95c3acf";
+const AGENT_CS_SHA256: &str = "36eae89f5aab8a1988401b088f41098a8a2c943ebad02f2b3f3c5e914758915d";
 
 #[test]
 fn vendored_csharp_upstream_reference_is_immutable() {
@@ -2063,6 +2063,8 @@ fn v2_csharp_source_is_strict_csharp5_and_contains_v2_handlers() {
         "FlushFileBuffers(",
         "SetFilePointerEx(",
         "SetEndOfFile(",
+        "bool skippedFile = false;",
+        "resumable mode must be enabled in recv header",
     ] {
         assert!(AGENT_CS.contains(marker), "missing C# v2 marker: {marker}");
     }

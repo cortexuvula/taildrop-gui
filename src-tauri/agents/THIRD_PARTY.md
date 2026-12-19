@@ -59,10 +59,10 @@ Two payloads now exist:
 | File | Role | Bytes | SHA-256 |
 |---|---|---|---|
 | `agent.upstream-c95f1b7.cs` | Immutable upstream reference; never uploaded, compiled only inside the native Windows test fixture as the RED witness | 35158 | `cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133` |
-| `agent.cs` | ACTIVE payload (uploaded, installed, executed) — reviewed successor | 72727 | `ae0900083ce3e3fa0295240a5163ad52d5b62f46fe2b169ef5761adff95c3acf` |
+| `agent.cs` | ACTIVE payload (uploaded, installed, executed) — reviewed successor | 73372 | `36eae89f5aab8a1988401b088f41098a8a2c943ebad02f2b3f3c5e914758915d` |
 
 The active executable name uses the successor hash's first 16 hex
-characters: `agent-ae0900083ce3e3fa.exe`. The Rust vendoring tests pin both
+characters: `agent-36eae89f5aab8a19.exe`. The Rust vendoring tests pin both
 files (upstream immutability + active hash/divergence), and `win_agent.rs`
 pins `SOURCE_HASH` to the active payload's first 16 hex characters. A host
 that already installed the upstream-named `agent-cfa1c1af6b161718.exe` keeps

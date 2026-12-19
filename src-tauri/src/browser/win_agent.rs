@@ -22,7 +22,7 @@ pub const AGENT_CS: &str = include_str!("../../agents/agent.cs");
 /// Pin of the ACTIVE successor payload (reviewed vendor divergence; the
 /// upstream c95f1b7 bytes are preserved and pinned separately in
 /// agents/agent.upstream-c95f1b7.cs). See agents/THIRD_PARTY.md.
-pub const SOURCE_HASH: &str = "ae0900083ce3e3fa";
+pub const SOURCE_HASH: &str = "36eae89f5aab8a19";
 /// Maximum Unix timestamp (seconds) representable in signed Win32 FILETIME
 /// (`mtime * 10_000_000 + 116_444_736_000_000_000 <= i64::MAX`, also ≤ 15 digits
 /// for `agent.cs:Number()`). Audit Bug #62.

@@ -1143,6 +1143,8 @@ namespace TailFiles
             Frame top = new Frame(); top.Rel = ""; top.H = D;
             stack.Add(top);
             PendingV2File pendingFile = null;
+            bool skippedFile = false;
+            string skippedRel = null;
             try
             {
                 while (true)
@@ -1154,6 +1156,14 @@ namespace TailFiles
                     {
                         string hex = Field().Trim();
                         if (!ValidSha256Hex(hex)) throw new Stop("bad checksum record", 2);
+                        if (skippedFile)
+                        {
+                            string sRel = skippedRel;
+                            skippedFile = false;
+                            skippedRel = null;
+                            if (v2Ack && sRel != null) EmitAck(sRel);
+                            continue;
+                        }
                         if (pendingFile == null || pendingFile.Verified) throw new Stop("unexpected checksum record", 2);
                         if (!string.Equals(hex, pendingFile.ShaHex, StringComparison.OrdinalIgnoreCase))
                         {
@@ -1171,6 +1181,8 @@ namespace TailFiles
                         CommitPendingV2(toCommit, replace, v2Ack);
                         continue;
                     }
+                    skippedFile = false;
+                    skippedRel = null;
                     if (pendingFile != null)
                     {
                         PendingV2File toCommit = pendingFile;
@@ -1182,6 +1194,7 @@ namespace TailFiles
                         string opt = Field().TrimEnd('\r', '\n');
                         bool rTmp = false;
                         ParseRecvOpts(opt, tag, ref v2, ref v2Ack, ref rTmp, ref txid);
+                        if (rTmp) throw new Stop("resumable mode must be enabled in recv header", 2);
                         continue;
                     }
                     if (t == 'Z') break;
@@ -1228,7 +1241,7 @@ namespace TailFiles
                     else if (t == 'F')
                     {
                         long mode = Number(), mt = Number(), size = Number();
-                        if (P.Skip) { Drain(size); continue; }
+                        if (P.Skip) { Drain(size); skippedFile = true; skippedRel = p; continue; }
                         IntPtr h;
                         bool temp = !P.New;
                         int st = Open(P.H, temp ? TempName() : name, GENERIC_WRITE | GENERIC_READ | DELETE, CREATE, NON_DIRECTORY_FILE, true, out h);
