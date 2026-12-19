@@ -1,6 +1,7 @@
 mod browser;
 mod debug_log;
 mod receipts;
+pub mod state_db;
 mod tailscale;
 
 use std::sync::{Arc, LazyLock, Mutex, RwLock};

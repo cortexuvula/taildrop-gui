@@ -40,6 +40,13 @@ rand = "0.9"
 # Local delete is Trash-only, never permanent (safety invariant 11).
 trash = "5"
 tauri-plugin-opener = "2"
+# Phase 1 & 2 reliability foundations: TCP keepalive/TCP_USER_TIMEOUT,
+# end-to-end cryptographic verification (SHA-256 / BLAKE3), and crash-safe
+# SQLite WAL state persistence.
+socket2 = "0.5"
+sha2 = "0.10"
+blake3 = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 # Handle-bound local sink: openat/renameat2/renameatx_np, O_NOFOLLOW, dev/ino.
@@ -56,10 +63,6 @@ bytes = "1"
 # M2b loopback harness: the vendored Perl agent runs as a LOCAL child
 # process (tokio::process) with the exact NUL-framed SSH-exec protocol.
 tokio = { version = "1", features = ["process"] }
-# Vendoring-integrity pins (sha256 of the vendored agent bodies: the
-# byte-identical Perl/POSIX payloads and the immutable C# upstream
-# reference, plus the sha256-pinned reviewed C# successor).
-sha2 = "0.10"
 
 [profile.release]
 lto = "thin"
