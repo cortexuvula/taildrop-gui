@@ -118,6 +118,29 @@ pub fn resumable_txid(job_id: &str, stage_tag: &str) -> String {
     }
 }
 
+tokio::task_local! {
+    /// Task-local pause flag scoped by `commands.rs` around `run_copy_resumable`.
+    /// When set to `true`, cancelling the job's `CancellationToken` preserves
+    /// the resumable staging directory (instead of deleting it like an explicit
+    /// user Cancel) so a subsequent Resume picks up from the saved checkpoints.
+    pub(crate) static PAUSE_PRESERVE_STAGE: Arc<std::sync::atomic::AtomicBool>;
+}
+
+pub(crate) fn is_pause_preserving_stage() -> bool {
+    PAUSE_PRESERVE_STAGE
+        .try_with(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        .unwrap_or(false)
+}
+
+/// Normalize an agent checksum-mismatch error (typed exit code 11) to
+/// `ErrorKind::ChecksumMismatch` when the transport returned `ErrorKind::Other`.
+fn normalize_agent_checksum_err(mut err: BrowserError) -> BrowserError {
+    if crate::browser::agent::is_checksum_mismatch(&err) && err.kind == ErrorKind::Other {
+        err.kind = ErrorKind::ChecksumMismatch;
+    }
+    err
+}
+
 /// True when an error is a permanent per-file error eligible for fault
 /// isolation (`Denied`, `Notfound`, `Unsupported`) and NOT a cancellation or
 /// transient disconnect (`Unreachable`).
@@ -172,13 +195,10 @@ pub fn check_preflight_limits(
             required_bytes
         };
         if avail < needed {
-            return Err(BrowserError::new(
-                ErrorKind::Other,
-                format!(
-                    "Not enough free space on destination {dst_label}: need {needed} bytes, \
-                     only {avail} bytes available"
-                ),
-            )
+            return Err(BrowserError::disk_full(format!(
+                "Not enough free space on destination {dst_label}: need {needed} bytes, \
+                 only {avail} bytes available"
+            ))
             .with_destination_changed(false));
         }
     }
@@ -421,10 +441,10 @@ pub struct FailedTransferItem {
 pub struct CopyOutcome {
     pub skipped: u32,
     /// Real bytes streamed (outcome surface for job snapshots).
-    #[allow(dead_code)]
     pub bytes: u64,
-    /// End-to-end integrity tier (`Some("end_to_end")` for `LocalSink` and
-    /// Agent v2; `Some("transport_only")` for plain SFTP).
+    /// End-to-end integrity tier (`Some("end_to_end")` for `LocalSink`,
+    /// Agent v2, and SFTP servers with `check-file` SHA-256;
+    /// `Some("transport_only")` for plain SFTP).
     pub verified: Option<String>,
     /// Bytes skipped/reused from verified resumable stage prefixes.
     pub resumed_bytes: u64,
@@ -671,6 +691,7 @@ impl CopySink for AgentSinkV2 {
         self.inner
             .place_selective(top_names, replace, replace_allow, cancel)
             .await
+            .map_err(normalize_agent_checksum_err)
     }
     async fn remove(&mut self) -> Result<(), BrowserError> {
         self.inner.remove().await
@@ -696,7 +717,10 @@ impl CopySink for AgentSinkV2 {
             .await
     }
     async fn file_verify_sha256(&mut self, sha256_hex: &str) -> Result<(), BrowserError> {
-        self.inner.file_verify_sha256(sha256_hex).await
+        self.inner
+            .file_verify_sha256(sha256_hex)
+            .await
+            .map_err(normalize_agent_checksum_err)
     }
     async fn disconnect_preserve_stage(&mut self) -> Result<(), BrowserError> {
         self.inner.disconnect_preserve_stage().await
@@ -753,6 +777,7 @@ impl CopySink for WinAgentSinkV2 {
         self.inner
             .place_selective(top_names, replace, replace_allow, cancel)
             .await
+            .map_err(normalize_agent_checksum_err)
     }
     async fn remove(&mut self) -> Result<(), BrowserError> {
         self.inner.remove().await
@@ -778,7 +803,10 @@ impl CopySink for WinAgentSinkV2 {
             .await
     }
     async fn file_verify_sha256(&mut self, sha256_hex: &str) -> Result<(), BrowserError> {
-        self.inner.file_verify_sha256(sha256_hex).await
+        self.inner
+            .file_verify_sha256(sha256_hex)
+            .await
+            .map_err(normalize_agent_checksum_err)
     }
     async fn disconnect_preserve_stage(&mut self) -> Result<(), BrowserError> {
         self.inner.disconnect_preserve_stage().await
@@ -1638,9 +1666,7 @@ async fn preflight_destination_resources(
                     .with_destination_changed(false)
             })?;
             if let Err(msg) = res {
-                return Err(
-                    BrowserError::new(ErrorKind::Other, msg).with_destination_changed(false)
-                );
+                return Err(BrowserError::disk_full(msg).with_destination_changed(false));
             }
             Ok(())
         }
@@ -1664,9 +1690,12 @@ async fn preflight_destination_resources(
                 }
             }
 
-            // 3. Best-effort remote agent free-space pre-flight when available.
+            // 3. Best-effort remote free-space pre-flight: query the exec agent
+            //    when available, falling back to SFTP `statvfs@openssh.com`
+            //    (`transport.statvfs_avail`) when agent free-space isn't available.
             if required_bytes > 0 {
-                let space_res = if *windows && use_win_v2 {
+                let mut avail_opt: Option<u64> = None;
+                let agent_res = if *windows && use_win_v2 {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
@@ -1690,29 +1719,51 @@ async fn preflight_destination_resources(
                     None
                 };
 
-                if let Some(res) = space_res {
+                if let Some(res) = agent_res {
                     match res {
-                        Ok(avail) => {
-                            check_preflight_limits(
-                                Some(avail),
-                                None,
-                                required_bytes,
-                                max_file_bytes,
-                                false,
-                                max_component_bytes,
-                                &req.dst_dir,
-                            )?;
-                        }
+                        Ok(avail) => avail_opt = Some(avail),
                         Err(e) if crate::browser::agent::is_perl_too_old(&e) => {
                             return Err(e.with_destination_changed(false));
                         }
                         Err(e) => {
                             log::debug!(
-                                "browser copy: remote free-space preflight skipped for {}: {e}",
+                                "browser copy: agent free-space preflight skipped for {}: {e}",
                                 req.dst_dir
                             );
                         }
                     }
+                }
+
+                if avail_opt.is_none() {
+                    let statvfs_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(cancelled_err().with_destination_changed(false));
+                        }
+                        res = transport.statvfs_avail(&req.dst_dir) => res,
+                    };
+                    match statvfs_res {
+                        Ok(Some(avail)) => avail_opt = Some(avail),
+                        Ok(None) => {}
+                        Err(e) => {
+                            log::debug!(
+                                "browser copy: remote statvfs preflight skipped for {}: {e}",
+                                req.dst_dir
+                            );
+                        }
+                    }
+                }
+
+                if let Some(avail) = avail_opt {
+                    check_preflight_limits(
+                        Some(avail),
+                        None,
+                        required_bytes,
+                        max_file_bytes,
+                        false,
+                        max_component_bytes,
+                        &req.dst_dir,
+                    )?;
                 }
             }
             Ok(())
@@ -2082,12 +2133,11 @@ async fn run_copy_single(
         }
     }
 
-    let is_explicit_cancel = cancel.is_cancelled() || result.as_ref().is_err_and(is_cancelled);
+    let is_paused = is_pause_preserving_stage();
+    let is_explicit_cancel =
+        !is_paused && (cancel.is_cancelled() || result.as_ref().is_err_and(is_cancelled));
     let preserve_for_resume = resumable_stage
-        && !is_explicit_cancel
-        && result
-            .as_ref()
-            .is_err_and(|e| e.kind == ErrorKind::Unreachable);
+        && (is_paused || (!is_explicit_cancel && result.as_ref().is_err_and(|e| e.is_transient())));
 
     if preserve_for_resume {
         if let Err(e) = sink.disconnect_preserve_stage().await {
@@ -2165,7 +2215,6 @@ async fn stream_place_aggregate(
     ctx: &mut TransferContext,
 ) -> Result<CopyOutcome, BrowserError> {
     let mut prog = ProgressReporter::new_with_batch(total, emit, batch);
-    let verification_tier = sink.verification_tier().to_string();
 
     // ---- 3. Stream in DFS order (walker drives the sink) ----
     let skipped = match src {
@@ -2305,6 +2354,7 @@ async fn stream_place_aggregate(
         .with_destination_changed(true));
     }
     ctx.mark_staged_items_committed();
+    let verification_tier = sink.verification_tier().to_string();
     Ok(CopyOutcome {
         skipped: skipped + prog_skipped_adjust(),
         bytes: prog.done_bytes(),

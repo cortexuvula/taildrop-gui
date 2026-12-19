@@ -112,6 +112,11 @@ export async function browserCopyResume(id: number | string): Promise<void> {
   await call<void>("browser_copy_resume", { id });
 }
 
+/** Wake stalled/retrying browser copy jobs immediately (e.g. after reconnect). */
+export async function browserResumeStalled(): Promise<number> {
+  return call<number>("browser_resume_stalled");
+}
+
 export async function browserMkdir(
   target: string,
   path: string,

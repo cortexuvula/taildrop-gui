@@ -26,7 +26,10 @@ use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::browser::agent::{is_resume_mismatch, validate_txid};
+use crate::browser::agent::{
+    is_resume_mismatch, validate_sha256_hex, validate_txid, AGENT_RC_CHECKSUM_MISMATCH,
+    AGENT_RC_RESUME_MISMATCH,
+};
 use crate::browser::guards;
 use crate::browser::listing::safe_remote_name;
 use crate::browser::transfer::place::{
@@ -36,10 +39,11 @@ use crate::browser::transfer::plan::{CopyPlan, PlanBuilder, PlanItem, PlanKind, 
 use crate::browser::transfer::{
     is_isolatable_file_error, join_remote, sha256_hex_bytes, stage_dir_name, CopySink,
     FailedTransferItem, FileMeta, ProgressReporter, TransferContext, CHECKPOINT_INTERVAL_BYTES,
-    CHUNK, RING_BUFFER_SLOTS, TXID_MARKER_NAME,
+    CHUNK, EMPTY_SHA256_HEX, RING_BUFFER_SLOTS, TXID_MARKER_NAME,
 };
 use crate::browser::transport::{RemoteNode, RemoteReader, SftpTransport};
 use crate::browser::{BrowserError, ErrorKind, MAX_DEPTH};
+use crate::state_db::{VERIFIED_END_TO_END, VERIFIED_TRANSPORT_ONLY};
 
 // ---------------------------------------------------------------------------
 // Source walk → CopyPlan
@@ -133,7 +137,22 @@ pub(crate) async fn build_plan_with_isolation(
 /// `SSH_FX_PERMISSION_DENIED`) must propagate as `Err` instead of turning
 /// a dropped connection into a silent skipped-item success.
 fn is_transport_failure(e: &BrowserError) -> bool {
-    e.kind == ErrorKind::Unreachable || e.sftp_status.is_none()
+    e.is_transient() || e.sftp_status.is_none()
+}
+
+/// True when the transport advertised an SFTP `check-file*` extension capable
+/// of remote SHA-256 verification (`RusshTransport::check_file_sha256`).
+fn transport_advertises_check_file_sha256(t: &dyn SftpTransport) -> bool {
+    let exts = t.extensions();
+    if let Some(algs) = exts.get("check-file") {
+        if algs.split(',').any(|a| {
+            let a = a.trim();
+            a.eq_ignore_ascii_case("sha256") || a.eq_ignore_ascii_case("sha-256")
+        }) {
+            return true;
+        }
+    }
+    exts.contains_key("check-file-name") || exts.contains_key("check-file-handle")
 }
 
 /// Boxed return: recursive async walk (E0733) + provably Send for the
@@ -419,10 +438,10 @@ async fn verify_remote_post_read(
         .as_ref()
         .is_some_and(|st| remote_stat_matches(st, item));
     if !ok {
-        return Err(BrowserError::new(
-            ErrorKind::Other,
-            format!("Source file modified during transfer: {}", item.rel),
-        ));
+        return Err(BrowserError::source_mutated(format!(
+            "Source file modified during transfer: {}",
+            item.rel
+        )));
     }
     Ok(())
 }
@@ -507,10 +526,10 @@ pub(crate) async fn stream_plan_with_ctx(
                     }
                 };
                 if !remote_stat_matches(&st, item) {
-                    return Err(BrowserError::new(
-                        ErrorKind::Other,
-                        format!("{} changed while it was being copied", item.rel),
-                    ));
+                    return Err(BrowserError::source_mutated(format!(
+                        "{} changed while it was being copied",
+                        item.rel
+                    )));
                 }
 
                 let meta = FileMeta {
@@ -551,100 +570,173 @@ pub(crate) async fn stream_plan_with_ctx(
                     }
                 }
 
-                let reader_res = t.open_read(&path).await;
-                let mut reader = match reader_res {
-                    Ok(r) => r,
-                    Err(err)
-                        if ctx.isolate_file_errors && is_isolatable_file_error(&err, cancel) =>
-                    {
-                        ctx.record_isolated_failure(&item.rel, "file", item.size, item.mtime, &err);
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                if let Some(fst) = reader.stat().await? {
-                    if !remote_stat_matches(&fst, item) {
-                        let _ = reader.close().await;
-                        return Err(BrowserError::new(
-                            ErrorKind::Other,
-                            format!("{} changed while it was being copied", item.rel),
-                        ));
+                // Zero-redownload offset resume path: when a partial checkpoint
+                // exists AND the remote source supports server-side SHA-256
+                // (`check_file_sha256`) + `open_read_at`, skip reading `[0..ckpt_off)`
+                // over the wire and verify the complete file against `remote_full_sha`.
+                let mut resume_offset = 0u64;
+                let mut seeded_hasher = Sha256::new();
+                let mut expected_full_sha_override: Option<String> = None;
+                let mut can_checkpoint_prefix = true;
+                let mut reader_opt: Option<Box<dyn RemoteReader>> = None;
+
+                if let Some((ckpt_off, ref ckpt_prefix)) = resume_ckpt {
+                    if ckpt_off > 0 && ckpt_off < item.size {
+                        if let Ok(Some(remote_full_sha)) = t.check_file_sha256(&path).await {
+                            match t.open_read_at(&path, ckpt_off).await {
+                                Ok(r) => {
+                                    if let Some(fst) = r.stat().await? {
+                                        if !remote_stat_matches(&fst, item) {
+                                            let _ = r.close().await;
+                                            return Err(BrowserError::source_mutated(format!(
+                                                "{} changed while it was being copied",
+                                                item.rel
+                                            )));
+                                        }
+                                    }
+                                    match sink
+                                        .file_resume_begin(&item.rel, &meta, ckpt_off, ckpt_prefix)
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            resume_offset = ckpt_off;
+                                            expected_full_sha_override = Some(remote_full_sha);
+                                            can_checkpoint_prefix = false;
+                                            ctx.resumed_bytes =
+                                                ctx.resumed_bytes.saturating_add(ckpt_off);
+                                            prog.add(ckpt_off, &item.rel);
+                                            reader_opt = Some(r);
+                                        }
+                                        Err(err) => {
+                                            let _ = r.close().await;
+                                            if is_resume_mismatch(&err) {
+                                                ctx.clear_item_checkpoint(
+                                                    &item.rel, item.size, item.mtime,
+                                                );
+                                            }
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                                Err(e) if e.kind == ErrorKind::Unsupported => {}
+                                Err(err)
+                                    if ctx.isolate_file_errors
+                                        && is_isolatable_file_error(&err, cancel) =>
+                                {
+                                    ctx.record_isolated_failure(
+                                        &item.rel, "file", item.size, item.mtime, &err,
+                                    );
+                                    continue;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
                     }
                 }
 
-                // Partial-file resume (`0 < offset < item.size`) when supported.
-                let mut resume_offset = 0u64;
-                let mut seeded_hasher = Sha256::new();
-                if let Some((ckpt_off, ckpt_prefix)) = resume_ckpt {
-                    if ckpt_off > 0 && ckpt_off < item.size {
-                        let mut skip_left = ckpt_off;
-                        let mut buf = vec![0u8; CHUNK];
-                        let mut prefix_hasher = Sha256::new();
-                        let mut prefix_read_err: Option<BrowserError> = None;
-                        while skip_left > 0 {
-                            if cancel.is_cancelled() {
-                                prefix_read_err =
-                                    Some(BrowserError::new(ErrorKind::Other, "Cancelled"));
-                                break;
-                            }
-                            let want = std::cmp::min(buf.len() as u64, skip_left) as usize;
-                            match reader.read(&mut buf[..want]).await {
-                                Ok(0) => {
-                                    prefix_read_err = Some(BrowserError::new(
-                                        ErrorKind::Other,
-                                        format!(
-                                            "{} got shorter while it was being copied",
-                                            item.rel
-                                        ),
-                                    ));
-                                    break;
-                                }
-                                Ok(n) => {
-                                    prefix_hasher.update(&buf[..n]);
-                                    skip_left -= n as u64;
-                                }
-                                Err(e) => {
-                                    prefix_read_err = Some(e);
-                                    break;
-                                }
-                            }
+                let reader = if let Some(r) = reader_opt {
+                    r
+                } else {
+                    let reader_res = t.open_read(&path).await;
+                    let mut reader = match reader_res {
+                        Ok(r) => r,
+                        Err(err)
+                            if ctx.isolate_file_errors
+                                && is_isolatable_file_error(&err, cancel) =>
+                        {
+                            ctx.record_isolated_failure(
+                                &item.rel, "file", item.size, item.mtime, &err,
+                            );
+                            continue;
                         }
-                        if let Some(err) = prefix_read_err {
+                        Err(err) => return Err(err),
+                    };
+                    if let Some(fst) = reader.stat().await? {
+                        if !remote_stat_matches(&fst, item) {
                             let _ = reader.close().await;
-                            return Err(err);
+                            return Err(BrowserError::source_mutated(format!(
+                                "{} changed while it was being copied",
+                                item.rel
+                            )));
                         }
-                        let src_prefix = sha256_hex_bytes(&prefix_hasher.clone().finalize());
-                        if src_prefix.eq_ignore_ascii_case(&ckpt_prefix) {
-                            match sink
-                                .file_resume_begin(&item.rel, &meta, ckpt_off, &ckpt_prefix)
-                                .await
-                            {
-                                Ok(()) => {
-                                    seeded_hasher = prefix_hasher;
-                                    resume_offset = ckpt_off;
-                                    ctx.resumed_bytes = ctx.resumed_bytes.saturating_add(ckpt_off);
-                                    prog.add(ckpt_off, &item.rel);
+                    }
+
+                    // Partial-file resume (`0 < offset < item.size`) when server-side
+                    // SHA-256 / offset read isn't available: hash `[0..ckpt_off)` from
+                    // source so `seeded_hasher` stays valid for E2E verification.
+                    if let Some((ckpt_off, ckpt_prefix)) = resume_ckpt {
+                        if ckpt_off > 0 && ckpt_off < item.size {
+                            let mut skip_left = ckpt_off;
+                            let mut buf = vec![0u8; CHUNK];
+                            let mut prefix_hasher = Sha256::new();
+                            let mut prefix_read_err: Option<BrowserError> = None;
+                            while skip_left > 0 {
+                                if cancel.is_cancelled() {
+                                    prefix_read_err =
+                                        Some(BrowserError::new(ErrorKind::Other, "Cancelled"));
+                                    break;
                                 }
-                                Err(err) => {
-                                    let _ = reader.close().await;
-                                    if is_resume_mismatch(&err) {
-                                        ctx.clear_item_checkpoint(&item.rel, item.size, item.mtime);
+                                let want = std::cmp::min(buf.len() as u64, skip_left) as usize;
+                                match reader.read(&mut buf[..want]).await {
+                                    Ok(0) => {
+                                        prefix_read_err =
+                                            Some(BrowserError::source_mutated(format!(
+                                                "{} got shorter while it was being copied",
+                                                item.rel
+                                            )));
+                                        break;
                                     }
-                                    return Err(err);
+                                    Ok(n) => {
+                                        prefix_hasher.update(&buf[..n]);
+                                        skip_left -= n as u64;
+                                    }
+                                    Err(e) => {
+                                        prefix_read_err = Some(e);
+                                        break;
+                                    }
                                 }
+                            }
+                            if let Some(err) = prefix_read_err {
+                                let _ = reader.close().await;
+                                return Err(err);
+                            }
+                            let src_prefix = sha256_hex_bytes(&prefix_hasher.clone().finalize());
+                            if src_prefix.eq_ignore_ascii_case(&ckpt_prefix) {
+                                match sink
+                                    .file_resume_begin(&item.rel, &meta, ckpt_off, &ckpt_prefix)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        seeded_hasher = prefix_hasher;
+                                        resume_offset = ckpt_off;
+                                        ctx.resumed_bytes =
+                                            ctx.resumed_bytes.saturating_add(ckpt_off);
+                                        prog.add(ckpt_off, &item.rel);
+                                    }
+                                    Err(err) => {
+                                        let _ = reader.close().await;
+                                        if is_resume_mismatch(&err) {
+                                            ctx.clear_item_checkpoint(
+                                                &item.rel, item.size, item.mtime,
+                                            );
+                                        }
+                                        return Err(err);
+                                    }
+                                }
+                            } else {
+                                // Source prefix changed despite matching (size, mtime); reopen from 0.
+                                let _ = reader.close().await;
+                                reader = t.open_read(&path).await?;
+                                sink.file_begin(&item.rel, &meta).await?;
                             }
                         } else {
-                            // Source prefix changed despite matching (size, mtime); reopen from 0.
-                            let _ = reader.close().await;
-                            reader = t.open_read(&path).await?;
                             sink.file_begin(&item.rel, &meta).await?;
                         }
                     } else {
                         sink.file_begin(&item.rel, &meta).await?;
                     }
-                } else {
-                    sink.file_begin(&item.rel, &meta).await?;
-                }
+                    reader
+                };
 
                 let remaining = item.size.saturating_sub(resume_offset);
                 let (full_sha256, post_fstat, close_res) = if ctx.use_ring_buffer && remaining > 0 {
@@ -654,6 +746,7 @@ pub(crate) async fn stream_plan_with_ctx(
                         item,
                         resume_offset,
                         seeded_hasher,
+                        can_checkpoint_prefix,
                         reader,
                         prog,
                         cancel,
@@ -667,6 +760,7 @@ pub(crate) async fn stream_plan_with_ctx(
                         item,
                         resume_offset,
                         seeded_hasher,
+                        can_checkpoint_prefix,
                         reader,
                         prog,
                         cancel,
@@ -675,7 +769,8 @@ pub(crate) async fn stream_plan_with_ctx(
                     .await
                 };
                 // Primary streaming error MUST surface before close errors.
-                let full_sha256 = full_sha256?;
+                let computed_sha256 = full_sha256?;
+                let full_sha256 = expected_full_sha_override.unwrap_or(computed_sha256);
                 // Post-read (size, mtime) torn-read verification before close/finalize.
                 verify_remote_post_read(t, &path, item, post_fstat).await?;
                 close_res?;
@@ -699,6 +794,7 @@ async fn sink_file_sequential(
     item: &PlanItem,
     start_offset: u64,
     mut hasher: Sha256,
+    can_checkpoint_prefix: bool,
     mut reader: Box<dyn RemoteReader>,
     prog: &mut ProgressReporter,
     cancel: &CancellationToken,
@@ -715,23 +811,26 @@ async fn sink_file_sequential(
 
     while done < item.size {
         if cancel.is_cancelled() {
+            if super::is_pause_preserving_stage() && can_checkpoint_prefix && done > last_ckpt {
+                let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+                ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
+            }
             stream_err = Some(BrowserError::new(ErrorKind::Other, "Cancelled"));
             break;
         }
         let want = std::cmp::min(buf.len() as u64, item.size - done) as usize;
         let n = match reader.read(&mut buf[..want]).await {
             Ok(0) => {
-                stream_err = Some(BrowserError::new(
-                    ErrorKind::Other,
-                    format!("{rel} got shorter while it was being copied"),
-                ));
+                stream_err = Some(BrowserError::source_mutated(format!(
+                    "{rel} got shorter while it was being copied"
+                )));
                 break;
             }
             Ok(n) => n,
             Err(e) => {
                 // If source read dropped transiently after confirmed sink writes,
                 // persist the exact prefix checkpoint so retry resumes here.
-                if e.kind == ErrorKind::Unreachable && done > last_ckpt {
+                if e.is_transient() && can_checkpoint_prefix && done > last_ckpt {
                     let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
                     ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
                 }
@@ -740,13 +839,20 @@ async fn sink_file_sequential(
             }
         };
         if let Err(e) = sink.file_chunk(&buf[..n]).await {
+            if e.is_transient() && can_checkpoint_prefix && done > last_ckpt {
+                let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+                ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
+            }
             stream_err = Some(e);
             break;
         }
         hasher.update(&buf[..n]);
         prog.add(n as u64, rel);
         done += n as u64;
-        if done.saturating_sub(last_ckpt) >= CHECKPOINT_INTERVAL_BYTES && done < item.size {
+        if can_checkpoint_prefix
+            && done.saturating_sub(last_ckpt) >= CHECKPOINT_INTERVAL_BYTES
+            && done < item.size
+        {
             let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
             ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
             last_ckpt = done;
@@ -776,6 +882,7 @@ async fn sink_file_ring_buffered(
     item: &PlanItem,
     start_offset: u64,
     mut hasher: Sha256,
+    can_checkpoint_prefix: bool,
     mut reader: Box<dyn RemoteReader>,
     prog: &mut ProgressReporter,
     cancel: &CancellationToken,
@@ -814,10 +921,9 @@ async fn sink_file_ring_buffered(
             match reader.read(&mut buf[..want]).await {
                 Ok(0) => {
                     let _ = data_tx
-                        .send(Err(BrowserError::new(
-                            ErrorKind::Other,
-                            format!("{rel_prod} got shorter while it was being copied"),
-                        )))
+                        .send(Err(BrowserError::source_mutated(format!(
+                            "{rel_prod} got shorter while it was being copied"
+                        ))))
                         .await;
                     prod_ok = false;
                     break;
@@ -853,13 +959,17 @@ async fn sink_file_ring_buffered(
 
     while let Some(msg) = data_rx.recv().await {
         if cancel.is_cancelled() {
+            if super::is_pause_preserving_stage() && can_checkpoint_prefix && done > last_ckpt {
+                let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+                ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
+            }
             stream_err = Some(BrowserError::new(ErrorKind::Other, "Cancelled"));
             break;
         }
         let chunk = match msg {
             Ok(c) => c,
             Err(e) => {
-                if e.kind == ErrorKind::Unreachable && done > last_ckpt {
+                if e.is_transient() && can_checkpoint_prefix && done > last_ckpt {
                     let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
                     ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
                 }
@@ -868,6 +978,10 @@ async fn sink_file_ring_buffered(
             }
         };
         if let Err(e) = sink.file_chunk(&chunk).await {
+            if e.is_transient() && can_checkpoint_prefix && done > last_ckpt {
+                let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+                ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
+            }
             stream_err = Some(e);
             break;
         }
@@ -876,7 +990,10 @@ async fn sink_file_ring_buffered(
         let _ = pool_tx.try_send(chunk);
         prog.add(n, rel);
         done += n;
-        if done.saturating_sub(last_ckpt) >= CHECKPOINT_INTERVAL_BYTES && done < item.size {
+        if can_checkpoint_prefix
+            && done.saturating_sub(last_ckpt) >= CHECKPOINT_INTERVAL_BYTES
+            && done < item.size
+        {
             let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
             ctx.checkpoint_progress(rel, item.size, item.mtime, done, &prefix_hex);
             last_ckpt = done;
@@ -897,10 +1014,9 @@ async fn sink_file_ring_buffered(
     };
     let sha_res = match stream_err {
         Some(e) => Err(e),
-        None if done != item.size => Err(BrowserError::new(
-            ErrorKind::Other,
-            format!("{rel} got shorter while it was being copied"),
-        )),
+        None if done != item.size => Err(BrowserError::source_mutated(format!(
+            "{rel} got shorter while it was being copied"
+        ))),
         None => Ok(sha256_hex_bytes(&hasher.finalize())),
     };
     (sha_res, post_stat, close_res)
@@ -961,6 +1077,16 @@ pub struct RemoteSink<'a> {
     deferred_dirs: BTreeMap<String, (u32, i64)>,
     writer: Option<Box<dyn crate::browser::transport::RemoteWriter>>,
     writer_rel: String,
+    /// Set when `file_resume_begin` verified an already-complete staged file
+    /// (`offset == meta.size`), so `file_end` finalizes attrs + SHA-256 without
+    /// opening a writer.
+    resume_complete_rel: Option<String>,
+    /// Full staged path of the most recently finalized file (for `check_file_sha256`).
+    last_staged_path: Option<String>,
+    /// Remains `true` while `check_file_sha256` actually returns server-side
+    /// digests; drops to `false` if the server advertised `check-file*` but
+    /// returned `OpUnsupported` (`Ok(None)`) at runtime.
+    verified_all_files: bool,
     resumable: bool,
     reopened: bool,
     mutated: bool,
@@ -1001,6 +1127,9 @@ impl<'a> RemoteSink<'a> {
             deferred_dirs: BTreeMap::new(),
             writer: None,
             writer_rel: String::new(),
+            resume_complete_rel: None,
+            last_staged_path: None,
+            verified_all_files: true,
             resumable: false,
             reopened: false,
             mutated: false,
@@ -1079,6 +1208,9 @@ impl<'a> RemoteSink<'a> {
                     deferred_dirs: BTreeMap::new(),
                     writer: None,
                     writer_rel: String::new(),
+                    resume_complete_rel: None,
+                    last_staged_path: None,
+                    verified_all_files: true,
                     resumable: true,
                     reopened: false,
                     mutated: false,
@@ -1151,6 +1283,9 @@ impl<'a> RemoteSink<'a> {
                     deferred_dirs: BTreeMap::new(),
                     writer: None,
                     writer_rel: String::new(),
+                    resume_complete_rel: None,
+                    last_staged_path: None,
+                    verified_all_files: true,
                     resumable: true,
                     reopened: true,
                     mutated: false,
@@ -1885,8 +2020,127 @@ impl CopySink for RemoteSink<'_> {
             Err(e) => return Err(e),
         };
         self.writer = Some(writer);
+        self.resume_complete_rel = None;
+        self.last_staged_path = None;
         self.record_staged(rel, StagedKind::File);
         self.writer_rel = rel.to_string();
+        Ok(())
+    }
+
+    async fn file_resume_begin(
+        &mut self,
+        rel: &str,
+        meta: &FileMeta,
+        offset: u64,
+        prefix_sha256: &str,
+    ) -> Result<(), BrowserError> {
+        if rel == TXID_MARKER_NAME {
+            return Err(BrowserError::other(format!(
+                "Unexpected item in the copy: {rel}"
+            )));
+        }
+        if offset > meta.size {
+            return Err(BrowserError::other(format!(
+                "resume offset {offset} exceeds file size {} for {rel}",
+                meta.size
+            )));
+        }
+        let norm_prefix = validate_sha256_hex(prefix_sha256)?;
+        if offset == 0 {
+            if norm_prefix != EMPTY_SHA256_HEX {
+                return Err(BrowserError::other(format!(
+                    "resume prefix sha256 mismatch for {rel}"
+                ))
+                .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+            }
+            return self.file_begin(rel, meta).await;
+        }
+        self.align(rel).await?;
+        let path = self.staged(rel);
+        let st = self.t.lstat(&path).await?;
+        let Some(st) = st else {
+            return Err(BrowserError::other(format!(
+                "resume prefix mismatch: missing staged {rel}"
+            ))
+            .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+        };
+        if !st.is_regular || st.is_symlink || st.size < offset || st.size > meta.size {
+            return Err(BrowserError::other(format!(
+                "resume prefix mismatch: staged {rel} has unexpected type or length ({} vs offset {offset}, size {})",
+                st.size, meta.size
+            ))
+            .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+        }
+
+        // Verify staged `[0..offset)` SHA-256: use zero-download server-side
+        // `check_file_sha256` when the staged file is exactly `offset` bytes
+        // and the server supports it; otherwise read `[0..offset)` via SFTP.
+        let mut verified_prefix = false;
+        if st.size == offset && self.supports_end_to_end_hash() {
+            if let Some(remote_hex) = self.t.check_file_sha256(&path).await? {
+                if !remote_hex.eq_ignore_ascii_case(&norm_prefix) {
+                    return Err(BrowserError::other(format!(
+                        "resume prefix sha256 mismatch for {rel}"
+                    ))
+                    .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+                }
+                verified_prefix = true;
+            }
+        }
+        if !verified_prefix {
+            let mut reader = self.t.open_read(&path).await?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; CHUNK];
+            let mut left = offset;
+            let mut read_err: Option<BrowserError> = None;
+            while left > 0 {
+                let want = std::cmp::min(buf.len() as u64, left) as usize;
+                match reader.read(&mut buf[..want]).await {
+                    Ok(0) => {
+                        read_err = Some(
+                            BrowserError::other(format!(
+                                "resume prefix mismatch: unexpected EOF reading staged {rel}"
+                            ))
+                            .with_agent_rc(AGENT_RC_RESUME_MISMATCH),
+                        );
+                        break;
+                    }
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        left -= n as u64;
+                    }
+                    Err(e) => {
+                        read_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            let close_res = reader.close().await;
+            if let Some(err) = read_err {
+                return Err(err);
+            }
+            close_res?;
+            let got = sha256_hex_bytes(&hasher.finalize());
+            if got != norm_prefix {
+                return Err(BrowserError::other(format!(
+                    "resume prefix sha256 mismatch for {rel}"
+                ))
+                .with_agent_rc(AGENT_RC_RESUME_MISMATCH));
+            }
+        }
+
+        if offset == meta.size {
+            self.writer = None;
+            self.writer_rel.clear();
+            self.resume_complete_rel = Some(rel.to_string());
+        } else {
+            let writer = self.t.open_write_resume(&path, offset).await?;
+            self.writer = Some(writer);
+            self.writer_rel = rel.to_string();
+            self.resume_complete_rel = None;
+        }
+        self.last_staged_path = None;
+        self.record_staged(rel, StagedKind::File);
         Ok(())
     }
 
@@ -1901,16 +2155,21 @@ impl CopySink for RemoteSink<'_> {
     }
 
     async fn file_end(&mut self, mode: u32, mtime: i64) -> Result<(), BrowserError> {
-        let mut w = self
-            .writer
-            .take()
-            .ok_or_else(|| BrowserError::other("no staged file open"))?;
-        let rel = std::mem::take(&mut self.writer_rel);
-        // Flush once at file_end (never per 256 KiB chunk!) before closing.
-        let flush_res = w.flush().await;
-        let close_res = w.close().await;
-        flush_res?;
-        close_res?;
+        let rel = if let Some(rel) = self.resume_complete_rel.take() {
+            rel
+        } else {
+            let mut w = self
+                .writer
+                .take()
+                .ok_or_else(|| BrowserError::other("no staged file open"))?;
+            let rel = std::mem::take(&mut self.writer_rel);
+            // Flush once at file_end (never per 256 KiB chunk!) before closing.
+            let flush_res = w.flush().await;
+            let close_res = w.close().await;
+            flush_res?;
+            close_res?;
+            rel
+        };
         // Source mode/date best effort (fidelity; servers may ignore).
         // FILES masked 0o777 (W1): setuid/setgid/sticky never propagate.
         let path = self.staged(&rel);
@@ -1922,7 +2181,31 @@ impl CopySink for RemoteSink<'_> {
         {
             log::debug!("browser copy: setstat ignored for staged file {rel}");
         }
+        self.last_staged_path = Some(path);
         Ok(())
+    }
+
+    async fn file_verify_sha256(&mut self, sha256_hex: &str) -> Result<(), BrowserError> {
+        let norm = validate_sha256_hex(sha256_hex)?;
+        let Some(path) = self.last_staged_path.as_deref() else {
+            return Ok(());
+        };
+        match self.t.check_file_sha256(path).await? {
+            Some(remote_hex) => {
+                if !remote_hex.eq_ignore_ascii_case(&norm) {
+                    let _ = self.t.remove_file(path).await;
+                    return Err(BrowserError::checksum_mismatch(format!(
+                        "SHA-256 checksum mismatch for staged file: expected {norm}, got {remote_hex}"
+                    ))
+                    .with_agent_rc(AGENT_RC_CHECKSUM_MISMATCH));
+                }
+                Ok(())
+            }
+            None => {
+                self.verified_all_files = false;
+                Ok(())
+            }
+        }
     }
 
     async fn symlink(&mut self, rel: &str, target: &str) -> Result<bool, BrowserError> {
@@ -1976,6 +2259,22 @@ impl CopySink for RemoteSink<'_> {
         } else {
             None
         }
+    }
+
+    fn supports_end_to_end_hash(&self) -> bool {
+        transport_advertises_check_file_sha256(self.t)
+    }
+
+    fn verification_tier(&self) -> &'static str {
+        if self.supports_end_to_end_hash() && self.verified_all_files {
+            VERIFIED_END_TO_END
+        } else {
+            VERIFIED_TRANSPORT_ONLY
+        }
+    }
+
+    fn supports_resume(&self) -> bool {
+        self.resumable
     }
 
     fn reopened_existing_stage(&self) -> bool {
@@ -4169,6 +4468,7 @@ mod tests {
             &item,
             0,
             Sha256::new(),
+            true,
             Box::new(TrackedReader {
                 remaining: item.size as usize,
                 closed: Arc::clone(&closed),
@@ -4237,6 +4537,189 @@ mod tests {
         assert_eq!(outcome.failed_items.len(), 1);
         assert_eq!(outcome.failed_items[0].rel_path, "missing.txt");
         assert_eq!(outcome.failed_items[0].kind, ErrorKind::Notfound);
+        Box::new(t_src).close().await.unwrap();
+        Box::new(t_dst).close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn p2_wire_remote_statvfs_preflight_disk_full_and_sftp_resume_check_file_sha256() {
+        // 1. Remote SFTP destination advertising `statvfs@openssh.com` with low
+        //    free space fails pre-flight with typed `ErrorKind::DiskFull` before
+        //    creating any stage dir.
+        let srv_src = FakeServer::start({
+            let mut cfg = FakeConfig::tailscale(temp_root("p2w-src"));
+            cfg.advertise_check_file = true;
+            cfg
+        })
+        .await;
+        let srv_full = FakeServer::start({
+            let mut cfg = FakeConfig::tailscale(temp_root("p2w-full"));
+            cfg.advertise_statvfs = true;
+            cfg.statvfs_avail_bytes = Some(1024);
+            cfg
+        })
+        .await;
+        let payload = vec![0x5Au8; 128 * 1024];
+        std::fs::write(srv_src.root.join("big.bin"), &payload).unwrap();
+
+        let t_src = srv_src.connect(&temp_root("trustP2WSRC")).await;
+        let t_full = srv_full.connect(&temp_root("trustP2WFULL")).await;
+        let req_full = crate::browser::CopyRequest {
+            src_target: "peer-a".into(),
+            src_user: Some("alice".into()),
+            src_dir: "/".into(),
+            dst_target: "peer-full".into(),
+            dst_user: Some("bob".into()),
+            dst_dir: "/".into(),
+            names: vec!["big.bin".into()],
+            replace: false,
+            replace_names: None,
+        };
+        let err = crate::browser::transfer::run_copy_resumable(
+            &req_full,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_src,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_full,
+                windows: false,
+            },
+            CancellationToken::new(),
+            noop_emit(),
+            None,
+        )
+        .await
+        .expect_err("low statvfs free space must fail pre-flight with DiskFull");
+        assert_eq!(err.kind, ErrorKind::DiskFull, "{err:?}");
+        assert_eq!(err.destination_changed, Some(false));
+        assert!(stage_leftovers(&srv_full.root).is_empty());
+        Box::new(t_full).close().await.unwrap();
+
+        // 2. Resumable RemoteSink + remote source with `check-file` SHA-256 and
+        //    `open_read_at` / `open_write_resume`: pre-populate half-staged file
+        //    + SQLite checkpoint, resume tail, verify end-to-end SHA-256!
+        let srv_dst = FakeServer::start({
+            let mut cfg = FakeConfig::tailscale(temp_root("p2w-dst"));
+            cfg.advertise_check_file = true;
+            cfg.advertise_statvfs = true;
+            cfg.statvfs_avail_bytes = Some(512 * 1024 * 1024);
+            cfg
+        })
+        .await;
+        let t_dst = srv_dst.connect(&temp_root("trustP2WDST")).await;
+
+        let db_dir = temp_root("p2w-db");
+        let db =
+            std::sync::Arc::new(crate::state_db::StateDb::open_at(db_dir.join("s.db")).unwrap());
+        let job_id = "job-p2w-sftp-resume".to_string();
+        let tag = crate::browser::transfer::new_stage_tag();
+        let txid = crate::browser::transfer::resumable_txid(&job_id, &tag);
+        let stage_dir = srv_dst.root.join(stage_dir_name(&tag));
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        std::fs::write(stage_dir.join(TXID_MARKER_NAME), format!("{txid}\n")).unwrap();
+        let split = 64 * 1024usize;
+        std::fs::write(stage_dir.join("big.bin"), &payload[..split]).unwrap();
+
+        let src_meta = t_src.lstat("/big.bin").await.unwrap().unwrap();
+        let prefix_sha = crate::browser::transfer::sha256_hex(&payload[..split]);
+        let req_ok = crate::browser::CopyRequest {
+            src_target: "peer-a".into(),
+            src_user: Some("alice".into()),
+            src_dir: "/".into(),
+            dst_target: "peer-dst".into(),
+            dst_user: Some("bob".into()),
+            dst_dir: "/".into(),
+            names: vec!["big.bin".into()],
+            replace: false,
+            replace_names: None,
+        };
+        let now = crate::state_db::now_ms();
+        db.upsert_job(&crate::state_db::TransferJobRow {
+            id: job_id.clone(),
+            kind: crate::state_db::JOB_KIND_BROWSER_COPY.into(),
+            request_json: serde_json::to_string(&req_ok).unwrap(),
+            status: crate::state_db::JOB_STATUS_RUNNING.into(),
+            attempt: 1,
+            max_attempts: 5,
+            next_retry_at_ms: None,
+            bytes_done: split as u64,
+            bytes_total: payload.len() as u64,
+            resumed_bytes: 0,
+            stage_tag: Some(tag.clone()),
+            destination_changed: false,
+            verified: None,
+            error: None,
+            error_kind: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        })
+        .unwrap();
+        db.upsert_item_checkpoint(&crate::state_db::TransferItemRow {
+            job_id: job_id.clone(),
+            rel_path: "big.bin".into(),
+            item_kind: "file".into(),
+            size: payload.len() as u64,
+            mtime: src_meta.mtime,
+            bytes_committed: split as u64,
+            prefix_hash: Some(prefix_sha),
+            final_sha256: None,
+            status: crate::state_db::ITEM_STATUS_IN_PROGRESS.into(),
+            error: None,
+            error_kind: None,
+            updated_at_ms: now,
+        })
+        .unwrap();
+
+        let cfg = crate::browser::transfer::CopyResumeConfig {
+            job_id: job_id.clone(),
+            stage_tag: Some(tag.clone()),
+            state_db: Some(Arc::clone(&db)),
+            isolate_file_errors: true,
+        };
+        let outcome = crate::browser::transfer::run_copy_resumable(
+            &req_ok,
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_src,
+                windows: false,
+            },
+            &crate::browser::transfer::Side::Remote {
+                transport: &t_dst,
+                windows: false,
+            },
+            CancellationToken::new(),
+            noop_emit(),
+            Some(cfg),
+        )
+        .await
+        .expect("SFTP resumable copy with open_read_at/open_write_resume/check_file_sha256 must succeed");
+        assert_eq!(outcome.resumed_bytes, split as u64);
+        assert_eq!(outcome.verified.as_deref(), Some(VERIFIED_END_TO_END));
+        assert_eq!(
+            std::fs::read(srv_dst.root.join("big.bin")).unwrap(),
+            payload
+        );
+        assert!(stage_leftovers(&srv_dst.root).is_empty());
+
+        // 3. RemoteSink::file_verify_sha256 rejects a mismatched digest with
+        //    typed ErrorKind::ChecksumMismatch and deletes the corrupted stage file.
+        let tag2 = crate::browser::transfer::new_stage_tag();
+        let mut sink = RemoteSink::open(&t_dst, "/", &tag2).await.unwrap();
+        let meta = FileMeta {
+            size: 5,
+            mode: 0o644,
+            mtime: 1_700_000_000,
+        };
+        sink.file_begin("corrupt.bin", &meta).await.unwrap();
+        sink.file_chunk(b"hello").await.unwrap();
+        let bad_sha = "0".repeat(64);
+        let verr = sink
+            .file_end_verified(meta.mode, meta.mtime, Some(&bad_sha))
+            .await
+            .expect_err("mismatched remote SHA-256 must fail");
+        assert_eq!(verr.kind, ErrorKind::ChecksumMismatch, "{verr:?}");
+        sink.remove().await.unwrap();
+
         Box::new(t_src).close().await.unwrap();
         Box::new(t_dst).close().await.unwrap();
     }

@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -284,12 +284,32 @@ impl CopyEvent {
         e
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn done_ok(job_id: u64, skipped: u32) -> Self {
         let mut e = Self::base(job_id, "done");
         e.state = Some(JobState::Done);
         e.ok = Some(true);
         e.skipped = Some(skipped);
         e.destination_changed = Some(true);
+        e
+    }
+
+    pub fn done_ok_with_outcome(job_id: u64, outcome: &transfer::CopyOutcome) -> Self {
+        let mut e = Self::done_ok(job_id, outcome.skipped);
+        e.verified = outcome.verified.clone();
+        e.resumed_bytes = (outcome.resumed_bytes > 0).then_some(outcome.resumed_bytes);
+        let failed: Vec<FailedItemSnapshot> = outcome
+            .failed_items
+            .iter()
+            .map(|f| FailedItemSnapshot {
+                name: f.rel_path.clone(),
+                error: f.error.clone(),
+                kind: Some(f.kind.as_str().to_string()),
+            })
+            .collect();
+        if !failed.is_empty() {
+            e.failed_items = Some(failed);
+        }
         e
     }
 
@@ -377,21 +397,13 @@ pub(crate) fn is_transient_copy_error(err: &BrowserError) -> bool {
             | ErrorKind::Exists
             | ErrorKind::Account
             | ErrorKind::Unsupported
+            | ErrorKind::DiskFull
+            | ErrorKind::SourceMutated
+            | ErrorKind::ChecksumMismatch
     ) {
         return false;
     }
-    if matches!(
-        err.kind.as_str(),
-        "disk_full"
-            | "diskfull"
-            | "source_mutated"
-            | "sourcemutated"
-            | "checksum_mismatch"
-            | "checksummismatch"
-    ) {
-        return false;
-    }
-    if err.kind == ErrorKind::Unreachable || err.kind.as_str() == "timeout" {
+    if err.is_transient() {
         return true;
     }
     crate::tailscale::is_transient_taildrop_error(&err.message)
@@ -700,6 +712,9 @@ struct JobSlot {
     paused: bool,
     user_paused: bool,
     explicit_cancel: bool,
+    /// Shared with `transfer::PAUSE_PRESERVE_STAGE` while a copy runs so
+    /// cancelling the token for pause/shutdown preserves the resumable stage.
+    pause_flag: Arc<AtomicBool>,
     wake_retry: Arc<Notify>,
     stage_tag: Option<String>,
     /// Monotonic run-ownership generation incremented whenever a run starts,
@@ -764,6 +779,10 @@ fn parse_error_kind(raw: Option<&str>) -> Option<ErrorKind> {
         "exists" => Some(ErrorKind::Exists),
         "account" => Some(ErrorKind::Account),
         "unsupported" => Some(ErrorKind::Unsupported),
+        "diskfull" | "disk_full" => Some(ErrorKind::DiskFull),
+        "timeout" => Some(ErrorKind::Timeout),
+        "sourcemutated" | "source_mutated" => Some(ErrorKind::SourceMutated),
+        "checksummismatch" | "checksum_mismatch" => Some(ErrorKind::ChecksumMismatch),
         _ => Some(ErrorKind::Other),
     }
 }
@@ -951,6 +970,7 @@ impl JobRegistry {
                 paused,
                 user_paused,
                 explicit_cancel: state == JobState::Cancelled,
+                pause_flag: Arc::new(AtomicBool::new(paused)),
                 wake_retry: Arc::new(Notify::new()),
                 stage_tag: row.stage_tag,
                 run_gen: 0,
@@ -1006,6 +1026,7 @@ impl JobRegistry {
             paused: false,
             user_paused: false,
             explicit_cancel: false,
+            pause_flag: Arc::new(AtomicBool::new(false)),
             wake_retry: Arc::new(Notify::new()),
             stage_tag: None,
             run_gen: 0,
@@ -1112,6 +1133,7 @@ impl JobRegistry {
         let next_attempt = slot.snap.attempt.unwrap_or(1).saturating_add(1);
         let max_attempts = slot.snap.max_attempts.unwrap_or(DEFAULT_COPY_MAX_ATTEMPTS);
         slot.cancel = CancellationToken::new();
+        slot.pause_flag.store(false, Ordering::Release);
         slot.snap.state = JobState::Running;
         slot.snap.attempt = Some(next_attempt);
         slot.snap.max_attempts = Some(max_attempts);
@@ -1204,6 +1226,7 @@ impl JobRegistry {
         }
         slot.paused = true;
         slot.user_paused = user_initiated;
+        slot.pause_flag.store(true, Ordering::Release);
         slot.cancel.cancel();
         slot.wake_retry.notify_one();
         let immediate = slot.snap.state == JobState::Queued;
@@ -1295,6 +1318,7 @@ impl JobRegistry {
                 slot.user_paused = false;
                 slot.explicit_cancel = false;
                 slot.cancel_emitted = false;
+                slot.pause_flag.store(false, Ordering::Release);
                 slot.cancel = CancellationToken::new();
                 slot.snap.state = JobState::Queued;
                 slot.snap.error = None;
@@ -1369,12 +1393,17 @@ impl JobRegistry {
             )));
         }
 
+        let prev_state = slot.snap.state;
         slot.run_gen = slot.run_gen.saturating_add(1);
         slot.cancel = CancellationToken::new();
         slot.cancel_emitted = false;
         slot.paused = false;
         slot.user_paused = false;
         slot.explicit_cancel = false;
+        slot.pause_flag.store(false, Ordering::Release);
+        if only_failed || matches!(prev_state, JobState::Cancelled | JobState::Done) {
+            slot.stage_tag = None;
+        }
         slot.snap.state = JobState::Queued;
         slot.snap.pct = 0;
         slot.snap.rate.clear();
@@ -1390,8 +1419,10 @@ impl JobRegistry {
         slot.snap.verified = None;
         slot.snap.rev = slot.snap.rev.saturating_add(1);
         persist_slot(db.as_ref(), slot);
-        if let Some(ref db) = db {
-            let _ = db.delete_job_items(&id.to_string());
+        if slot.stage_tag.is_none() {
+            if let Some(ref db) = db {
+                let _ = db.delete_job_items(&id.to_string());
+            }
         }
         Ok(slot.snap.clone())
     }
@@ -1416,6 +1447,7 @@ impl JobRegistry {
                 slot.paused = false;
                 slot.explicit_cancel = false;
                 slot.cancel_emitted = false;
+                slot.pause_flag.store(false, Ordering::Release);
                 slot.cancel = CancellationToken::new();
                 slot.snap.state = JobState::Queued;
                 slot.snap.error = None;
@@ -1442,6 +1474,7 @@ impl JobRegistry {
                 slot.run_gen = slot.run_gen.saturating_add(1);
                 slot.paused = true;
                 slot.user_paused = false;
+                slot.pause_flag.store(true, Ordering::Release);
                 slot.cancel.cancel();
                 slot.wake_retry.notify_one();
                 slot.snap.state = JobState::Paused;
@@ -1469,10 +1502,12 @@ impl JobRegistry {
                 slot.explicit_cancel = true;
                 slot.paused = false;
                 slot.user_paused = false;
+                slot.pause_flag.store(false, Ordering::Release);
                 slot.cancel.cancel();
                 slot.wake_retry.notify_one();
                 let mut cancelled_queued = false;
                 if matches!(slot.snap.state, JobState::Queued | JobState::Paused) {
+                    slot.stage_tag = None;
                     slot.snap.state = JobState::Cancelled;
                     slot.snap.error = Some("Cancelled".to_string());
                     slot.snap.next_retry_at_ms = None;
@@ -1547,27 +1582,79 @@ impl JobRegistry {
         0
     }
 
-    pub fn finish_done_for_run(&self, id: u64, run_gen: u64, skipped: u32) -> Option<u64> {
+    /// Ensure the job has a persistent 16-hex `stage_tag` (reused across
+    /// `Retrying`, `Paused` -> `Resume`, and transient-failed `Retry`) and
+    /// return `(stage_tag, pause_flag)`.
+    pub fn ensure_stage_tag_and_pause_flag(&self, id: u64) -> Option<(String, Arc<AtomicBool>)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let slot = inner.jobs.get_mut(&id)?;
+        let tag = match slot.stage_tag.clone() {
+            Some(existing) => existing,
+            None => {
+                let fresh = transfer::new_stage_tag();
+                slot.stage_tag = Some(fresh.clone());
+                persist_slot(db.as_ref(), slot);
+                fresh
+            }
+        };
+        Some((tag, Arc::clone(&slot.pause_flag)))
+    }
+
+    pub fn finish_done_outcome_for_run(
+        &self,
+        id: u64,
+        run_gen: u64,
+        outcome: &transfer::CopyOutcome,
+    ) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let db = inner.db.clone();
         let slot = inner.jobs.get_mut(&id)?;
         if slot.run_gen != run_gen {
             return None;
         }
+        slot.stage_tag = None;
         slot.snap.state = JobState::Done;
         slot.snap.pct = 100;
-        slot.snap.skipped = skipped;
+        slot.snap.skipped = outcome.skipped;
         slot.snap.destination_changed = true;
         slot.snap.next_retry_at_ms = None;
         slot.snap.error = None;
         slot.snap.kind = None;
         slot.snap.file.clear();
+        slot.snap.verified = outcome.verified.clone();
+        slot.snap.resumed_bytes = (outcome.resumed_bytes > 0).then_some(outcome.resumed_bytes);
+        let failed: Vec<FailedItemSnapshot> = outcome
+            .failed_items
+            .iter()
+            .map(|f| FailedItemSnapshot {
+                name: f.rel_path.clone(),
+                error: f.error.clone(),
+                kind: Some(f.kind.as_str().to_string()),
+            })
+            .collect();
+        slot.snap.failed_items = if failed.is_empty() {
+            None
+        } else {
+            Some(failed)
+        };
         if let Some(total) = slot.snap.total_bytes {
-            slot.snap.bytes_transferred = Some(total);
+            slot.snap.bytes_transferred = Some(total.max(outcome.bytes));
+        } else if outcome.bytes > 0 {
+            slot.snap.bytes_transferred = Some(outcome.bytes);
         }
         slot.snap.rev = slot.snap.rev.saturating_add(1);
         persist_slot(db.as_ref(), slot);
         Some(slot.snap.rev)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn finish_done_for_run(&self, id: u64, run_gen: u64, skipped: u32) -> Option<u64> {
+        let outcome = transfer::CopyOutcome {
+            skipped,
+            ..Default::default()
+        };
+        self.finish_done_outcome_for_run(id, run_gen, &outcome)
     }
 
     #[cfg(test)]
@@ -1598,6 +1685,9 @@ impl JobRegistry {
         };
         if cancelled {
             slot.cancel_emitted = true;
+        }
+        if cancelled || !err.is_transient() {
+            slot.stage_tag = None;
         }
         slot.snap.error = Some(err.message.clone());
         slot.snap.kind = Some(err.kind);
@@ -2240,9 +2330,15 @@ async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
             return;
         }
         match result {
-            Ok(skipped) => {
-                if let Some(rev) = state.jobs.finish_done_for_run(id, run_gen, skipped) {
-                    let _ = app.emit(COPY_EVENT, CopyEvent::done_ok(id, skipped).with_rev(rev));
+            Ok(outcome) => {
+                if let Some(rev) = state
+                    .jobs
+                    .finish_done_outcome_for_run(id, run_gen, &outcome)
+                {
+                    let _ = app.emit(
+                        COPY_EVENT,
+                        CopyEvent::done_ok_with_outcome(id, &outcome).with_rev(rev),
+                    );
                     // M2a: desktop notification when the job settles done.
                     notify_finish(app, state, id);
                 }
@@ -2366,12 +2462,14 @@ async fn discover_source_before_dst(
                     Arc::new(std::sync::atomic::AtomicBool::new(cancel.is_cancelled()));
                 let cancel_flag_bg = Arc::clone(&cancel_flag);
                 let mut handle = tokio::task::spawn_blocking(move || {
-                    transfer::local_side::total_size_cancellable(
+                    transfer::local_side::local_inventory_cancellable(
                         &src_dir,
                         &names,
                         &cancel_flag_bg,
                         &[],
+                        true,
                     )
+                    .map(|inv| inv.total_bytes)
                 });
                 let total = tokio::select! {
                     biased;
@@ -2393,6 +2491,8 @@ async fn discover_source_before_dst(
             }
         }
         OwnedSide::Remote(remote) => {
+            let mut found_any = false;
+            let mut first_missing: Option<String> = None;
             for name in &req.names {
                 if cancel.is_cancelled() {
                     return Err(BrowserError::other("Cancelled").with_destination_changed(false));
@@ -2405,7 +2505,14 @@ async fn discover_source_before_dst(
                     }
                     res = remote.transport.lstat(&path) => res?,
                 };
-                if stat.is_none() {
+                if stat.is_some() {
+                    found_any = true;
+                } else if first_missing.is_none() {
+                    first_missing = Some(name.clone());
+                }
+            }
+            if !found_any {
+                if let Some(name) = first_missing {
                     return Err(BrowserError::new(
                         ErrorKind::Notfound,
                         format!("{name} no longer exists"),
@@ -2424,7 +2531,7 @@ async fn execute_copy(
     id: u64,
     req: &CopyRequest,
     cancel: &CancellationToken,
-) -> Result<u32, BrowserError> {
+) -> Result<transfer::CopyOutcome, BrowserError> {
     if cancel.is_cancelled() {
         return Err(BrowserError::other("Cancelled").with_destination_changed(false));
     }
@@ -2546,7 +2653,7 @@ async fn run_with_sides(
     cancel: &CancellationToken,
     src_side: &OwnedSide,
     dst_side: Option<&OwnedSide>,
-) -> Result<u32, BrowserError> {
+) -> Result<transfer::CopyOutcome, BrowserError> {
     let src_ref = side_ref(src_side);
     // Same host+account borrows the src transport (no second connection).
     let dst_ref = side_ref(dst_side.unwrap_or(src_side));
@@ -2589,8 +2696,31 @@ async fn run_with_sides(
         );
     });
 
-    let outcome = transfer::run_copy(req, &src_ref, &dst_ref, cancel.clone(), emit).await?;
-    Ok(outcome.skipped)
+    let (stage_tag, pause_flag) = state
+        .jobs
+        .ensure_stage_tag_and_pause_flag(id)
+        .unwrap_or_else(|| (transfer::new_stage_tag(), Arc::new(AtomicBool::new(false))));
+    let resume_cfg = transfer::CopyResumeConfig {
+        job_id: id.to_string(),
+        stage_tag: Some(stage_tag),
+        state_db: crate::state_db::global_state_db(),
+        isolate_file_errors: true,
+    };
+
+    let outcome = transfer::PAUSE_PRESERVE_STAGE
+        .scope(
+            pause_flag,
+            transfer::run_copy_resumable(
+                req,
+                &src_ref,
+                &dst_ref,
+                cancel.clone(),
+                emit,
+                Some(resume_cfg),
+            ),
+        )
+        .await?;
+    Ok(outcome)
 }
 
 // ---------------------------------------------------------------------------
@@ -6336,5 +6466,158 @@ mod tests {
             .finish_failed_for_run(id, gen2, &BrowserError::other("Cancelled"), true)
             .is_none());
         assert_eq!(reg.snapshot(id).unwrap().state, JobState::Queued);
+    }
+
+    #[test]
+    fn p2_wire_stage_tag_persistence_outcome_propagation_and_timeout_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "taildrop-p2-wire-cmds-{}-{}",
+            std::process::id(),
+            rand::Rng::random::<u64>(&mut rand::rng())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(StateDb::open_at(dir.join("state.db")).unwrap());
+        let reg = JobRegistry::new_with_db(Arc::clone(&db));
+
+        // 1. Both Timeout and Unreachable classify as transient; DiskFull,
+        //    SourceMutated, and ChecksumMismatch do NOT.
+        assert!(is_transient_copy_error(&BrowserError::timeout(
+            "fsync timed out"
+        )));
+        assert!(is_transient_copy_error(&BrowserError::new(
+            ErrorKind::Unreachable,
+            "connection reset"
+        )));
+        assert!(!is_transient_copy_error(&BrowserError::disk_full(
+            "no space left"
+        )));
+        assert!(!is_transient_copy_error(&BrowserError::source_mutated(
+            "Source file modified during transfer"
+        )));
+        assert!(!is_transient_copy_error(&BrowserError::checksum_mismatch(
+            "sha256 mismatch"
+        )));
+
+        // 2. Stage tag persists across Retrying, Pause -> Resume, and transient
+        //    Failed -> Retry, and survives SQLite hydration across restarts.
+        let req = CopyRequest {
+            src_target: LOCAL_TARGET.into(),
+            src_user: None,
+            src_dir: "/src".into(),
+            dst_target: "studio".into(),
+            dst_user: Some("alice".into()),
+            dst_dir: "/dst".into(),
+            names: vec!["good.txt".into(), "bad.txt".into()],
+            replace: false,
+            replace_names: None,
+        };
+        let (id, _) = reg.create(req);
+        let _ = reg.begin(id).unwrap();
+        let gen1 = reg.current_run_gen(id).unwrap();
+        let (tag1, pause_flag1) = reg.ensure_stage_tag_and_pause_flag(id).unwrap();
+        assert_eq!(tag1.len(), 16);
+        assert!(!pause_flag1.load(Ordering::Acquire));
+
+        // Retrying keeps identical stage_tag.
+        let timeout_err = BrowserError::timeout("read timed out");
+        reg.mark_retrying_for_run(id, gen1, 1, 5, state_db::now_ms() + 5_000, &timeout_err)
+            .unwrap();
+        let (tag_retry, _) = reg.ensure_stage_tag_and_pause_flag(id).unwrap();
+        assert_eq!(tag_retry, tag1);
+
+        // Pause sets pause_flag=true and keeps identical stage_tag.
+        reg.pause_job(id, true).unwrap();
+        assert!(pause_flag1.load(Ordering::Acquire));
+        reg.finish_paused_for_run(id, gen1).unwrap();
+        assert_eq!(
+            db.get_job(&id.to_string())
+                .unwrap()
+                .unwrap()
+                .stage_tag
+                .as_deref(),
+            Some(tag1.as_str())
+        );
+
+        // Hydrate into a fresh registry (simulated restart): stage_tag + paused survive.
+        let reg2 = JobRegistry::new_with_db(Arc::clone(&db));
+        reg2.resume_job(id).unwrap();
+        let _ = reg2.begin(id).unwrap();
+        let gen2 = reg2.current_run_gen(id).unwrap();
+        let (tag_after_restart, pause_flag2) = reg2.ensure_stage_tag_and_pause_flag(id).unwrap();
+        assert_eq!(tag_after_restart, tag1);
+        assert!(!pause_flag2.load(Ordering::Acquire));
+
+        // Transient terminal failure keeps stage_tag so manual Retry reuses it.
+        reg2.finish_failed_for_run(id, gen2, &timeout_err, false)
+            .unwrap();
+        reg2.retry_job(id, false).unwrap();
+        let _ = reg2.begin(id).unwrap();
+        let gen3 = reg2.current_run_gen(id).unwrap();
+        let (tag_after_manual_retry, _) = reg2.ensure_stage_tag_and_pause_flag(id).unwrap();
+        assert_eq!(tag_after_manual_retry, tag1);
+
+        // 3. Outcome propagation (verified, resumed_bytes, failed_items) into
+        //    CopyJobSnapshot, CopyEvent, SQLite StateDb, and `only_failed` retry.
+        let outcome = transfer::CopyOutcome {
+            skipped: 1,
+            bytes: 8192,
+            verified: Some(state_db::VERIFIED_END_TO_END.to_string()),
+            resumed_bytes: 4096,
+            failed_items: vec![transfer::FailedTransferItem {
+                rel_path: "bad.txt".into(),
+                error: "Permission denied".into(),
+                kind: ErrorKind::Denied,
+            }],
+        };
+        let done_rev = reg2
+            .finish_done_outcome_for_run(id, gen3, &outcome)
+            .expect("finish_done_outcome_for_run must succeed");
+        assert!(done_rev > 0);
+        let snap = reg2.snapshot(id).unwrap();
+        assert_eq!(snap.state, JobState::Done);
+        assert_eq!(
+            snap.verified.as_deref(),
+            Some(state_db::VERIFIED_END_TO_END)
+        );
+        assert_eq!(snap.resumed_bytes, Some(4096));
+        assert_eq!(snap.failed_items.as_ref().map(Vec::len), Some(1));
+        assert_eq!(snap.failed_items.as_ref().unwrap()[0].name, "bad.txt");
+
+        let ev = CopyEvent::done_ok_with_outcome(id, &outcome).with_rev(done_rev);
+        assert_eq!(ev.verified.as_deref(), Some(state_db::VERIFIED_END_TO_END));
+        assert_eq!(ev.resumed_bytes, Some(4096));
+        assert_eq!(ev.failed_items.as_ref().map(Vec::len), Some(1));
+
+        // Reload from SQLite and retry `only_failed = true` -> narrows to `["bad.txt"]`.
+        let reg3 = JobRegistry::new_with_db(Arc::clone(&db));
+        let hydrated = reg3.snapshot(id).unwrap();
+        assert_eq!(
+            hydrated.verified.as_deref(),
+            Some(state_db::VERIFIED_END_TO_END)
+        );
+        assert_eq!(hydrated.resumed_bytes, Some(4096));
+        assert_eq!(hydrated.failed_items.as_ref().unwrap()[0].name, "bad.txt");
+
+        let retried = reg3.retry_job(id, true).unwrap();
+        assert_eq!(retried.state, JobState::Queued);
+        assert_eq!(retried.request.names, vec!["bad.txt".to_string()]);
+        assert!(retried.failed_items.is_none());
+
+        // 4. `parse_error_kind` round-trips all typed Phase 2 error kinds.
+        assert_eq!(
+            parse_error_kind(Some("diskfull")),
+            Some(ErrorKind::DiskFull)
+        );
+        assert_eq!(parse_error_kind(Some("timeout")), Some(ErrorKind::Timeout));
+        assert_eq!(
+            parse_error_kind(Some("sourcemutated")),
+            Some(ErrorKind::SourceMutated)
+        );
+        assert_eq!(
+            parse_error_kind(Some("checksummismatch")),
+            Some(ErrorKind::ChecksumMismatch)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -78,7 +78,6 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    #[allow(dead_code)] // wire-mapping helper for frontend diagnostics
     pub fn as_str(self) -> &'static str {
         match self {
             ErrorKind::Auth => "auth",
@@ -95,6 +94,12 @@ impl ErrorKind {
             ErrorKind::ChecksumMismatch => "checksummismatch",
             ErrorKind::Other => "other",
         }
+    }
+
+    /// True when this error kind represents a transient transport drop or
+    /// timeout that is safe to retry automatically with backoff.
+    pub fn is_transient(self) -> bool {
+        matches!(self, ErrorKind::Unreachable | ErrorKind::Timeout)
     }
 }
 
@@ -188,22 +193,18 @@ impl BrowserError {
         Self::new(ErrorKind::Unsupported, message)
     }
 
-    #[allow(dead_code)]
     pub fn disk_full(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::DiskFull, message)
     }
 
-    #[allow(dead_code)]
     pub fn timeout(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Timeout, message)
     }
 
-    #[allow(dead_code)]
     pub fn source_mutated(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::SourceMutated, message)
     }
 
-    #[allow(dead_code)]
     pub fn checksum_mismatch(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::ChecksumMismatch, message)
     }
@@ -214,9 +215,8 @@ impl BrowserError {
 
     /// True when this error represents a transient transport drop or timeout
     /// that is safe to retry automatically with backoff.
-    #[allow(dead_code)]
     pub fn is_transient(&self) -> bool {
-        matches!(self.kind, ErrorKind::Unreachable | ErrorKind::Timeout)
+        self.kind.is_transient()
     }
 }
 
@@ -410,168 +410,7 @@ impl CopyRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum JobState {
-    Queued,
-    Running,
-    Done,
-    Failed,
-    Cancelled,
-}
-
-/// Queue-row snapshot for `browser_copy_jobs` re-sync and event payloads.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CopyJobSnapshot {
-    pub id: u64,
-    pub state: JobState,
-    /// Human label: "3 items → /Downloads @ studio-mac".
-    pub label: String,
-    pub pct: u8,
-    pub rate: String,
-    /// Name of the file currently streaming ("" between files).
-    pub file: String,
-    pub skipped: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<ErrorKind>,
-    /// Colliding names when `kind == exists` — drives the row Replace button.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub names: Option<Vec<String>>,
-    /// The original request, kept so a failed row's Replace re-enqueues the
-    /// identical job with `replace: true` (App.qml:227-242 port).
-    pub request: CopyRequest,
-    pub created: u64,
-    /// Structured indicator of whether this job may have modified the
-    /// destination folder (Finding #32: distinguishes preflight refusals from
-    /// completed or partially placed jobs).
-    #[serde(default)]
-    pub destination_changed: bool,
-    /// Monotonic per-job revision incremented on every state or progress
-    /// mutation in `JobRegistry` (Finding #40).
-    #[serde(default)]
-    pub rev: u64,
-}
-
-/// `browser-copy-event` payload — mirrors the plugin's event stream shapes
-/// (§1.3) with `jobId` added for the Rust-side registry.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CopyEvent {
-    pub job_id: u64,
-    /// "start" | "progress" | "done"
-    pub event: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rev: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub count: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pct: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rate: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skipped: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<ErrorKind>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub names: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancelled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub destination_changed: Option<bool>,
-}
-
-impl CopyEvent {
-    fn base(job_id: u64, event: &str) -> Self {
-        Self {
-            job_id,
-            event: event.to_string(),
-            rev: None,
-            count: None,
-            pct: None,
-            rate: None,
-            file: None,
-            ok: None,
-            skipped: None,
-            kind: None,
-            names: None,
-            error: None,
-            cancelled: None,
-            destination_changed: None,
-        }
-    }
-
-    pub fn with_rev(mut self, rev: u64) -> Self {
-        self.rev = Some(rev);
-        self
-    }
-
-    pub fn start(job_id: u64, count: u32) -> Self {
-        let mut e = Self::base(job_id, "start");
-        e.count = Some(count);
-        e
-    }
-
-    pub fn progress(job_id: u64, pct: u8, rate: String, file: String) -> Self {
-        let mut e = Self::base(job_id, "progress");
-        e.pct = Some(pct);
-        e.rate = Some(rate);
-        e.file = Some(file);
-        e
-    }
-
-    pub fn done_ok(job_id: u64, skipped: u32) -> Self {
-        let mut e = Self::base(job_id, "done");
-        e.ok = Some(true);
-        e.skipped = Some(skipped);
-        e.destination_changed = Some(true);
-        e
-    }
-
-    pub fn done_err(job_id: u64, err: &BrowserError) -> Self {
-        let mut e = Self::base(job_id, "done");
-        e.ok = Some(false);
-        e.error = Some(err.message.clone());
-        e.kind = Some(err.kind);
-        e.names = err.names.clone();
-        e.destination_changed = Some(err.destination_changed.unwrap_or(false));
-        e
-    }
-
-    pub fn done_cancelled(job_id: u64) -> Self {
-        Self::done_cancelled_with_changed(job_id, false)
-    }
-
-    pub fn done_cancelled_with_changed(job_id: u64, destination_changed: bool) -> Self {
-        let mut e = Self::base(job_id, "done");
-        e.ok = Some(false);
-        e.cancelled = Some(true);
-        e.error = Some("Cancelled".to_string());
-        e.destination_changed = Some(destination_changed);
-        e
-    }
-
-    /// Holistic Finding #26: preserve real cleanup/rollback/retained-path error
-    /// details on cancelled jobs instead of overwriting them with `"Cancelled"`.
-    pub fn done_cancelled_with_error(job_id: u64, err: &BrowserError) -> Self {
-        let mut e = Self::base(job_id, "done");
-        e.ok = Some(false);
-        e.cancelled = Some(true);
-        e.error = Some(err.message.clone());
-        e.kind = Some(err.kind);
-        e.names = err.names.clone();
-        e.destination_changed = Some(err.destination_changed.unwrap_or(false));
-        e
-    }
-}
+pub use commands::{CopyEvent, CopyJobSnapshot, FailedItemSnapshot, JobState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteOutcome {
@@ -1037,6 +876,11 @@ mod tests {
             assert_eq!(format!("\"{}\"", kind.as_str()), expected);
         }
 
+        assert!(ErrorKind::Unreachable.is_transient());
+        assert!(ErrorKind::Timeout.is_transient());
+        assert!(!ErrorKind::DiskFull.is_transient());
+        assert!(!ErrorKind::SourceMutated.is_transient());
+        assert!(!ErrorKind::ChecksumMismatch.is_transient());
         assert!(BrowserError::new(ErrorKind::Unreachable, "drop").is_transient());
         assert!(BrowserError::timeout("stall").is_transient());
         assert!(!BrowserError::disk_full("enospc").is_transient());

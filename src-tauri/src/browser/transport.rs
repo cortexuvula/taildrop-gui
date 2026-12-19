@@ -146,7 +146,6 @@ pub trait SftpTransport: Send + Sync {
     /// Open an existing file for reading starting at byte `offset` (for
     /// offset-resumed transfers). Default falls back to `open_read` when
     /// `offset == 0`, and returns `Unsupported` for non-zero offsets.
-    #[allow(dead_code)]
     async fn open_read_at(
         &self,
         path: &str,
@@ -170,7 +169,6 @@ pub trait SftpTransport: Send + Sync {
 
     /// Open an existing staged file for writing at byte `offset` without
     /// `O_EXCL` or `O_TRUNC` (for resumable transfers).
-    #[allow(dead_code)]
     async fn open_write_resume(
         &self,
         path: &str,
@@ -185,7 +183,6 @@ pub trait SftpTransport: Send + Sync {
     /// Query available free bytes for unprivileged users on the filesystem
     /// containing `path` (e.g. via `statvfs@openssh.com`). Returns `Ok(None)`
     /// when the server does not support the extension.
-    #[allow(dead_code)]
     async fn statvfs_avail(&self, path: &str) -> Result<Option<u64>, BrowserError> {
         let _ = path;
         Ok(None)
@@ -194,7 +191,6 @@ pub trait SftpTransport: Send + Sync {
     /// Compute the lowercase hex SHA-256 digest of `path` remotely via the
     /// SFTP `check-file-name` / `check-file-handle` extension when supported.
     /// Returns `Ok(None)` when the server does not support SHA-256 hashing.
-    #[allow(dead_code)]
     async fn check_file_sha256(&self, path: &str) -> Result<Option<String>, BrowserError> {
         let _ = path;
         Ok(None)

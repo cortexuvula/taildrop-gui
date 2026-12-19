@@ -187,13 +187,23 @@ fn io_err_kind(e: &std::io::Error) -> ErrorKind {
         Some(libc::EACCES) | Some(libc::EPERM) => ErrorKind::Denied,
         Some(libc::ENOENT) | Some(libc::ENOTDIR) => ErrorKind::Notfound,
         Some(libc::EEXIST) => ErrorKind::Exists,
-        _ => ErrorKind::Other,
+        Some(libc::ENOSPC) | Some(libc::EDQUOT) => ErrorKind::DiskFull,
+        Some(libc::ETIMEDOUT) => ErrorKind::Timeout,
+        _ => match e.kind() {
+            std::io::ErrorKind::StorageFull => ErrorKind::DiskFull,
+            std::io::ErrorKind::TimedOut => ErrorKind::Timeout,
+            _ => ErrorKind::Other,
+        },
     }
 }
 
 fn map_io(e: std::io::Error, what: &str) -> BrowserError {
-    let kind = io_err_kind(&e);
-    BrowserError::new(kind, format!("{what}: {e}"))
+    let msg = format!("{what}: {e}");
+    match io_err_kind(&e) {
+        ErrorKind::DiskFull => BrowserError::disk_full(msg),
+        ErrorKind::Timeout => BrowserError::timeout(msg),
+        kind => BrowserError::new(kind, msg),
+    }
 }
 
 /// Open a directory the copy will read from / write into (plugin open_top).
@@ -778,10 +788,9 @@ fn walk_at<'a>(
                 let fd = open_dir_at(pfd_dir.as_raw_fd(), &name_dir)
                     .map_err(|e| map_io(e, &format!("{rel_dir} changed")))?
                     .ok_or_else(|| {
-                        BrowserError::new(
-                            ErrorKind::Other,
-                            format!("{rel_dir} changed while it was being copied"),
-                        )
+                        BrowserError::source_mutated(format!(
+                            "{rel_dir} changed while it was being copied"
+                        ))
                     })?;
                 if let Ok(fst) = fstat_fd(fd.as_raw_fd()) {
                     #[allow(clippy::unnecessary_cast)]
@@ -852,10 +861,9 @@ fn walk_at<'a>(
                     if matches!(kind, ErrorKind::Denied | ErrorKind::Notfound) {
                         return Err(map_io(e, &format!("opening {rel_f}")));
                     }
-                    return Err(BrowserError::new(
-                        ErrorKind::Other,
-                        format!("{rel_f} changed while it was being copied"),
-                    ));
+                    return Err(BrowserError::source_mutated(format!(
+                        "{rel_f} changed while it was being copied"
+                    )));
                 }
                 // SAFETY: successful openat.
                 let owned = unsafe { OwnedFd::from_raw_fd(f) };
@@ -864,10 +872,9 @@ fn walk_at<'a>(
                 if fst.st_mode & libc::S_IFMT != libc::S_IFREG
                     || (fst.st_dev, fst.st_ino) != (st_dev, st_ino)
                 {
-                    return Err(BrowserError::new(
-                        ErrorKind::Other,
-                        format!("{rel_f} changed while it was being copied"),
-                    ));
+                    return Err(BrowserError::source_mutated(format!(
+                        "{rel_f} changed while it was being copied"
+                    )));
                 }
                 Ok((Arc::new(owned), fst))
             })
@@ -996,10 +1003,9 @@ fn walk_at<'a>(
             let post_size = post_st.st_size.max(0) as u64;
             let post_mtime_pair = stat_mtime_pair(&post_st);
             if post_size != orig_size || post_mtime_pair != orig_mtime_pair {
-                return Err(BrowserError::new(
-                    ErrorKind::Other,
-                    format!("Source file modified during transfer: {rel}"),
-                ));
+                return Err(BrowserError::source_mutated(format!(
+                    "Source file modified during transfer: {rel}"
+                )));
             }
 
             sink.file_end_verified(meta.mode, meta.mtime, Some(&full_sha256))
@@ -1034,6 +1040,10 @@ async fn stream_fd(
     let mut last_ckpt = start_offset;
     while done < size {
         if cancel.is_cancelled() {
+            if super::is_pause_preserving_stage() && done > last_ckpt {
+                let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+                ctx.checkpoint_progress(rel, size, mtime, done, &prefix_hex);
+            }
             return Err(BrowserError::new(ErrorKind::Other, "Cancelled"));
         }
         let want = std::cmp::min(size - done, CHUNK as u64) as usize;
@@ -1049,13 +1059,18 @@ async fn stream_fd(
         buf = returned_buf;
         let n = read_res?;
         if n == 0 {
-            return Err(BrowserError::new(
-                ErrorKind::Other,
-                format!("{rel} got shorter while it was being copied"),
-            ));
+            return Err(BrowserError::source_mutated(format!(
+                "{rel} got shorter while it was being copied"
+            )));
+        }
+        if let Err(e) = sink.file_chunk(&buf[..n]).await {
+            if e.is_transient() && done > last_ckpt {
+                let prefix_hex = sha256_hex_bytes(&hasher.clone().finalize());
+                ctx.checkpoint_progress(rel, size, mtime, done, &prefix_hex);
+            }
+            return Err(e);
         }
         hasher.update(&buf[..n]);
-        sink.file_chunk(&buf[..n]).await?;
         prog.add(n as u64, rel);
         done += n as u64;
         if done.saturating_sub(last_ckpt) >= CHECKPOINT_INTERVAL_BYTES && done < size {
@@ -2289,7 +2304,7 @@ impl CopySink for LocalSink {
                     Ok(())
                 })
                 .await;
-                return Err(BrowserError::other(format!(
+                return Err(BrowserError::checksum_mismatch(format!(
                     "SHA-256 checksum mismatch for {rel_label}: expected {norm}, got {actual}"
                 ))
                 .with_agent_rc(AGENT_RC_CHECKSUM_MISMATCH));
@@ -2304,7 +2319,7 @@ impl CopySink for LocalSink {
         let norm = validate_sha256_hex(sha256_hex)?;
         if let Some(ref actual) = self.last_file_sha256 {
             if actual != &norm {
-                return Err(BrowserError::other(format!(
+                return Err(BrowserError::checksum_mismatch(format!(
                     "SHA-256 checksum mismatch: expected {norm}, got {actual}"
                 ))
                 .with_agent_rc(AGENT_RC_CHECKSUM_MISMATCH));
