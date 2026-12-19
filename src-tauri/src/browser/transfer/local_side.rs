@@ -897,7 +897,7 @@ fn walk_at<'a>(
             let orig_mtime_pair = stat_mtime_pair(&fst);
             let meta = FileMeta {
                 size: orig_size,
-                mode: fst.st_mode as u32 & 0o7777,
+                mode: u32::from(fst.st_mode) & 0o7777,
                 mtime: orig_mtime_pair.0,
             };
 

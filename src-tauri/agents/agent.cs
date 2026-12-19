@@ -734,9 +734,17 @@ namespace TailFiles
             byte[] buf = new byte[262144];
             while (n > 0)
             {
-                int k = (int)Math.Min(n, buf.Length), w;
-                Exact(buf, k);
+                if (inPos == inLen)
+                {
+                    inLen = input.Read(inBuf, 0, inBuf.Length);
+                    inPos = 0;
+                    if (inLen <= 0) { inLen = 0; throw new Stop("short input", 2); }
+                }
+                int k = (int)Math.Min(n, (long)(inLen - inPos));
+                Buffer.BlockCopy(inBuf, inPos, buf, 0, k);
+                inPos += k;
                 sha.TransformBlock(buf, 0, k, null, 0);
+                int w;
                 if (!WriteFile(h, buf, k, out w, IntPtr.Zero) || w != k)
                     throw new Stop("Can't write " + rel + ": " + new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message, 1);
                 n -= k;

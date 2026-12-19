@@ -339,7 +339,7 @@ const UPSTREAM_AGENT_SHA256: &str =
     "cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133";
 /// Pin of the ACTIVE successor bytes (owner-approved busy-file replacement
 /// divergence + Agent Protocol v2; see agents/THIRD_PARTY.md for the reviewed delta).
-const AGENT_CS_SHA256: &str = "36eae89f5aab8a1988401b088f41098a8a2c943ebad02f2b3f3c5e914758915d";
+const AGENT_CS_SHA256: &str = "b2cf945f53d86dc11c0b4ce84f9fb5bf72d69b2637b71bf51756b6e7b8da4262";
 
 #[test]
 fn vendored_csharp_upstream_reference_is_immutable() {
