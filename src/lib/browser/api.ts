@@ -24,6 +24,7 @@ import type {
 import {
   sanitizeBrowserConfig,
   sanitizeCopyEvent,
+  sanitizeJob,
   sanitizeJobs,
   sanitizeKnownHosts,
   sanitizeListing,
@@ -77,6 +78,38 @@ export async function browserCancelCopy(jobId: number): Promise<void> {
 
 export async function browserCopyJobs(): Promise<CopyJobSnapshot[]> {
   return sanitizeJobs(await call<unknown>("browser_copy_jobs"));
+}
+
+/** Retry a failed/cancelled copy job, or only its failed items when `onlyFailed` is true. */
+export async function browserCopyRetry(
+  id: number | string,
+  onlyFailed?: boolean,
+): Promise<CopyJobSnapshot> {
+  const raw = await call<unknown>("browser_copy_retry", {
+    id,
+    onlyFailed: onlyFailed ?? false,
+  });
+  if (raw === null || raw === undefined) {
+    throw toBrowserError({
+      message: "Command browser_copy_retry not found",
+      kind: "unsupported",
+    });
+  }
+  const job = sanitizeJob(raw);
+  if (!job) {
+    throw toBrowserError(new Error("The retried copy job came back malformed"));
+  }
+  return job;
+}
+
+/** Pause a queued, running, or retrying copy job. */
+export async function browserCopyPause(id: number | string): Promise<void> {
+  await call<void>("browser_copy_pause", { id });
+}
+
+/** Resume a paused copy job. */
+export async function browserCopyResume(id: number | string): Promise<void> {
+  await call<void>("browser_copy_resume", { id });
 }
 
 export async function browserMkdir(

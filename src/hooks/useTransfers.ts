@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef, type RefObject } from "react"
 import type React from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Peer, TransferRecord, AppSettings } from "../types";
+import type { Peer, TransferRecord, AppSettings, SendProgressEvent } from "../types";
 import { logger } from "../lib/logger";
 import { toErrorMsg } from "../lib/toErrorMsg";
 import { loadStored, saveStored } from "../lib/storage";
@@ -11,8 +11,87 @@ import { newId } from "../lib/id";
 import type { IncomingBridge } from "./useIncomingFiles";
 
 const MAX_TRANSFER_HISTORY = 200;
+export const MAX_SEND_ATTEMPTS = 3;
+const SEND_RETRY_BASE_DELAYS_MS = [1_500, 4_000] as const;
+
 const isActive = (record: TransferRecord) =>
   record.status === "pending" || record.status === "sending" || record.status === "receiving";
+
+/** Sanitize optional persisted send/progress fields loaded from localStorage. */
+function sanitizeTransferFields(record: TransferRecord): TransferRecord {
+  const clean: TransferRecord = {
+    id: record.id,
+    filename: record.filename,
+    peerName: record.peerName,
+    direction: record.direction,
+    timestamp: record.timestamp,
+    status: record.status,
+  };
+  if (typeof record.error === "string") clean.error = record.error;
+  if (typeof record.progress === "number" && Number.isFinite(record.progress)) clean.progress = record.progress;
+  if (typeof record.bytesSent === "number" && Number.isFinite(record.bytesSent) && record.bytesSent >= 0) {
+    clean.bytesSent = record.bytesSent;
+  }
+  if (typeof record.totalBytes === "number" && Number.isFinite(record.totalBytes) && record.totalBytes >= 0) {
+    clean.totalBytes = record.totalBytes;
+  }
+  if (typeof record.filePath === "string" && record.filePath.length > 0) clean.filePath = record.filePath;
+  if (typeof record.peerId === "string" && record.peerId.length > 0) clean.peerId = record.peerId;
+  if (typeof record.peerMachineName === "string" && record.peerMachineName.length > 0) {
+    clean.peerMachineName = record.peerMachineName;
+  }
+  if (typeof record.attempt === "number" && Number.isFinite(record.attempt) && record.attempt >= 1) {
+    clean.attempt = Math.trunc(record.attempt);
+  }
+  if (typeof record.maxAttempts === "number" && Number.isFinite(record.maxAttempts) && record.maxAttempts >= 1) {
+    clean.maxAttempts = Math.trunc(record.maxAttempts);
+  }
+  if (typeof record.receiveId === "string" && record.receiveId.length > 0) clean.receiveId = record.receiveId;
+  if (typeof record.savedPath === "string" && record.savedPath.length > 0) clean.savedPath = record.savedPath;
+  return clean;
+}
+
+const PERMANENT_SEND_ERROR_RE =
+  /permission denied|access denied|eacces|eperm|no such file|file not found|enoent|disk full|no space left|insufficient disk space|enospc|cancelled|canceled|update is waiting|source file modified|is a directory|not a regular file|invalid path/i;
+
+const TRANSIENT_SEND_ERROR_RE =
+  /timeout|timed out|etimedout|connection reset|econnreset|connection refused|econnrefused|connection closed|broken pipe|epipe|unreachable|network|temporarily unavailable|eagain|ewouldblock|unexpected eof|\beof\b|socket closed|peer offline|derp|stall|\b502\b|\b503\b|\b504\b|\b429\b|try again|i\/o error/i;
+
+/** Classify outbound send errors that benefit from automatic jittered retry. */
+export function isTransientSendError(errorMsg: string): boolean {
+  if (!errorMsg || PERMANENT_SEND_ERROR_RE.test(errorMsg)) return false;
+  return TRANSIENT_SEND_ERROR_RE.test(errorMsg);
+}
+
+function jitteredRetryDelayMs(attemptIndex: number): number {
+  const base = SEND_RETRY_BASE_DELAYS_MS[Math.min(attemptIndex, SEND_RETRY_BASE_DELAYS_MS.length - 1)];
+  const factor = 0.8 + Math.random() * 0.4;
+  return Math.max(250, Math.round(base * factor));
+}
+
+function sanitizeSendProgress(raw: unknown): SendProgressEvent | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.transferId !== "string" || obj.transferId.length === 0) return null;
+  const bytesSent = typeof obj.bytesSent === "number" && Number.isFinite(obj.bytesSent) && obj.bytesSent >= 0
+    ? obj.bytesSent
+    : undefined;
+  const totalBytes = typeof obj.totalBytes === "number" && Number.isFinite(obj.totalBytes) && obj.totalBytes >= 0
+    ? obj.totalBytes
+    : undefined;
+  const rawProgress = typeof obj.progress === "number" && Number.isFinite(obj.progress)
+    ? obj.progress
+    : bytesSent !== undefined && totalBytes !== undefined && totalBytes > 0
+      ? (bytesSent / totalBytes) * 100
+      : undefined;
+  if (bytesSent === undefined || totalBytes === undefined || rawProgress === undefined) return null;
+  return {
+    transferId: obj.transferId,
+    bytesSent,
+    totalBytes,
+    progress: Math.max(0, Math.min(100, Math.round(rawProgress))),
+  };
+}
 
 /** Active work is never part of the completed-history budget. */
 export function pruneTransferHistory(records: TransferRecord[], limit = MAX_TRANSFER_HISTORY): TransferRecord[] {
@@ -58,6 +137,8 @@ export interface UseTransfersResult {
   /** Exposed so the facade can wire useIncomingFiles' auto-accept path. */
   setTransfers: React.Dispatch<React.SetStateAction<TransferRecord[]>>;
   sendFile: (peer: Peer, filePaths: string[]) => Promise<void>;
+  retrySend: (id: string) => Promise<void>;
+  cancelSend: (id: string) => Promise<void>;
   acceptFile: (name: string) => Promise<string | undefined>;
   beginFrontendDrain: () => Promise<void>;
   cancelFrontendDrain: () => void;
@@ -74,16 +155,23 @@ export interface UseTransfersResult {
  *   rewritten as errors: their real outcome is unknown (the transfer may
  *   have completed after the app closed), and inventing a failure that may
  *   not have happened is worse than dropping the row.
+ * - Failed/cancelled outbound records retain `filePath` and `peerId` so they
+ *   can be retried with one click even across reloads.
  * - Persists debounced state to localStorage on change (pruning on quota
  *   errors).
- * - Listens for backend `transfer-progress` events and updates progress.
+ * - Listens for real `send-progress` events (preferred over legacy simulated
+ *   `transfer-progress` events).
  */
 export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
   const { settingsRef, onSendErrorRef, incomingBridgeRef } = options;
 
   const [transfers, setTransfersState] = useState<TransferRecord[]>(() => {
     const stored = loadStored<unknown>("taildrop-transfers");
-    return pruneTransferHistory(sanitizeTransfers(stored).filter((t) => !isActive(t)));
+    return pruneTransferHistory(
+      sanitizeTransfers(stored)
+        .filter((t) => !isActive(t))
+        .map(sanitizeTransferFields),
+    );
   });
 
   // Mutate the mirror BEFORE scheduling React work: drain may finish before
@@ -126,12 +214,18 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
   // Lifecycle guard: send/accept callbacks settle asynchronously and must not
   // touch state after unmount.
   const mountedRef = useRef(true);
-  const sendQueueRef = useRef<Array<{ run: () => Promise<void>; finish: () => void }>>([]);
+  const sendQueueRef = useRef<Array<{ id: string; run: () => Promise<void>; finish: () => void }>>([]);
   const activeSendsRef = useRef(0);
+  const cancelledSendsRef = useRef(new Set<string>());
+  const retryWaitCancelsRef = useRef(new Map<string, () => void>());
+  const realProgressIdsRef = useRef(new Set<string>());
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      for (const wake of retryWaitCancelsRef.current.values()) wake();
+      retryWaitCancelsRef.current.clear();
       for (const queued of sendQueueRef.current.splice(0)) queued.finish();
     };
   }, []);
@@ -145,15 +239,44 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
     return () => clearTimeout(persistenceTimerRef.current);
   }, [transfers, flushTransferPersistence]);
 
-  // Listen for transfer progress events from the Rust backend.
+  // Listen for real byte-level `send-progress` events and fallback legacy
+  // `transfer-progress` events from the Rust backend.
   useEffect(() => {
-    const unlistenPromise = listen<{ transferId: string; progress: number }>(
+    const unlistenSendProgress = listen<unknown>("send-progress", (event) => {
+      const parsed = sanitizeSendProgress(event.payload);
+      if (!parsed) return;
+      realProgressIdsRef.current.add(parsed.transferId);
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.id === parsed.transferId && isActive(t)
+            ? {
+                ...t,
+                progress: parsed.progress,
+                bytesSent: parsed.bytesSent,
+                totalBytes: parsed.totalBytes,
+              }
+            : t,
+        ),
+      );
+    });
+    const unlistenLegacyProgress = listen<{ transferId: string; progress: number }>(
       "transfer-progress",
       (event) => {
+        const payload = event.payload;
+        if (
+          !payload ||
+          typeof payload.transferId !== "string" ||
+          typeof payload.progress !== "number" ||
+          !Number.isFinite(payload.progress)
+        ) {
+          return;
+        }
+        // Prefer real byte-level `send-progress` over simulated stepped jumps.
+        if (realProgressIdsRef.current.has(payload.transferId)) return;
         setTransfers((prev) =>
           prev.map((t) =>
-            t.id === event.payload.transferId
-              ? { ...t, progress: event.payload.progress }
+            t.id === payload.transferId && isActive(t)
+              ? { ...t, progress: Math.max(0, Math.min(100, payload.progress)) }
               : t,
           ),
         );
@@ -161,9 +284,10 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
     );
     return () => {
       // Swallow rejections from a failed listen() or a throwing unlisten fn.
-      unlistenPromise.then((fn) => fn()).catch(() => {});
+      unlistenSendProgress.then((fn) => fn()).catch(() => {});
+      unlistenLegacyProgress.then((fn) => fn()).catch(() => {});
     };
-  }, []);
+  }, [setTransfers]);
 
   const pumpSends = useCallback(function pump() {
     while (mountedRef.current && activeSendsRef.current < MAX_CONCURRENT_SENDS && sendQueueRef.current.length > 0) {
@@ -177,13 +301,159 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
     }
   }, []);
 
+  const waitForRetry = useCallback((transferId: string, delayMs: number): Promise<void> => {
+    return new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        retryWaitCancelsRef.current.delete(transferId);
+        resolve();
+      };
+      const timer = setTimeout(finish, delayMs);
+      retryWaitCancelsRef.current.set(transferId, finish);
+    });
+  }, []);
+
+  const executeSend = useCallback(
+    async ({
+      record,
+      filePath,
+      peerId,
+      peerMachineName,
+    }: {
+      record: TransferRecord;
+      filePath: string;
+      peerId: string;
+      peerMachineName: string;
+    }) => {
+      for (let attempt = 1; attempt <= MAX_SEND_ATTEMPTS; attempt++) {
+        if (!mountedRef.current) return;
+        if (cancelledSendsRef.current.has(record.id)) {
+          realProgressIdsRef.current.delete(record.id);
+          setTransfers((prev) =>
+            settleTransfer(prev, {
+              ...record,
+              status: "cancelled",
+              error: undefined,
+            }),
+          );
+          return;
+        }
+        setTransfers((prev) =>
+          prev.map((entry) =>
+            entry.id === record.id
+              ? {
+                  ...entry,
+                  status: "sending",
+                  error: undefined,
+                  attempt,
+                  maxAttempts: MAX_SEND_ATTEMPTS,
+                }
+              : entry,
+          ),
+        );
+        try {
+          await invoke("send_file", {
+            transferId: record.id,
+            peerId,
+            peerName: peerMachineName,
+            filePath,
+          });
+          if (!mountedRef.current) return;
+          realProgressIdsRef.current.delete(record.id);
+          if (cancelledSendsRef.current.has(record.id)) {
+            setTransfers((prev) =>
+              settleTransfer(prev, {
+                ...record,
+                status: "cancelled",
+                error: undefined,
+              }),
+            );
+            return;
+          }
+          setTransfers((prev) =>
+            settleTransfer(prev, {
+              ...record,
+              status: "success",
+              progress: 100,
+              error: undefined,
+              attempt,
+              maxAttempts: MAX_SEND_ATTEMPTS,
+            }),
+          );
+          return;
+        } catch (e) {
+          if (!mountedRef.current) return;
+          if (cancelledSendsRef.current.has(record.id)) {
+            realProgressIdsRef.current.delete(record.id);
+            setTransfers((prev) =>
+              settleTransfer(prev, {
+                ...record,
+                status: "cancelled",
+                error: undefined,
+              }),
+            );
+            return;
+          }
+          const errorStr = toErrorMsg(e);
+          const shouldRetry =
+            attempt < MAX_SEND_ATTEMPTS &&
+            !drainingRef.current &&
+            isTransientSendError(errorStr);
+          if (shouldRetry) {
+            realProgressIdsRef.current.delete(record.id);
+            const delayMs = jitteredRetryDelayMs(attempt - 1);
+            logger.debug(
+              "useTransfers",
+              `Transient send error on ${record.filename} (attempt ${attempt}/${MAX_SEND_ATTEMPTS}), retrying in ${delayMs}ms:`,
+              errorStr,
+            );
+            setTransfers((prev) =>
+              prev.map((entry) =>
+                entry.id === record.id
+                  ? {
+                      ...entry,
+                      status: "sending",
+                      progress: 0,
+                      bytesSent: undefined,
+                      totalBytes: undefined,
+                      attempt: attempt + 1,
+                      maxAttempts: MAX_SEND_ATTEMPTS,
+                    }
+                  : entry,
+              ),
+            );
+            await waitForRetry(record.id, delayMs);
+            continue;
+          }
+          realProgressIdsRef.current.delete(record.id);
+          setTransfers((prev) =>
+            settleTransfer(prev, {
+              ...record,
+              status: "error",
+              error: errorStr,
+              attempt,
+              maxAttempts: MAX_SEND_ATTEMPTS,
+            }),
+          );
+          onSendErrorRef.current?.({
+            filename: record.filename,
+            error: errorStr,
+            direction: "sent",
+          });
+          return;
+        }
+      }
+    },
+    [onSendErrorRef, setTransfers, waitForRetry],
+  );
+
   // Bug #2: send file paths instead of file data
   // Bug #3: send both peer.id (for localapi) and peer.hostname (for CLI)
   // Bug #10: cap transfer history
   const sendFile = useCallback(
     async (peer: Peer, filePaths: string[]) => {
       if (drainingRef.current) return;
-      // Create transfer records upfront
+      // Create transfer records upfront, persisting filePath/peerId for one-click Retry.
       const records = filePaths.map((filePath) => {
         const filename = filePath.split(/[\\/]/).pop() || "file";
         const id = newId();
@@ -192,53 +462,122 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
             id,
             filename,
             peerName: peer.display_name,
+            peerId: peer.id,
+            peerMachineName: peer.machine_name,
+            filePath,
             direction: "sent" as const,
             timestamp: Date.now(),
             status: "pending" as const,
           },
           filePath,
+          peerId: peer.id,
+          peerMachineName: peer.machine_name,
         };
       });
       setTransfers((prev) =>
         pruneTransferHistory([...records.map((r) => r.record), ...prev]),
       );
 
-      const sendOne = async ({
-        record,
-        filePath,
-      }: {
-        record: TransferRecord;
-        filePath: string;
-      }) => {
-        try {
-          setTransfers((prev) => prev.map((entry) => entry.id === record.id ? { ...entry, status: "sending" } : entry));
-          await invoke("send_file", {
-            transferId: record.id,
-            peerId: peer.id,
-            peerName: peer.machine_name,
-            filePath,
-          });
-          if (!mountedRef.current) return;
-          setTransfers((prev) => settleTransfer(prev, { ...record, status: "success" }));
-        } catch (e) {
-          if (!mountedRef.current) return;
-          const errorStr = toErrorMsg(e);
-          setTransfers((prev) => settleTransfer(prev, { ...record, status: "error", error: errorStr }));
-          onSendErrorRef.current?.({
-            filename: record.filename,
-            error: errorStr,
-            direction: "sent",
-          });
-        }
-      };
-
-      const completion = records.map((entry) => new Promise<void>((finish) => {
-        sendQueueRef.current.push({ run: () => sendOne(entry), finish });
-      }));
+      const completion = records.map(
+        (entry) =>
+          new Promise<void>((finish) => {
+            sendQueueRef.current.push({
+              id: entry.record.id,
+              run: () => executeSend(entry),
+              finish,
+            });
+          }),
+      );
       pumpSends();
       await track(Promise.all(completion));
     },
-    [onSendErrorRef, pumpSends, track],
+    [executeSend, pumpSends, setTransfers, track],
+  );
+
+  /** Retry a failed or cancelled outbound send using its persisted filePath and peerId. */
+  const retrySend = useCallback(
+    async (id: string) => {
+      if (drainingRef.current) return;
+      const existing = transfersRef.current.find((t) => t.id === id);
+      if (
+        !existing ||
+        existing.direction !== "sent" ||
+        (existing.status !== "error" && existing.status !== "cancelled") ||
+        !existing.filePath ||
+        !existing.peerId
+      ) {
+        return;
+      }
+      cancelledSendsRef.current.delete(id);
+      realProgressIdsRef.current.delete(id);
+      const retryRecord: TransferRecord = {
+        ...existing,
+        status: "pending",
+        error: undefined,
+        progress: 0,
+        bytesSent: undefined,
+        totalBytes: undefined,
+        attempt: 1,
+        maxAttempts: MAX_SEND_ATTEMPTS,
+        timestamp: Date.now(),
+      };
+      setTransfers((prev) =>
+        pruneTransferHistory([retryRecord, ...prev.filter((t) => t.id !== id)]),
+      );
+
+      const completion = new Promise<void>((finish) => {
+        sendQueueRef.current.push({
+          id: retryRecord.id,
+          run: () =>
+            executeSend({
+              record: retryRecord,
+              filePath: existing.filePath!,
+              peerId: existing.peerId!,
+              peerMachineName: existing.peerMachineName ?? existing.peerName,
+            }),
+          finish,
+        });
+      });
+      pumpSends();
+      await track(completion);
+    },
+    [executeSend, pumpSends, setTransfers, track],
+  );
+
+  /** Cancel a queued, active, or retrying outbound send (gracefully handles older backends). */
+  const cancelSend = useCallback(
+    async (id: string) => {
+      cancelledSendsRef.current.add(id);
+      realProgressIdsRef.current.delete(id);
+
+      // Dequeue immediately if still waiting for a concurrency slot.
+      const queueIdx = sendQueueRef.current.findIndex((entry) => entry.id === id);
+      if (queueIdx >= 0) {
+        const [removed] = sendQueueRef.current.splice(queueIdx, 1);
+        removed.finish();
+      }
+
+      // Abort any pending automatic-retry backoff timer immediately.
+      retryWaitCancelsRef.current.get(id)?.();
+
+      const existing = transfersRef.current.find((t) => t.id === id);
+      if (existing && isActive(existing)) {
+        setTransfers((prev) =>
+          settleTransfer(prev, {
+            ...existing,
+            status: "cancelled",
+            error: undefined,
+          }),
+        );
+      }
+
+      try {
+        await invoke("cancel_send", { transferId: id });
+      } catch (e) {
+        logger.debug("useTransfers", "cancel_send unsupported or failed:", toErrorMsg(e));
+      }
+    },
+    [setTransfers],
   );
 
   // Accept an incoming file.
@@ -284,7 +623,17 @@ export function useTransfers(options: UseTransfersOptions): UseTransfersResult {
         return undefined;
       }
     })());
-  }, [incomingBridgeRef, onSendErrorRef, settingsRef, track]);
+  }, [incomingBridgeRef, onSendErrorRef, settingsRef, setTransfers, track]);
 
-  return { transfers, setTransfers, sendFile, acceptFile, beginFrontendDrain, cancelFrontendDrain, flushTransferPersistence };
+  return {
+    transfers,
+    setTransfers,
+    sendFile,
+    retrySend,
+    cancelSend,
+    acceptFile,
+    beginFrontendDrain,
+    cancelFrontendDrain,
+    flushTransferPersistence,
+  };
 }

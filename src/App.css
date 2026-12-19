@@ -376,7 +376,8 @@ body {
   background: var(--action-hover);
 }
 
-.btn-discard {
+.btn-discard,
+.btn-cancel-send {
   background: transparent;
   color: var(--text-muted);
   border: 1px solid var(--border);
@@ -386,9 +387,18 @@ body {
   cursor: pointer;
 }
 
-.btn-discard:hover {
+.btn-discard:hover,
+.btn-cancel-send:hover {
   color: var(--red);
   border-color: var(--red);
+}
+
+.btn-retry:disabled,
+.btn-recover:disabled,
+.btn-discard:disabled,
+.btn-cancel-send:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* ===== Staging recovery: compact notice + review dialog ===== */
@@ -1064,6 +1074,7 @@ body {
 }
 
 .transfer-info {
+  flex: 1;
   min-width: 0;
 }
 
@@ -1077,6 +1088,42 @@ body {
 .transfer-meta {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.transfer-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.transfer-progress-bar {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--bg-hover);
+  overflow: hidden;
+  min-width: 60px;
+}
+
+.transfer-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: 2px;
+  transition: width 0.2s ease-out;
+}
+
+.transfer-progress-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.transfer-retry-note {
+  font-size: 11px;
+  color: var(--orange);
+  margin-top: 2px;
 }
 
 .transfer-error {
@@ -2417,8 +2464,11 @@ body {
 }
 
 .queue-glyph.done { color: var(--green); }
-.queue-glyph.failed { color: var(--red); }
-.queue-glyph.cancelled { color: var(--text-muted); }
+.queue-glyph.failed,
+.queue-glyph.error { color: var(--red); }
+.queue-glyph.cancelled,
+.queue-glyph.paused { color: var(--text-muted); }
+.queue-glyph.retrying { color: var(--orange); }
 
 .queue-label {
   max-width: 45%;
@@ -2457,6 +2507,14 @@ body {
   transition: width 0.2s ease-out;
 }
 
+.queue-bar-retrying {
+  background: var(--orange);
+}
+
+.queue-bar-paused {
+  background: var(--text-muted);
+}
+
 .queue-pct,
 .queue-rate {
   color: var(--text-secondary);
@@ -2475,12 +2533,54 @@ body {
 
 .queue-failed,
 .queue-done,
-.queue-cancelled {
+.queue-cancelled,
+.queue-retrying,
+.queue-paused {
   display: flex;
   align-items: center;
   gap: 8px;
   flex: 1;
   min-width: 0;
+}
+
+.queue-retry-status {
+  color: var(--orange);
+  font-size: 0.76rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.queue-paused-label {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  white-space: nowrap;
+}
+
+.queue-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.7rem;
+  font-weight: 500;
+  line-height: 1.3;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.queue-badge-verified {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--green) 35%, transparent);
+}
+
+.queue-badge-resumed {
+  color: var(--accent-hover);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 .queue-error {
@@ -2520,6 +2620,23 @@ body {
 .queue-btn-replace {
   color: var(--orange);
   border-color: color-mix(in srgb, var(--orange) 40%, transparent);
+}
+
+.queue-btn-retry,
+.queue-btn-resume {
+  color: var(--accent-hover);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.queue-btn-retry:hover,
+.queue-btn-resume:hover {
+  color: var(--text-primary);
+  border-color: var(--accent);
+}
+
+.queue-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .queue-btn:focus-visible {

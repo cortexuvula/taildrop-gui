@@ -38,10 +38,35 @@ export interface TransferRecord {
   status: TransferStatus;
   error?: string;
   progress?: number;
+  /** Real bytes sent so far (from `send-progress` events). */
+  bytesSent?: number;
+  /** Total file size in bytes (from `send-progress` events). */
+  totalBytes?: number;
+  /** Persisted local source file path for outbound sends (enables one-click Retry). */
+  filePath?: string;
+  /** Persisted Tailscale peer ID for outbound sends (enables one-click Retry). */
+  peerId?: string;
+  /** Persisted peer machine/host name for CLI fallback on retry. */
+  peerMachineName?: string;
+  /** Current automatic retry attempt (1-based) on transient outbound send errors. */
+  attempt?: number;
+  /** Maximum automatic retry attempts for outbound sends. */
+  maxAttempts?: number;
   /** Stable client-generated correlation ID passed to accept_file. */
   receiveId?: string;
   /** Landing path returned by accept_file on completion. */
   savedPath?: string;
+}
+
+/** Alias for TransferRecord. */
+export type TransferItem = TransferRecord;
+
+/** Real byte-level progress payload emitted on the `send-progress` Tauri event. */
+export interface SendProgressEvent {
+  transferId: string;
+  bytesSent: number;
+  totalBytes: number;
+  progress: number;
 }
 
 export interface AppSettings {

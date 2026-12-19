@@ -13,6 +13,12 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useBrowserTransfers } from "../useBrowserTransfers";
+import {
+  isActiveJobState,
+  isFailedJobState,
+  sanitizeCopyEvent,
+  sanitizeJobs,
+} from "../../lib/browser/guards";
 import type { CopyEvent, CopyJobSnapshot } from "../../types/browser";
 
 const mockInvoke = vi.mocked(invoke);
@@ -189,5 +195,195 @@ describe("useBrowserTransfers", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("retry invokes browser_copy_retry with id & onlyFailed, and falls back to browser_copy when unsupported", async () => {
+    const failedJob = job({
+      id: 4,
+      state: "failed",
+      error: "connection reset",
+      failedItems: [
+        { name: "b.txt", error: "permission denied", kind: "denied" },
+      ],
+      request: {
+        ...job().request,
+        names: ["a.txt", "b.txt"],
+      },
+    });
+    const retriedSnap = job({ id: 4, state: "queued", pct: 0, rev: 2 });
+
+    // Case 1: backend supports browser_copy_retry
+    mockInvoke.mockImplementation((async (cmd: string) => {
+      if (cmd === "browser_copy_jobs") return [failedJob];
+      if (cmd === "browser_copy_retry") return retriedSnap;
+      return null;
+    }) as unknown as typeof invoke);
+
+    const { result } = renderHook(() => useBrowserTransfers());
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1));
+
+    await act(async () => {
+      await result.current.retry(4, false);
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("browser_copy_retry", {
+      id: 4,
+      onlyFailed: false,
+    });
+
+    await act(async () => {
+      await result.current.retry(4, true);
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("browser_copy_retry", {
+      id: 4,
+      onlyFailed: true,
+    });
+
+    // Case 2: older backend/mock rejects with unknown command -> falls back to browser_copy
+    mockInvoke.mockImplementation((async (cmd: string) => {
+      if (cmd === "browser_copy_jobs") return [failedJob];
+      if (cmd === "browser_copy_retry") throw new Error("Command browser_copy_retry not found");
+      if (cmd === "browser_copy") return 99;
+      return null;
+    }) as unknown as typeof invoke);
+
+    await act(async () => {
+      const res = await result.current.retry(4, true);
+      expect(res).toBe(99);
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("browser_copy", {
+      job: { ...failedJob.request, names: ["b.txt"] },
+    });
+
+    // Case 3: real backend error (non-unsupported) surfaces in actionErrors and does NOT fall back
+    mockInvoke.mockImplementation((async (cmd: string) => {
+      if (cmd === "browser_copy_jobs") return [failedJob];
+      if (cmd === "browser_copy_retry") throw { kind: "denied", message: "Permission denied" };
+      if (cmd === "browser_copy") return 100;
+      return null;
+    }) as unknown as typeof invoke);
+
+    const copyCallsBefore = mockInvoke.mock.calls.filter(([c]) => c === "browser_copy").length;
+    await act(async () => {
+      await result.current.retry(4, false);
+    });
+    expect(mockInvoke.mock.calls.filter(([c]) => c === "browser_copy")).toHaveLength(copyCallsBefore);
+    expect(result.current.actionErrors[4]).toContain("Permission denied");
+  });
+
+  it("pause and resume invoke browser_copy_pause and browser_copy_resume and keep retrying/paused non-terminal", async () => {
+    const retryingJob = job({
+      id: 2,
+      state: "retrying",
+      attempt: 2,
+      maxAttempts: 5,
+      nextRetryAtMs: Date.now() + 5000,
+      resumedBytes: 1024,
+      rev: 3,
+    });
+    const pausedJob = job({ id: 3, state: "paused", pct: 45, rev: 1 });
+    mockInvoke.mockImplementation((async (cmd: string) => {
+      if (cmd === "browser_copy_jobs") return [retryingJob, pausedJob];
+      return null;
+    }) as unknown as typeof invoke);
+
+    const { result } = renderHook(() => useBrowserTransfers());
+    await waitFor(() => expect(result.current.jobs).toHaveLength(2));
+
+    // Dismissing retrying or paused jobs must not hide them (active/non-terminal).
+    act(() => {
+      result.current.dismiss(2);
+      result.current.dismiss(3);
+    });
+    expect(result.current.jobs).toHaveLength(2);
+
+    await act(async () => {
+      await result.current.pause(2);
+      await result.current.resume(3);
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("browser_copy_pause", { id: 2 });
+    expect(mockInvoke).toHaveBeenCalledWith("browser_copy_resume", { id: 3 });
+
+    // Live retrying/paused/resumed/done events patch metadata in place.
+    emit({
+      jobId: 2,
+      event: "paused",
+      rev: 4,
+    });
+    expect(result.current.jobs.find((j) => j.id === 2)?.state).toBe("paused");
+
+    emit({
+      jobId: 2,
+      event: "done",
+      ok: true,
+      pct: 100,
+      verified: "end_to_end",
+      resumedBytes: 2048,
+      rev: 5,
+    });
+    const finished = result.current.jobs.find((j) => j.id === 2);
+    expect(finished?.state).toBe("done");
+    expect(finished?.verified).toBe("end_to_end");
+    expect(finished?.resumedBytes).toBe(2048);
+  });
+
+  it("guards.ts sanitizes new CopyStatus states, reliability fields, failedItems, and CopyEvents", () => {
+    expect(isActiveJobState("queued")).toBe(true);
+    expect(isActiveJobState("running")).toBe(true);
+    expect(isActiveJobState("retrying")).toBe(true);
+    expect(isActiveJobState("paused")).toBe(true);
+    expect(isActiveJobState("done")).toBe(false);
+    expect(isActiveJobState("error")).toBe(false);
+    expect(isActiveJobState("failed")).toBe(false);
+    expect(isActiveJobState("cancelled")).toBe(false);
+    expect(isFailedJobState("failed")).toBe(true);
+    expect(isFailedJobState("error")).toBe(true);
+
+    const richJob = job({
+      state: "retrying",
+      attempt: 2,
+      maxAttempts: 5,
+      nextRetryAtMs: 1700000005000,
+      resumedBytes: 4096,
+      bytesTransferred: 4096,
+      totalBytes: 10240,
+      verified: "end_to_end",
+      kind: "timeout",
+      failedItems: [
+        { name: "ok.bin", error: "denied", kind: "denied" },
+        // malformed entry should be filtered out, not crash or drop valid items
+        { name: "", error: "bad" },
+      ],
+    });
+    const cleaned = sanitizeJobs([
+      richJob,
+      { ...job(), state: "error", kind: "diskfull" },
+      { ...job(), attempt: -1 },
+      { ...job(), verified: "bogus" },
+      { ...job(), failedItems: "not-an-array" },
+    ]);
+    expect(cleaned).toHaveLength(2);
+    expect(cleaned[0].state).toBe("retrying");
+    expect(cleaned[0].attempt).toBe(2);
+    expect(cleaned[0].maxAttempts).toBe(5);
+    expect(cleaned[0].nextRetryAtMs).toBe(1700000005000);
+    expect(cleaned[0].resumedBytes).toBe(4096);
+    expect(cleaned[0].verified).toBe("end_to_end");
+    expect(cleaned[0].failedItems).toEqual([{ name: "ok.bin", error: "denied", kind: "denied" }]);
+    expect(cleaned[1].state).toBe("error");
+    expect(cleaned[1].kind).toBe("diskfull");
+
+    expect(
+      sanitizeCopyEvent({
+        jobId: 1,
+        event: "retrying",
+        attempt: 2,
+        maxAttempts: 5,
+        nextRetryAtMs: 1700000005000,
+        resumedBytes: 512,
+      }),
+    ).not.toBeNull();
+    expect(sanitizeCopyEvent({ jobId: 1, event: "paused" })).not.toBeNull();
+    expect(sanitizeCopyEvent({ jobId: 1, event: "resumed", state: "running" })).not.toBeNull();
+    expect(sanitizeCopyEvent({ jobId: 1, event: "done", ok: true, verified: "invalid" })).toBeNull();
   });
 });

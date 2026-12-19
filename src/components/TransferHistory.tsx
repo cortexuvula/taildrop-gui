@@ -18,6 +18,8 @@ interface TransferHistoryProps {
   onShowInFolder?: (path: string) => void | Promise<void>;
   onRetryInbox?: (req: RetryInboxRequest) => void | Promise<void>;
   onRecoverStaging?: (path: string) => void | Promise<void>;
+  onRetrySend?: (transferId: string) => void | Promise<void>;
+  onCancelSend?: (transferId: string) => void | Promise<void>;
   stagingDirs?: StagingRecoveryDir[];
   stagingOps?: StagingOps;
   stagingOpErrors?: StagingOpErrors;
@@ -31,6 +33,8 @@ export function TransferHistory({
   onShowInFolder,
   onRetryInbox,
   onRecoverStaging,
+  onRetrySend,
+  onCancelSend,
   stagingDirs = [],
   stagingOps = {},
   stagingOpErrors = {},
@@ -119,6 +123,40 @@ export function TransferHistory({
         {allItems.map((item) => {
           if (item.type === "transfer") {
             const t = item;
+            const hasByteProgress =
+              typeof t.bytesSent === "number" &&
+              typeof t.totalBytes === "number" &&
+              t.totalBytes > 0;
+            const showProgress =
+              t.status === "sending" &&
+              (typeof t.progress === "number" || hasByteProgress);
+            const pct = showProgress
+              ? Math.max(
+                  0,
+                  Math.min(
+                    100,
+                    Math.round(
+                      typeof t.progress === "number"
+                        ? t.progress
+                        : hasByteProgress
+                          ? ((t.bytesSent ?? 0) / t.totalBytes!) * 100
+                          : 0,
+                    ),
+                  ),
+                )
+              : 0;
+            const canCancel =
+              t.direction === "sent" &&
+              (t.status === "pending" || t.status === "sending") &&
+              Boolean(onCancelSend);
+            const canRetry =
+              t.direction === "sent" &&
+              (t.status === "error" || t.status === "cancelled") &&
+              Boolean(t.filePath && t.peerId && onRetrySend);
+            const cancelActionId = `cancel-${t.id}`;
+            const retryActionId = `retry-${t.id}`;
+            const transferActionError =
+              actionErrors[retryActionId] ?? actionErrors[cancelActionId];
             return (
               <div key={`transfer-${t.id}`} className={`transfer-item ${t.status}`}>
                 <span className={`transfer-status ${t.status}`}>
@@ -133,7 +171,72 @@ export function TransferHistory({
                       : "Sender unavailable"}{" "}
                     · {formatTime(t.timestamp)}
                   </div>
+                  {showProgress && (
+                    <div className="transfer-progress">
+                      <span
+                        className="transfer-progress-bar"
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={pct}
+                        aria-label={`Sending ${t.filename}`}
+                      >
+                        <span
+                          className="transfer-progress-fill"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </span>
+                      <span className="transfer-progress-text">
+                        {hasByteProgress
+                          ? `${formatSize(t.bytesSent!)} / ${formatSize(t.totalBytes!)} (${pct}%)`
+                          : `${pct}%`}
+                      </span>
+                    </div>
+                  )}
+                  {t.status === "sending" && t.attempt !== undefined && t.attempt > 1 && (
+                    <div className="transfer-retry-note" role="status">
+                      Retrying (attempt {t.attempt}
+                      {t.maxAttempts ? `/${t.maxAttempts}` : ""})…
+                    </div>
+                  )}
                   {t.error && <div className="transfer-error" title={t.error}>{shortenError(t.error)}</div>}
+                  {(canCancel || canRetry) && (
+                    <div className="transfer-actions">
+                      {canCancel && onCancelSend && (
+                        <button
+                          type="button"
+                          className="btn-cancel-send"
+                          onClick={() => {
+                            void runAction(cancelActionId, () => onCancelSend(t.id));
+                          }}
+                          disabled={pending[cancelActionId]}
+                          aria-busy={pending[cancelActionId] || undefined}
+                          aria-label={`Cancel ${t.filename}`}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      {canRetry && onRetrySend && (
+                        <button
+                          type="button"
+                          className="btn-retry"
+                          onClick={() => {
+                            void runAction(retryActionId, () => onRetrySend(t.id));
+                          }}
+                          disabled={pending[retryActionId]}
+                          aria-busy={pending[retryActionId] || undefined}
+                          aria-label={`Retry sending ${t.filename}`}
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {transferActionError && (
+                    <div className="transfer-error" role="alert">
+                      {transferActionError}
+                    </div>
+                  )}
                 </div>
               </div>
             );

@@ -18,6 +18,8 @@ import type {
   BrowserPeer,
   CopyEvent,
   CopyJobSnapshot,
+  CopyVerification,
+  FailedCopyItem,
   JobState,
   KnownHostPin,
   ProbeInfo,
@@ -44,10 +46,22 @@ const ENTRY_KINDS: readonly string[] = ["dir", "file"];
 const JOB_STATES: readonly string[] = [
   "queued",
   "running",
+  "retrying",
+  "paused",
   "done",
   "failed",
+  "error",
   "cancelled",
 ];
+const COPY_EVENT_KINDS: readonly string[] = [
+  "start",
+  "progress",
+  "retrying",
+  "paused",
+  "resumed",
+  "done",
+];
+const COPY_VERIFICATIONS: readonly string[] = ["end_to_end", "transport_only"];
 const ERROR_KINDS: readonly string[] = [
   "auth",
   "hostkey",
@@ -57,6 +71,10 @@ const ERROR_KINDS: readonly string[] = [
   "exists",
   "account",
   "unsupported",
+  "diskfull",
+  "timeout",
+  "sourcemutated",
+  "checksummismatch",
   "other",
 ];
 const FLAVORS: readonly string[] = [
@@ -130,39 +148,111 @@ export function isJobState(v: unknown): v is JobState {
   return isString(v) && JOB_STATES.includes(v);
 }
 
+/** True for non-terminal states that represent live or resumable work. */
+export function isActiveJobState(state: JobState): boolean {
+  return (
+    state === "queued" ||
+    state === "running" ||
+    state === "retrying" ||
+    state === "paused"
+  );
+}
+
+/** True for terminal failure states (`failed` or Wave 2 alias `error`). */
+export function isFailedJobState(state: JobState): boolean {
+  return state === "failed" || state === "error";
+}
+
+function isNonNegativeNumber(v: unknown): v is number {
+  return isFiniteNumber(v) && v >= 0;
+}
+
+function isCopyVerification(v: unknown): v is CopyVerification {
+  return isString(v) && COPY_VERIFICATIONS.includes(v);
+}
+
+function sanitizeFailedItems(v: unknown): FailedCopyItem[] | null | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v)) return null;
+  const items: FailedCopyItem[] = [];
+  for (const item of v) {
+    if (!isRecord(item) || !isString(item.name) || item.name.length === 0 || !isString(item.error)) {
+      continue;
+    }
+    if (item.kind !== undefined && !isString(item.kind)) continue;
+    items.push({
+      name: item.name,
+      error: item.error,
+      ...(item.kind !== undefined ? { kind: item.kind } : {}),
+    });
+  }
+  return items;
+}
+
+export function sanitizeJob(j: unknown): CopyJobSnapshot | null {
+  if (
+    !isRecord(j) ||
+    !isFiniteNumber(j.id) ||
+    !isJobState(j.state) ||
+    !isString(j.label) ||
+    !isFiniteNumber(j.pct) ||
+    !isString(j.rate) ||
+    !isString(j.file) ||
+    !isFiniteNumber(j.skipped) ||
+    !isRecord(j.request) ||
+    !isFiniteNumber(j.created)
+  ) {
+    return null;
+  }
+  if (j.error !== undefined && !isString(j.error)) return null;
+  if (
+    j.kind !== undefined &&
+    !(isString(j.kind) && ERROR_KINDS.includes(j.kind))
+  ) {
+    return null;
+  }
+  if (j.names !== undefined && !Array.isArray(j.names)) return null;
+  if (j.destinationChanged !== undefined && !isBool(j.destinationChanged)) {
+    return null;
+  }
+  if (j.rev !== undefined && !isFiniteNumber(j.rev)) {
+    return null;
+  }
+  if (j.attempt !== undefined && !isNonNegativeNumber(j.attempt)) return null;
+  if (j.maxAttempts !== undefined && !isNonNegativeNumber(j.maxAttempts)) return null;
+  if (
+    j.nextRetryAtMs !== undefined &&
+    j.nextRetryAtMs !== null &&
+    !isFiniteNumber(j.nextRetryAtMs)
+  ) {
+    return null;
+  }
+  if (j.resumedBytes !== undefined && !isNonNegativeNumber(j.resumedBytes)) return null;
+  if (j.bytesTransferred !== undefined && !isNonNegativeNumber(j.bytesTransferred)) {
+    return null;
+  }
+  if (j.totalBytes !== undefined && !isNonNegativeNumber(j.totalBytes)) return null;
+  if (
+    j.verified !== undefined &&
+    j.verified !== null &&
+    !isCopyVerification(j.verified)
+  ) {
+    return null;
+  }
+  const failedItems = sanitizeFailedItems(j.failedItems);
+  if (failedItems === null) return null;
+  if (failedItems !== undefined) {
+    return { ...(j as unknown as CopyJobSnapshot), failedItems };
+  }
+  return j as unknown as CopyJobSnapshot;
+}
+
 export function sanitizeJobs(v: unknown): CopyJobSnapshot[] {
   if (!Array.isArray(v)) return [];
   const out: CopyJobSnapshot[] = [];
   for (const j of v) {
-    if (
-      !isRecord(j) ||
-      !isFiniteNumber(j.id) ||
-      !isJobState(j.state) ||
-      !isString(j.label) ||
-      !isFiniteNumber(j.pct) ||
-      !isString(j.rate) ||
-      !isString(j.file) ||
-      !isFiniteNumber(j.skipped) ||
-      !isRecord(j.request) ||
-      !isFiniteNumber(j.created)
-    ) {
-      continue;
-    }
-    if (j.error !== undefined && !isString(j.error)) continue;
-    if (
-      j.kind !== undefined &&
-      !(isString(j.kind) && ERROR_KINDS.includes(j.kind))
-    ) {
-      continue;
-    }
-    if (j.names !== undefined && !Array.isArray(j.names)) continue;
-    if (j.destinationChanged !== undefined && !isBool(j.destinationChanged)) {
-      continue;
-    }
-    if (j.rev !== undefined && !isFiniteNumber(j.rev)) {
-      continue;
-    }
-    out.push(j as unknown as CopyJobSnapshot);
+    const clean = sanitizeJob(j);
+    if (clean) out.push(clean);
   }
   return out;
 }
@@ -171,10 +261,11 @@ export function sanitizeCopyEvent(v: unknown): CopyEvent | null {
   if (
     !isRecord(v) ||
     !isFiniteNumber(v.jobId) ||
-    !(v.event === "start" || v.event === "progress" || v.event === "done")
+    !(isString(v.event) && COPY_EVENT_KINDS.includes(v.event))
   ) {
     return null;
   }
+  if (v.state !== undefined && !isJobState(v.state)) return null;
   if (v.pct !== undefined && !isFiniteNumber(v.pct)) return null;
   if (v.rate !== undefined && !isString(v.rate)) return null;
   if (v.file !== undefined && !isString(v.file)) return null;
@@ -194,6 +285,32 @@ export function sanitizeCopyEvent(v: unknown): CopyEvent | null {
   }
   if (v.rev !== undefined && !isFiniteNumber(v.rev)) {
     return null;
+  }
+  if (v.attempt !== undefined && !isNonNegativeNumber(v.attempt)) return null;
+  if (v.maxAttempts !== undefined && !isNonNegativeNumber(v.maxAttempts)) return null;
+  if (
+    v.nextRetryAtMs !== undefined &&
+    v.nextRetryAtMs !== null &&
+    !isFiniteNumber(v.nextRetryAtMs)
+  ) {
+    return null;
+  }
+  if (v.resumedBytes !== undefined && !isNonNegativeNumber(v.resumedBytes)) return null;
+  if (v.bytesTransferred !== undefined && !isNonNegativeNumber(v.bytesTransferred)) {
+    return null;
+  }
+  if (v.totalBytes !== undefined && !isNonNegativeNumber(v.totalBytes)) return null;
+  if (
+    v.verified !== undefined &&
+    v.verified !== null &&
+    !isCopyVerification(v.verified)
+  ) {
+    return null;
+  }
+  const failedItems = sanitizeFailedItems(v.failedItems);
+  if (failedItems === null) return null;
+  if (failedItems !== undefined) {
+    return { ...(v as unknown as CopyEvent), failedItems };
   }
   return v as unknown as CopyEvent;
 }

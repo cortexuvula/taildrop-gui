@@ -15,6 +15,29 @@ import { newId } from "../lib/id";
 
 const MAX_TRANSFER_HISTORY = 200;
 const ACCEPT_SUPPRESSION_MS = 30000;
+/** Bounded exponential backoff for transient auto-accept failures (3 retries: 5s -> 15s -> 45s). */
+export const AUTO_ACCEPT_RETRY_DELAYS_MS = [5_000, 15_000, 45_000] as const;
+
+const PERMANENT_AUTO_ACCEPT_ERROR_RE =
+  /disk full|no space left|insufficient disk space|enospc|permission denied|access denied|eacces|eperm|read-only|does not exist|enoent|not a directory|invalid path|save directory|cancelled|canceled|update is waiting/i;
+
+const TRANSIENT_AUTO_ACCEPT_ERROR_RE =
+  /timeout|timed out|etimedout|connection|econnreset|econnrefused|broken pipe|epipe|socket|unreachable|network|temporarily|busy|locked|sharing violation|in use|\beof\b|daemon|\b502\b|\b503\b|\b504\b|\b429\b|eagain|interrupted|eintr|try again/i;
+
+/** True when an auto-accept failure looks transient and warrants bounded automatic retry. */
+export function isTransientAutoAcceptError(errorMsg: string): boolean {
+  if (!errorMsg || PERMANENT_AUTO_ACCEPT_ERROR_RE.test(errorMsg)) return false;
+  return TRANSIENT_AUTO_ACCEPT_ERROR_RE.test(errorMsg);
+}
+
+interface AutoAcceptBackoffEntry {
+  identity: string | undefined;
+  /** Number of consecutive auto-accept failures recorded for this arrival. */
+  failures: number;
+  /** Epoch ms when the next automatic retry is permitted, or Infinity if permanently stopped. */
+  nextRetryAt: number;
+}
+
 const incomingIdentity = (file: IncomingFile) =>
   JSON.stringify([file.name, file.size, file.peerName ?? null, file.landingId ?? null]);
 
@@ -85,11 +108,12 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
   const batchFilesRef = useRef(new Set<string>());
   const seenIncomingRef = useRef(new Set<string>());
   const recentlyAcceptedRef = useRef(new Map<string, { identity: string | undefined; expires: number }>());
-  // Separate backoff for failed auto-accepts: checked ONLY by autoAcceptFiles
-  // so failed items stay visible in Incoming Files (and keep "Retry from inbox"
-  // available in TransferHistory) without looping auto-retries. Cleared when
+  // Smart bounded backoff for failed auto-accepts: checked ONLY by autoAcceptFiles
+  // so failed items stay immediately visible in Incoming Files (and manually
+  // retryable at any time). Transient errors back off 5s -> 15s -> 45s (max 3
+  // automatic retries); permanent errors stop immediately. Cleared when
   // saveDirectory or autoAccept changes, or when the arrival disappears.
-  const autoAcceptFailedRef = useRef(new Map<string, string | undefined>());
+  const autoAcceptFailedRef = useRef(new Map<string, AutoAcceptBackoffEntry>());
   const claimsRef = useRef(new Map<string, { promise: Promise<string>; identity: string | undefined; disappeared: boolean }>());
   const incomingFilesRef = useRef<IncomingFile[]>([]);
   const authoritativeFilesRef = useRef<IncomingFile[]>([]);
@@ -97,6 +121,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
   const settingsSyncSeqRef = useRef(0);
   const prevSettingsRef = useRef<{ saveDirectory: string; autoAccept: boolean } | null>(null);
   const expiryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const autoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const refreshRef = useRef<() => void | Promise<void>>(() => {});
   const reconcileRef = useRef<() => void>(() => {});
   const appendTransfersRef = useRef(appendTransfers);
@@ -112,6 +137,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
       mountedRef.current = false;
       ++incomingVersionRef.current;
       clearTimeout(expiryTimerRef.current);
+      clearTimeout(autoRetryTimerRef.current);
     };
   }, []);
 
@@ -140,10 +166,31 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
       (entry.identity === undefined || entry.identity === incomingIdentity(file));
   }, []);
 
+  const scheduleAutoRetry = useCallback(function scheduleRetry() {
+    clearTimeout(autoRetryTimerRef.current);
+    if (!mountedRef.current) return;
+    const now = Date.now();
+    const upcoming = [...autoAcceptFailedRef.current.values()]
+      .map((entry) => entry.nextRetryAt)
+      .filter((t) => Number.isFinite(t) && t > now);
+    if (upcoming.length === 0) return;
+    const nextAt = Math.min(...upcoming);
+    autoRetryTimerRef.current = setTimeout(() => {
+      if (!mountedRef.current) return;
+      if (settingsRef.current.autoAccept && !drainingRef.current) {
+        reconcileRef.current();
+      }
+      scheduleRetry();
+    }, Math.max(0, nextAt - now));
+  }, [settingsRef]);
+
   const isAutoAcceptFailed = useCallback((file: IncomingFile) => {
-    if (!autoAcceptFailedRef.current.has(file.name)) return false;
-    const failedIdentity = autoAcceptFailedRef.current.get(file.name);
-    return failedIdentity === undefined || failedIdentity === incomingIdentity(file);
+    const entry = autoAcceptFailedRef.current.get(file.name);
+    if (!entry) return false;
+    if (entry.identity !== undefined && entry.identity !== incomingIdentity(file)) {
+      return false;
+    }
+    return Date.now() < entry.nextRetryAt;
   }, []);
 
   const runAccept = useCallback((name: string, run: () => Promise<string>) => {
@@ -158,9 +205,13 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
     showIncoming(incomingFilesRef.current.filter((entry) => entry.name !== name));
     const claim = { identity, disappeared: false, promise: undefined as unknown as Promise<string> };
     let succeeded = false;
+    let failError: unknown;
     claim.promise = Promise.resolve().then(run).then((res) => {
       succeeded = true;
       return res;
+    }).catch((err) => {
+      failError = err;
+      throw err;
     }).finally(() => {
       claimsRef.current.delete(name);
       if (succeeded) {
@@ -169,9 +220,31 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
           recentlyAcceptedRef.current.set(name, { identity, expires: Date.now() + ACCEPT_SUPPRESSION_MS });
         }
       } else if (settingsRef.current.autoAccept && !claim.disappeared) {
-        autoAcceptFailedRef.current.set(name, identity);
+        const errMsg = toErrorMsg(failError);
+        const prev = autoAcceptFailedRef.current.get(name);
+        if (isTransientAutoAcceptError(errMsg)) {
+          const prevFailures =
+            prev && (prev.identity === undefined || prev.identity === identity)
+              ? prev.failures
+              : 0;
+          const nextFailures = prevFailures + 1;
+          const delay = AUTO_ACCEPT_RETRY_DELAYS_MS[nextFailures - 1];
+          const nextRetryAt = delay !== undefined ? Date.now() + delay : Infinity;
+          autoAcceptFailedRef.current.set(name, {
+            identity,
+            failures: nextFailures,
+            nextRetryAt,
+          });
+        } else {
+          autoAcceptFailedRef.current.set(name, {
+            identity,
+            failures: AUTO_ACCEPT_RETRY_DELAYS_MS.length + 1,
+            nextRetryAt: Infinity,
+          });
+        }
       }
       scheduleExpiry();
+      scheduleAutoRetry();
       if (!mountedRef.current) return;
       // A distinct arrival may have been hidden behind the filename claim,
       // or a failed accept should restore the file immediately for manual retry.
@@ -190,7 +263,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
     });
     claimsRef.current.set(name, claim);
     return claim.promise;
-  }, [scheduleExpiry, settingsRef, showIncoming, suppressed]);
+  }, [scheduleAutoRetry, scheduleExpiry, settingsRef, showIncoming, suppressed]);
 
   const autoAcceptFiles = useCallback(async (files: IncomingFile[]) => {
     autoQueueRef.current = files;
@@ -306,13 +379,14 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
         if (entry.expires <= Date.now() || !files.some((file) => file.name === name &&
             (entry.identity === undefined || incomingIdentity(file) === entry.identity))) recentlyAcceptedRef.current.delete(name);
       }
-      for (const [name, failedIdentity] of autoAcceptFailedRef.current) {
+      for (const [name, failed] of autoAcceptFailedRef.current) {
         if (!files.some((file) => file.name === name &&
-            (failedIdentity === undefined || incomingIdentity(file) === failedIdentity))) {
+            (failed.identity === undefined || incomingIdentity(file) === failed.identity))) {
           autoAcceptFailedRef.current.delete(name);
         }
       }
       scheduleExpiry();
+      scheduleAutoRetry();
       const filtered = files.filter((file) => !claimsRef.current.has(file.name) && !suppressed(file));
       const autoEligible = filtered.filter((file) => !isAutoAcceptFailed(file));
       // Only notify for non-auto-accept mode — when auto-accept is on,
@@ -333,7 +407,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
         showIncoming(filtered);
       }
     },
-    [autoAcceptFiles, isAutoAcceptFailed, notifyIncoming, scheduleExpiry, settingsRef, showIncoming, suppressed],
+    [autoAcceptFiles, isAutoAcceptFailed, notifyIncoming, scheduleAutoRetry, scheduleExpiry, settingsRef, showIncoming, suppressed],
   );
 
   useEffect(() => {
@@ -381,6 +455,7 @@ export function useIncomingFiles(options: UseIncomingFilesOptions): UseIncomingF
     };
     if (settingsChanged) {
       autoAcceptFailedRef.current.clear();
+      clearTimeout(autoRetryTimerRef.current);
     }
     ++incomingVersionRef.current;
     const syncSeq = ++settingsSyncSeqRef.current;

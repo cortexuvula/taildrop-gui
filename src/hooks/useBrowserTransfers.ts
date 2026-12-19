@@ -8,28 +8,91 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CopyEvent, CopyJobSnapshot, CopyRequest } from "../types/browser";
 import * as api from "../lib/browser/api";
-import { toBrowserError } from "../lib/browser/guards";
+import { isActiveJobState, toBrowserError } from "../lib/browser/guards";
 import { logger } from "../lib/logger";
 
-const terminal = (job: CopyJobSnapshot) => job.state !== "queued" && job.state !== "running";
+const terminal = (job: CopyJobSnapshot) => !isActiveJobState(job.state);
+
+function isUnsupportedCommandError(err: ReturnType<typeof toBrowserError>): boolean {
+  return (
+    err.kind === "unsupported" ||
+    /unknown command|command .* not found|not found|not implemented|unhandled/i.test(err.message)
+  );
+}
 
 /** Events and snapshots describe the same backend mutation/revision. */
 function patchJob(job: CopyJobSnapshot, ev: CopyEvent): CopyJobSnapshot {
   if (job.rev !== undefined && ev.rev !== undefined && ev.rev < job.rev) return job;
-  if (terminal(job) && ev.event !== "done") return job;
+  const newerRev = job.rev !== undefined && ev.rev !== undefined && ev.rev > job.rev;
+  if (terminal(job) && ev.event !== "done" && !newerRev) return job;
   const progress = {
-    pct: ev.pct ?? job.pct, rate: ev.rate ?? job.rate, file: ev.file ?? job.file,
+    pct: ev.pct ?? job.pct,
+    rate: ev.rate ?? job.rate,
+    file: ev.file ?? job.file,
   };
+  const meta: Partial<CopyJobSnapshot> = {};
+  if (ev.attempt !== undefined) meta.attempt = ev.attempt;
+  if (ev.maxAttempts !== undefined) meta.maxAttempts = ev.maxAttempts;
+  if (ev.nextRetryAtMs !== undefined) meta.nextRetryAtMs = ev.nextRetryAtMs;
+  if (ev.resumedBytes !== undefined) meta.resumedBytes = ev.resumedBytes;
+  if (ev.bytesTransferred !== undefined) meta.bytesTransferred = ev.bytesTransferred;
+  if (ev.totalBytes !== undefined) meta.totalBytes = ev.totalBytes;
+  if (ev.verified !== undefined) meta.verified = ev.verified;
+  if (ev.failedItems !== undefined) meta.failedItems = ev.failedItems;
+
   if (ev.event === "done") {
     return {
-      ...job, ...progress, rev: ev.rev ?? job.rev,
-      state: ev.cancelled ? "cancelled" : ev.ok ? "done" : "failed",
+      ...job,
+      ...progress,
+      ...meta,
+      nextRetryAtMs: null,
+      rev: ev.rev ?? job.rev,
+      state: ev.state ?? (ev.cancelled ? "cancelled" : ev.ok ? "done" : "failed"),
       pct: ev.ok ? 100 : progress.pct,
-      skipped: ev.skipped ?? job.skipped, error: ev.error, kind: ev.kind, names: ev.names,
+      skipped: ev.skipped ?? job.skipped,
+      error: ev.error,
+      kind: ev.kind,
+      names: ev.names,
       destinationChanged: ev.destinationChanged ?? job.destinationChanged,
     };
   }
-  return { ...job, ...progress, state: "running", rev: ev.rev ?? job.rev };
+  if (ev.event === "retrying") {
+    return {
+      ...job,
+      ...progress,
+      ...meta,
+      state: "retrying",
+      error: ev.error ?? job.error,
+      kind: ev.kind ?? job.kind,
+      rev: ev.rev ?? job.rev,
+    };
+  }
+  if (ev.event === "paused") {
+    return {
+      ...job,
+      ...progress,
+      ...meta,
+      state: "paused",
+      rev: ev.rev ?? job.rev,
+    };
+  }
+  if (ev.event === "resumed") {
+    return {
+      ...job,
+      ...progress,
+      ...meta,
+      nextRetryAtMs: null,
+      state: ev.state ?? "running",
+      rev: ev.rev ?? job.rev,
+    };
+  }
+  return {
+    ...job,
+    ...progress,
+    ...meta,
+    state: ev.state ?? "running",
+    rev: ev.rev ?? job.rev,
+  };
 }
 
 export function useBrowserTransfers() {
@@ -37,6 +100,8 @@ export function useBrowserTransfers() {
   const [dismissed, setDismissed] = useState<ReadonlySet<number>>(new Set());
   const [pendingCancels, setPendingCancels] = useState<ReadonlySet<number>>(new Set());
   const [cancelErrors, setCancelErrors] = useState<Record<number, string>>({});
+  const [pendingActions, setPendingActions] = useState<ReadonlySet<number>>(new Set());
+  const [actionErrors, setActionErrors] = useState<Record<number, string>>({});
   const [liveError, setLiveError] = useState<string | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [retryAttempt, setRetryAttempt] = useState(0);
@@ -44,6 +109,7 @@ export function useBrowserTransfers() {
   const eventClock = useRef(0);
   const eventPatches = useRef(new Map<number, { clock: number; event: CopyEvent }>());
   const cancelling = useRef(new Set<number>());
+  const acting = useRef(new Set<number>());
   const snapshotSeq = useRef(0);
   const mounted = useRef(true);
 
@@ -78,9 +144,12 @@ export function useBrowserTransfers() {
             ? patch.event.rev > job.rev : patch.clock > started;
           if (newer) job = patchJob(job, patch.event);
         }
+        const snapshotNewerRev = old?.rev !== undefined && job.rev !== undefined && job.rev > old.rev;
         if (old && (
           old.rev !== undefined && job.rev !== undefined && old.rev > job.rev ||
-          terminal(old) && !terminal(job) || old.state === "running" && job.state === "queued"
+          !snapshotNewerRev && (
+            terminal(old) && !terminal(job) || old.state === "running" && job.state === "queued"
+          )
         )) return old;
         return job;
       });
@@ -113,7 +182,8 @@ export function useBrowserTransfers() {
     const previousPatch = eventPatches.current.get(ev.jobId);
     const revision = old?.rev ?? previousPatch?.event.rev;
     if (revision !== undefined && ev.rev !== undefined && ev.rev < revision) return;
-    if ((old && terminal(old) || previousPatch?.event.event === "done") && ev.event !== "done") return;
+    const newerRev = revision !== undefined && ev.rev !== undefined && ev.rev > revision;
+    if ((old && terminal(old) || previousPatch?.event.event === "done") && ev.event !== "done" && !newerRev) return;
     const updated = old ? patchJob(old, ev) : undefined;
     const patch: CopyEvent = {
       ...previousPatch?.event, ...ev, rev: ev.rev,
@@ -237,7 +307,101 @@ export function useBrowserTransfers() {
     [startCopy],
   );
 
+  const runJobAction = useCallback(
+    async <T,>(jobId: number, work: () => Promise<T>): Promise<T | undefined> => {
+      if (acting.current.has(jobId)) return undefined;
+      acting.current.add(jobId);
+      setPendingActions((prev) => new Set(prev).add(jobId));
+      setActionErrors((prev) => {
+        if (!(jobId in prev)) return prev;
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
+      try {
+        return await work();
+      } catch (e) {
+        logger.debug("useBrowserTransfers", "job action failed:", e);
+        if (mounted.current) {
+          setActionErrors((prev) => ({ ...prev, [jobId]: toBrowserError(e).message }));
+        }
+        return undefined;
+      } finally {
+        acting.current.delete(jobId);
+        if (mounted.current) {
+          setPendingActions((prev) => new Set([...prev].filter((id) => id !== jobId)));
+        }
+      }
+    },
+    [],
+  );
+
+  /**
+   * Retry a failed/cancelled job (or only its failed items when `onlyFailed`
+   * is true). Falls back to re-submitting `job.request` via `startCopy` if
+   * the backend/mock does not expose `browser_copy_retry` yet.
+   */
+  const retry = useCallback(
+    async (jobId: number, onlyFailed = false): Promise<CopyJobSnapshot | number | undefined> =>
+      runJobAction(jobId, async () => {
+        const existing = jobsRef.current.find((job) => job.id === jobId);
+        try {
+          const retried = await api.browserCopyRetry(jobId, onlyFailed);
+          if (mounted.current) {
+            setDismissed((prev) => {
+              if (!prev.has(retried.id) && !prev.has(jobId)) return prev;
+              const next = new Set(prev);
+              next.delete(retried.id);
+              next.delete(jobId);
+              return next;
+            });
+          }
+          await resync();
+          return retried;
+        } catch (e) {
+          const err = toBrowserError(e);
+          if (isUnsupportedCommandError(err) && existing?.request) {
+            const failedNames =
+              onlyFailed && existing.failedItems && existing.failedItems.length > 0
+                ? existing.failedItems.map((item) => item.name).filter((name) => name.length > 0)
+                : undefined;
+            const fallbackReq: CopyRequest = {
+              ...existing.request,
+              names: failedNames && failedNames.length > 0 ? failedNames : existing.request.names,
+            };
+            return await startCopy(fallbackReq);
+          }
+          throw err;
+        }
+      }),
+    [resync, runJobAction, startCopy],
+  );
+
+  /** Pause an active or queued copy job. */
+  const pause = useCallback(
+    async (jobId: number): Promise<void> => {
+      await runJobAction(jobId, async () => {
+        await api.browserCopyPause(jobId);
+        await resync();
+      });
+    },
+    [resync, runJobAction],
+  );
+
+  /** Resume a paused copy job. */
+  const resume = useCallback(
+    async (jobId: number): Promise<void> => {
+      await runJobAction(jobId, async () => {
+        await api.browserCopyResume(jobId);
+        await resync();
+      });
+    },
+    [resync, runJobAction],
+  );
+
   const dismiss = useCallback((jobId: number) => {
+    const current = jobsRef.current.find((job) => job.id === jobId);
+    if (current && !terminal(current)) return;
     setDismissed((prev) => {
       const next = new Set(prev);
       next.add(jobId);
@@ -245,14 +409,25 @@ export function useBrowserTransfers() {
     });
   }, []);
 
-  const visibleJobs = jobs.filter(
-    (j) =>
-      !dismissed.has(j.id) ||
-      j.state === "running" ||
-      j.state === "queued",
-  );
+  const visibleJobs = jobs.filter((j) => !dismissed.has(j.id) || !terminal(j));
 
-  return { jobs: visibleJobs, startCopy, cancel, replaceJob, dismiss, resync, pendingCancels, cancelErrors, liveError, snapshotError };
+  return {
+    jobs: visibleJobs,
+    startCopy,
+    cancel,
+    retry,
+    pause,
+    resume,
+    replaceJob,
+    dismiss,
+    resync,
+    pendingCancels,
+    cancelErrors,
+    pendingActions,
+    actionErrors,
+    liveError,
+    snapshotError,
+  };
 }
 
 export type BrowserTransfers = ReturnType<typeof useBrowserTransfers>;

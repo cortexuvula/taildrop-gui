@@ -14,6 +14,10 @@ export type BrowserErrorKind =
   | "exists"
   | "account"
   | "unsupported"
+  | "diskfull"
+  | "timeout"
+  | "sourcemutated"
+  | "checksummismatch"
   | "other";
 
 export interface BrowserError {
@@ -101,7 +105,26 @@ export interface CopyRequest {
   replaceNames?: string[];
 }
 
-export type JobState = "queued" | "running" | "done" | "failed" | "cancelled";
+export type JobState =
+  | "queued"
+  | "running"
+  | "retrying"
+  | "paused"
+  | "done"
+  | "failed"
+  | "error"
+  | "cancelled";
+
+/** Alias matching Wave 2 control-plane naming (`CopyStatus`). */
+export type CopyStatus = JobState;
+
+export type CopyVerification = "end_to_end" | "transport_only";
+
+export interface FailedCopyItem {
+  name: string;
+  error: string;
+  kind?: string;
+}
 
 export interface CopyJobSnapshot {
   id: number;
@@ -119,6 +142,22 @@ export interface CopyJobSnapshot {
   destinationChanged?: boolean;
   /** Monotonic per-job revision incremented on every backend state/progress update. */
   rev?: number;
+  /** Current retry attempt (1-based). */
+  attempt?: number;
+  /** Maximum automatic retry attempts before marking terminal failure. */
+  maxAttempts?: number;
+  /** Epoch ms timestamp when the next automatic retry is scheduled. */
+  nextRetryAtMs?: number | null;
+  /** Bytes resumed from a prior partial transfer attempt. */
+  resumedBytes?: number;
+  /** Bytes transferred so far (for live retry/resume progress display). */
+  bytesTransferred?: number;
+  /** Total bytes planned for the copy job. */
+  totalBytes?: number;
+  /** Cryptographic verification tier reported on completion. */
+  verified?: CopyVerification | null;
+  /** Per-item permanent failures isolated during a batch copy. */
+  failedItems?: FailedCopyItem[];
   request: CopyRequest;
   created: number;
 }
@@ -126,8 +165,9 @@ export interface CopyJobSnapshot {
 /** `browser-copy-event` payload (camelCase on the wire). */
 export interface CopyEvent {
   jobId: number;
-  event: "start" | "progress" | "done";
+  event: "start" | "progress" | "retrying" | "paused" | "resumed" | "done";
   rev?: number;
+  state?: JobState;
   count?: number;
   pct?: number;
   rate?: string;
@@ -140,6 +180,14 @@ export interface CopyEvent {
   cancelled?: boolean;
   /** Structured flag on terminal events: true if destination writes may have occurred. */
   destinationChanged?: boolean;
+  attempt?: number;
+  maxAttempts?: number;
+  nextRetryAtMs?: number | null;
+  resumedBytes?: number;
+  bytesTransferred?: number;
+  totalBytes?: number;
+  verified?: CopyVerification | null;
+  failedItems?: FailedCopyItem[];
 }
 
 export interface DeleteOutcome {
