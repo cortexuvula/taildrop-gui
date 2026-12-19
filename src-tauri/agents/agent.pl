@@ -50,6 +50,19 @@
 #        to avoid `EMFILE` on multi-item deletes (#63).
 #      - Included `EOPNOTSUPP` / `ENOTSUP` in `unsafe_fs()` so non-atomic
 #        filesystems report rc 22 in `cmd_rename` (#64).
+#   7. Agent Protocol v2 (Wave 1 reliability upgrade):
+#      - Resumable staging (`keep:resumable=<txid>` / `replace:resumable=<txid>`
+#        or `M` option record) with `.tailfiles-txid` marker validation
+#        (`O_NOFOLLOW`, owner UID, `0700`/`02700`), preserving stage on
+#        unexpected EOF/disconnect while removing cleanly on explicit `X` cancel.
+#      - Offset-resume record `R` verifying `[0..offset)` prefix SHA-256 via
+#        `Digest::SHA` (exit 12 on mismatch), truncating/seeking to `offset`,
+#        and appending remaining bytes.
+#      - End-to-end SHA-256 verification record `H` checking full staged file
+#        digest before placement (unlinking corrupt file, emitting `N`, exit 11).
+#      - Periodic `P <bytes>\0` placement heartbeats + optional v2 per-file
+#        `O <rel>\0` / `N <rel>\0<msg>\0` ACK/NACK frames.
+#      - `space` verb returning available and total bytes for a target directory.
 #   The patched body is sha256-pinned in THIRD_PARTY.md and browser/agent.rs.
 #
 # Invocation framing (plugin-exact, AGENT_CMD; see browser/agent.rs):
@@ -63,7 +76,7 @@
 # ---------------------------------------------------------------------------
 
 use strict; use warnings;
-use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_EXCL O_NOFOLLOW O_NONBLOCK F_GETFL F_SETFL :mode);
+use Fcntl qw(O_RDONLY O_WRONLY O_RDWR O_CREAT O_EXCL O_NOFOLLOW O_NONBLOCK F_GETFL F_SETFL :seek :mode);
 use Errno qw(EEXIST ENOENT EINVAL ENOSYS EINTR EAGAIN EWOULDBLOCK);
 use IO::Handle ();
 use POSIX ();
@@ -72,28 +85,83 @@ binmode STDIN; binmode STDOUT;
 $SIG{PIPE} = 'DEFAULT';
 $SIG{XFSZ} = 'IGNORE';
 
+my $HAS_SHA = eval { require Digest::SHA; 1 } ? 1 : 0;
+my $EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 # A receive that doesn't finish removes the folder it made (relative to the
-# destination folder it holds open; rm never follows a symlink).
+# destination folder it holds open; rm never follows a symlink) unless
+# resumable staging is active and no explicit cancel (`X`) was received.
 my $UNDO;
 my $UNDO_RAW;
 my $CANCELLED = 0;
+my $EXPLICIT_CANCEL = 0;
+my $RESUMABLE = 0;
+my $STAGE_READY = 0;
+my $V2 = 0;
+my $V2_ACK = 0;
+my $ACTIVE_FH;
+my $LAST_HB = 0;
+my $PLACED_BYTES = 0;
 my $CLEANUP_FAILED = 0;
+sub flush_active_fh {
+    if (defined $ACTIVE_FH) {
+        eval { $ACTIVE_FH->sync() };
+        close($ACTIVE_FH);
+        $ACTIVE_FH = undef;
+    }
+}
 sub bail {
     print STDERR $_[0], "\n";
-    drop_stage(@$UNDO) if $UNDO;
-    drop_raw_stage(@$UNDO_RAW) if $UNDO_RAW;
+    if ($RESUMABLE && $STAGE_READY && !$EXPLICIT_CANCEL) {
+        flush_active_fh();
+        drop_raw_stage(@$UNDO_RAW) if $UNDO_RAW;
+    } else {
+        $ACTIVE_FH = undef;
+        drop_stage(@$UNDO) if $UNDO;
+        drop_raw_stage(@$UNDO_RAW) if $UNDO_RAW;
+    }
     my $code = $_[1] || 1;
     $code = 7 if $CLEANUP_FAILED && $code != 9;
     exit($code);
 }
 END {
-    drop_stage(@$UNDO) if $UNDO;
-    drop_raw_stage(@$UNDO_RAW) if $UNDO_RAW;
+    if ($RESUMABLE && $STAGE_READY && !$EXPLICIT_CANCEL) {
+        flush_active_fh();
+        drop_raw_stage(@$UNDO_RAW) if $UNDO_RAW;
+    } else {
+        $ACTIVE_FH = undef;
+        drop_stage(@$UNDO) if $UNDO;
+        drop_raw_stage(@$UNDO_RAW) if $UNDO_RAW;
+    }
     $? = 7 if $CLEANUP_FAILED && $? != 9;
 }
 $SIG{HUP} = $SIG{TERM} = sub { bail("stopped", 130) };
 sub field { local $/ = "\0"; my $f = <STDIN>; defined $f && chop($f) eq "\0" or bail("short input", 2); $f }
 sub rec { print @_ }
+sub emit_nack {
+    my ($rel, $msg) = @_;
+    return unless $V2;
+    local $| = 1;
+    rec("N", "$rel\0$msg\0");
+}
+sub emit_ack {
+    my ($rel) = @_;
+    local $| = 1;
+    rec("O", "$rel\0");
+}
+sub maybe_heartbeat {
+    my $now = time();
+    my $interval = $V2 ? 1 : 5;
+    if ($now - $LAST_HB >= $interval) {
+        $LAST_HB = $now;
+        local $| = 1;
+        rec("P", "$PLACED_BYTES\0");
+    }
+}
+sub new_sha256 {
+    $HAS_SHA or bail("Digest::SHA is unavailable on this machine", 1);
+    return Digest::SHA->new(256);
+}
 sub check_cancel {
     return 1 if $CANCELLED;
     # read() shares PerlIO's buffer with field() and the bootstrap. A raw
@@ -109,6 +177,7 @@ sub check_cancel {
     fcntl(STDIN, F_SETFL, $flags)
         or bail("Can't restore cancellation input ($!)", 2);
     return 0 if !defined($r) && ($err == EINTR || $err == EAGAIN || $err == EWOULDBLOCK);
+    $EXPLICIT_CANCEL = 1 if defined($r) && $r == 1 && $buf eq "X";
     $CANCELLED = 1;
     return 1;
 }
@@ -243,6 +312,72 @@ sub check_stage {
     my @e = names_in($S);
     return $s[4] == $> && ($s[2] & 05777) == 0700 && @e == 0;
 }
+sub valid_txid {
+    my $tx = shift;
+    return defined($tx) && $tx =~ /^[0-9A-Za-z._-]{8,128}$/ && $tx ne "." && $tx ne "..";
+}
+# Verified resumable stage: owned by this account, private (0700 or inherited
+# setgid 02700), and contains a regular O_NOFOLLOW `.tailfiles-txid` marker
+# owned by this account matching $txid.
+sub check_resumable_stage {
+    my ($S, $txid) = @_;
+    return 0 unless valid_txid($txid);
+    my @s = stat($S) or return 0;
+    return 0 unless $s[4] == $> && ($s[2] & 05777) == 0700;
+    chdir($S) or return 0;
+    sysopen(my $tf, ".tailfiles-txid", O_RDONLY | O_NOFOLLOW) or return 0;
+    my @ts = stat($tf) or do { close($tf); return 0 };
+    if (!S_ISREG($ts[2]) || $ts[4] != $> || $ts[7] > 256) {
+        close($tf);
+        return 0;
+    }
+    my $buf = "";
+    my $n = sysread($tf, $buf, 256);
+    close($tf);
+    return 0 unless defined $n;
+    $buf =~ s/[\r\n]+\z//;
+    return $buf eq $txid ? 1 : 0;
+}
+sub write_txid_marker {
+    my ($S, $txid) = @_;
+    valid_txid($txid) or bail("invalid resumable txid", 2);
+    chdir($S) or bail("Can't enter stage to write txid", 6);
+    sysopen(my $tf, ".tailfiles-txid", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)
+        or bail("Can't write stage txid marker ($!)", 3);
+    my $data = "$txid\n";
+    my $off = 0;
+    while ($off < length($data)) {
+        my $w = syswrite($tf, $data, length($data) - $off, $off);
+        if (!defined $w) { next if $! == EINTR; close($tf); bail("Can't write stage txid marker ($!)", 3); }
+        $w > 0 or do { close($tf); bail("short write on txid marker", 3); };
+        $off += $w;
+    }
+    eval { $tf->sync() };
+    close($tf) or bail("Can't close stage txid marker ($!)", 3);
+}
+sub parse_recv_opts {
+    my ($raw_opts, $stage_name, $txid_ref) = @_;
+    for my $tok (split /,/, $raw_opts) {
+        $tok =~ s/^\s+//; $tok =~ s/\s+\z//;
+        next if $tok eq "";
+        if ($tok eq "v2") {
+            $V2 = 1;
+        } elsif ($tok eq "ack") {
+            $V2 = 1;
+            $V2_ACK = 1;
+        } elsif ($tok eq "resumable") {
+            $RESUMABLE = 1;
+            $$txid_ref = $stage_name unless defined $$txid_ref;
+        } elsif ($tok =~ /^resumable=(.+)$/) {
+            my $tx = $1;
+            valid_txid($tx) or bail("invalid resumable txid", 2);
+            $RESUMABLE = 1;
+            $$txid_ref = $tx;
+        } else {
+            bail("unknown recv option: $tok", 2);
+        }
+    }
+}
 sub open_top { my $p = shift; opendir(my $h, $p) or bail("Can't open $p: $!", 3); fd_of($h); $h }
 
 # ---- send: stream the selected items, never following a symlink.
@@ -299,22 +434,52 @@ sub cmd_send {
     rec("Z");
 }
 
-# ---- recv: write a stream into a new private folder inside $dst, then
-# move its items into place, then remove it. The folder is held open from
-# the moment it is made until it is gone, and never looked up by name again.
+# ---- recv: write a stream into a new private folder inside $dst (or reopen a
+# verified resumable stage with matching `.tailfiles-txid`), then move its items
+# into place, then remove it. The folder is held open from the moment it is
+# made/reopened until it is gone, and never looked up by name again.
 sub cmd_recv {
-    my $dst = field(); my $stage = field(); my $mode = field();
+    my $dst = field(); my $stage = field(); my $mode_raw = field();
+    my ($mode, $opts_str) = split(/:/, $mode_raw, 2);
+    ($mode eq "keep" || $mode eq "replace") or bail("bad mode", 2);
+    my $txid;
+    $RESUMABLE = 0; $STAGE_READY = 0; $V2 = 0; $V2_ACK = 0; $EXPLICIT_CANCEL = 0;
+    parse_recv_opts($opts_str, $stage, \$txid) if defined $opts_str;
     my $D = open_top($dst);
     chdir($D) or bail("Can't enter $dst", 3);
     umask(077);
-    mkdir($stage, 0700) or bail("Can't write to $dst ($!)", 3);
-    $UNDO_RAW = [$D, $stage, $dst];
-    my $S = open_dir_at($D, $stage) or bail("The new folder in $dst changed", 6);
-    check_stage($S) or bail("The new folder in $dst was swapped for another one", 6);
-    $UNDO_RAW = undef;
-    $UNDO = [$D, $stage, $S, $dst];
+    my $stage_h;
+    if ($RESUMABLE) {
+        if (mkdir($stage, 0700)) {
+            $UNDO_RAW = [$D, $stage, $dst];
+            my $s = open_dir_at($D, $stage) or bail("The new folder in $dst changed", 6);
+            check_stage($s) or bail("The new folder in $dst was swapped for another one", 6);
+            $UNDO_RAW = undef;
+            $UNDO = [$D, $stage, $s, $dst];
+            write_txid_marker($s, $txid);
+            $STAGE_READY = 1;
+            $stage_h = $s;
+        } elsif ($! + 0 == EEXIST) {
+            my $s = open_dir_at($D, $stage) or bail("Existing stage in $dst is not a valid folder", 6);
+            check_resumable_stage($s, $txid) or bail("Existing stage in $dst failed resumable txid/owner/mode check", 6);
+            $UNDO = [$D, $stage, $s, $dst];
+            $STAGE_READY = 1;
+            $stage_h = $s;
+        } else {
+            bail("Can't write to $dst ($!)", 3);
+        }
+    } else {
+        mkdir($stage, 0700) or bail("Can't write to $dst ($!)", 3);
+        $UNDO_RAW = [$D, $stage, $dst];
+        my $S = open_dir_at($D, $stage) or bail("The new folder in $dst changed", 6);
+        check_stage($S) or bail("The new folder in $dst was swapped for another one", 6);
+        $UNDO_RAW = undef;
+        $UNDO = [$D, $stage, $S, $dst];
+        $stage_h = $S;
+    }
+    my $S = $stage_h;
     # If this computer goes away while the reply is being written, still
-    # remove the stage (through its handle) before exiting.
+    # clean up (or preserve when resumable) before exiting.
     $SIG{PIPE} = sub { $SIG{PIPE} = 'IGNORE'; bail("stopped", 141) };
     my @stack = (["", $S]);
     my $close = sub {   # a finished folder gets its mode and time
@@ -322,13 +487,78 @@ sub cmd_recv {
         chdir($x->[2]) or return;
         chmod(($x->[3] & 0777) | 0700, $x->[4]); utime($x->[5], $x->[5], $x->[4]);
     };
+    my $last_file;
+    my $flush_last_ack = sub {
+        if ($last_file && !$last_file->{acked}) {
+            emit_ack($last_file->{rel}) if $V2_ACK;
+            $last_file->{acked} = 1;
+        }
+        $last_file = undef;
+    };
     while (1) {
         my $t; read(STDIN, $t, 1) == 1 or bail("short input", 2);
+        if ($t eq "X") {
+            $last_file = undef;
+            $EXPLICIT_CANCEL = 1;
+            $CANCELLED = 1;
+            $close->() while @stack > 1;
+            drop_stage($D, $stage, $S, $dst);
+            local $| = 1;
+            rec("K");
+            exit($CLEANUP_FAILED ? 7 : 0);
+        }
+        if ($t eq "H") {
+            my $hex = field();
+            $hex =~ s/^\s+//; $hex =~ s/\s+\z//;
+            $hex =~ /^[0-9a-fA-F]{64}$/ or bail("bad checksum record", 2);
+            defined($last_file) && !$last_file->{verified} or bail("unexpected checksum record", 2);
+            my $got = $last_file->{sha_hex};
+            if (!defined $got) {
+                my $sha = new_sha256();
+                chdir($last_file->{ph}) or bail("lost a folder", 6);
+                sysopen(my $vf, $last_file->{name}, O_RDONLY | O_NOFOLLOW)
+                    or bail("Can't verify $last_file->{rel} ($!)", 1);
+                while (1) {
+                    my $nr = sysread($vf, my $vbuf, 262144);
+                    if (!defined $nr) { next if $! == EINTR; close($vf); bail("Can't read $last_file->{rel} ($!)", 1); }
+                    last if $nr == 0;
+                    $sha->add($vbuf);
+                }
+                close($vf);
+                $got = $sha->hexdigest;
+            }
+            if (lc($hex) ne lc($got)) {
+                my $rel = $last_file->{rel};
+                if (chdir($last_file->{ph})) { unlink($last_file->{name}); }
+                $last_file = undef;
+                emit_nack($rel, "sha256 mismatch");
+                bail("sha256 checksum mismatch for $rel", 11);
+            }
+            $last_file->{verified} = 1;
+            if ($V2_ACK && !$last_file->{acked}) {
+                emit_ack($last_file->{rel});
+                $last_file->{acked} = 1;
+            }
+            next;
+        }
+        $flush_last_ack->();
+        if ($t eq "M") {
+            my $opt = field();
+            $opt =~ s/[\r\n]+\z//;
+            my $was_resumable = $RESUMABLE;
+            parse_recv_opts($opt, $stage, \$txid);
+            if ($RESUMABLE && !$was_resumable) {
+                write_txid_marker($S, $txid);
+                $STAGE_READY = 1;
+            }
+            next;
+        }
         last if $t eq "Z";
         my $p = field();
         my ($par, $name) = $p =~ m{^(?:(.*)/)?([^/]+)$} or bail("bad name", 2);
         $par = "" unless defined $par;
         ($name ne '.' && $name ne '..') or bail("bad name", 2);
+        ($par ne "" || $name ne ".tailfiles-txid") or bail("reserved stage name", 2);
         $close->() while @stack > 1 && $stack[-1][0] ne $par;
         $stack[-1][0] eq $par or bail("out of order: $p", 2);
         my $ph = $stack[-1][1];
@@ -336,16 +566,40 @@ sub cmd_recv {
         if ($t eq "D") {
             my $m = field(); my $mt = field();
             @stack < 512 or bail("folders nested too deeply", 2);
-            mkdir($name, 0700) or bail("Can't create $p ($!)", 1);
+            if (!mkdir($name, 0700)) {
+                if ($RESUMABLE && $! + 0 == EEXIST) {
+                    my $h = open_dir_at($ph, $name) or bail("$p changed", 6);
+                    my @ds = stat($h) or do { closedir($h); bail("$p changed", 6) };
+                    $ds[4] == $> or do { closedir($h); bail("$p changed", 6) };
+                    push @stack, [$p, $h, $ph, $m, $name, $mt];
+                    next;
+                }
+                bail("Can't create $p ($!)", 1);
+            }
             my $h = open_dir_at($ph, $name) or bail("$p changed", 6);
             push @stack, [$p, $h, $ph, $m, $name, $mt];
         } elsif ($t eq "F") {
             my $m = field(); my $mt = field(); my $expected = field();
+            $expected =~ /^\d+$/ or bail("bad file size", 2);
             my $left = $expected;
-            sysopen(my $f, $name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or bail("Can't create $p ($!)", 1);
+            my $f;
+            if (!sysopen($f, $name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) {
+                if ($RESUMABLE && $! + 0 == EEXIST) {
+                    my @el = lstat($name);
+                    (@el && S_ISREG($el[2]) && $el[4] == $>) or bail("Can't replace staged $p", 6);
+                    unlink($name) or bail("Can't replace staged $p ($!)", 1);
+                    sysopen($f, $name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)
+                        or bail("Can't create $p ($!)", 1);
+                } else {
+                    bail("Can't create $p ($!)", 1);
+                }
+            }
+            $ACTIVE_FH = $f;
+            my $sha = $HAS_SHA ? Digest::SHA->new(256) : undef;
             while ($left > 0) {
                 my $n = read(STDIN, my $buf, $left < 262144 ? $left : 262144);
                 defined $n && $n > 0 or bail("short input", 2);
+                $sha->add($buf) if $sha;
                 my $off = 0;
                 while ($off < $n) {
                     my $w = syswrite($f, $buf, $n - $off, $off);
@@ -361,18 +615,138 @@ sub cmd_recv {
             my @st = stat($f) or bail("Can't stat $p ($!)", 1);
             $st[7] == $expected or bail("short file $p (expected $expected, got $st[7])", 1);
             chmod($m & 0777, $f); utime($mt, $mt, $f);
+            $ACTIVE_FH = undef;
             close($f) or bail("Can't write $p ($!)", 1);
+            $last_file = {
+                rel => $p, ph => $ph, name => $name,
+                sha_hex => ($sha ? $sha->hexdigest : undef),
+                verified => 0, acked => 0,
+            };
+        } elsif ($t eq "R") {
+            my $m = field(); my $mt = field();
+            my $offset = field(); my $remaining = field(); my $prefix_sha = field();
+            ($offset =~ /^\d+$/ && $remaining =~ /^\d+$/) or bail("bad resume bounds", 2);
+            $prefix_sha =~ /^[0-9a-fA-F]{64}$/ or bail("bad resume prefix hash", 2);
+            $prefix_sha = lc($prefix_sha);
+            my $sha = new_sha256();
+            my $f;
+            if ($offset == 0) {
+                if ($prefix_sha ne $EMPTY_SHA256) {
+                    emit_nack($p, "prefix sha256 mismatch");
+                    bail("resume prefix sha256 mismatch for $p", 12);
+                }
+                if (!sysopen($f, $name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) {
+                    if ($RESUMABLE && $! + 0 == EEXIST) {
+                        my @el = lstat($name);
+                        (@el && S_ISREG($el[2]) && $el[4] == $>) or bail("Can't replace staged $p", 6);
+                        unlink($name) or bail("Can't replace staged $p ($!)", 1);
+                        sysopen($f, $name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)
+                            or bail("Can't create $p ($!)", 1);
+                    } else {
+                        bail("Can't create $p ($!)", 1);
+                    }
+                }
+            } else {
+                if (!sysopen($f, $name, O_RDWR | O_NOFOLLOW)) {
+                    emit_nack($p, "missing staged file for resume");
+                    bail("resume prefix mismatch: missing staged $p ($!)", 12);
+                }
+                my @st = stat($f);
+                if (!@st || !S_ISREG($st[2]) || $st[4] != $>) {
+                    close($f);
+                    emit_nack($p, "staged resume target invalid");
+                    bail("resume prefix mismatch: staged $p invalid", 12);
+                }
+                if ($st[7] < $offset) {
+                    close($f);
+                    emit_nack($p, "staged file shorter than resume offset");
+                    bail("resume prefix mismatch: $p shorter than offset ($st[7] < $offset)", 12);
+                }
+                my $to_read = $offset;
+                while ($to_read > 0) {
+                    my $nr = sysread($f, my $rbuf, $to_read < 262144 ? $to_read : 262144);
+                    if (!defined $nr) {
+                        next if $! == EINTR;
+                        close($f);
+                        bail("Can't read staged $p ($!)", 1);
+                    }
+                    if ($nr == 0) {
+                        close($f);
+                        emit_nack($p, "unexpected EOF verifying resume prefix");
+                        bail("resume prefix mismatch: unexpected EOF on $p", 12);
+                    }
+                    $sha->add($rbuf);
+                    $to_read -= $nr;
+                }
+                my $got_prefix = $sha->clone->hexdigest;
+                if ($got_prefix ne $prefix_sha) {
+                    close($f);
+                    emit_nack($p, "prefix sha256 mismatch");
+                    bail("resume prefix sha256 mismatch for $p", 12);
+                }
+                if ($st[7] > $offset) {
+                    truncate($f, $offset) or do { close($f); bail("Can't truncate $p ($!)", 1); };
+                }
+                my $pos = sysseek($f, $offset, SEEK_SET);
+                (defined($pos) && $pos == $offset) or do { close($f); bail("Can't seek $p ($!)", 1); };
+            }
+            $ACTIVE_FH = $f;
+            my $left = $remaining;
+            while ($left > 0) {
+                my $n = read(STDIN, my $buf, $left < 262144 ? $left : 262144);
+                defined $n && $n > 0 or bail("short input", 2);
+                $sha->add($buf);
+                my $off = 0;
+                while ($off < $n) {
+                    my $w = syswrite($f, $buf, $n - $off, $off);
+                    if (!defined $w) {
+                        next if $! == EINTR;
+                        bail("Can't write $p ($!)", 1);
+                    }
+                    $w > 0 or bail("short write on $p", 1);
+                    $off += $w;
+                }
+                $left -= $n;
+            }
+            my $expected = $offset + $remaining;
+            my @st = stat($f) or bail("Can't stat $p ($!)", 1);
+            $st[7] == $expected or bail("short file $p (expected $expected, got $st[7])", 1);
+            chmod($m & 0777, $f); utime($mt, $mt, $f);
+            $ACTIVE_FH = undef;
+            close($f) or bail("Can't write $p ($!)", 1);
+            $last_file = {
+                rel => $p, ph => $ph, name => $name,
+                sha_hex => $sha->hexdigest,
+                verified => 0, acked => 0,
+            };
         } elsif ($t eq "L") {
             my $target = field();
-            symlink($target, $name) or bail("Can't create $p ($!)", 1);
+            if (!symlink($target, $name)) {
+                if ($RESUMABLE && $! + 0 == EEXIST) {
+                    my @el = lstat($name);
+                    (@el && S_ISLNK($el[2]) && $el[4] == $>) or bail("Can't replace staged link $p", 6);
+                    unlink($name) or bail("Can't replace staged link $p ($!)", 1);
+                    symlink($target, $name) or bail("Can't create $p ($!)", 1);
+                } else {
+                    bail("Can't create $p ($!)", 1);
+                }
+            }
         } else {
             bail("bad record", 2);
         }
     }
+    $flush_last_ack->();
     $close->() while @stack > 1;
     local $| = 1;
     $CANCELLED = 0;
+    $LAST_HB = time();
+    $PLACED_BYTES = 0;
     place_in($S, $D, "", $mode eq "replace");
+    if ($CANCELLED && $RESUMABLE && !$EXPLICIT_CANCEL) {
+        $UNDO = undef;
+        rec("K");
+        exit 0;
+    }
     drop_stage($D, $stage, $S, $dst);
     rec($CANCELLED ? "K" : "Z");
     exit 7 if $CLEANUP_FAILED;
@@ -384,11 +758,17 @@ sub cmd_recv {
 sub place_in {
     my ($sh, $dh, $rel, $replace, $depth) = @_;
     for my $n (names_in($sh)) {
+        next if $rel eq "" && $n eq ".tailfiles-txid";
         return if check_cancel();
+        maybe_heartbeat();
         my $r = $rel eq "" ? $n : "$rel/$n";
         chdir($sh) or bail("lost a folder", 6);
         my @m = lstat($n) or next;
-        next if rename_at(fd_of($sh), $n, fd_of($dh), $n, 1);
+        if (rename_at(fd_of($sh), $n, fd_of($dh), $n, 1)) {
+            $PLACED_BYTES += $m[7] if S_ISREG($m[2]);
+            emit_ack($r) if $V2 && !S_ISDIR($m[2]);
+            next;
+        }
         if (unsafe_fs()) { rec("E", "$r\0"); next }
         if ($! + 0 != EEXIST) { rec("E", "$r\0"); next }
         if (!$replace) { rec("C", "$r\0"); next }
@@ -401,11 +781,38 @@ sub place_in {
             closedir($cs); closedir($cd);
             return if $CANCELLED;
         } elsif (!S_ISDIR($m[2]) && !S_ISDIR($t[2])) {
-            rename_at(fd_of($sh), $n, fd_of($dh), $n, 0) or rec("C", "$r\0");
+            if (rename_at(fd_of($sh), $n, fd_of($dh), $n, 0)) {
+                $PLACED_BYTES += $m[7] if S_ISREG($m[2]);
+                emit_ack($r) if $V2;
+            } else {
+                rec("C", "$r\0");
+            }
         } else {
             rec("C", "$r\0");
         }
     }
+}
+
+# ---- space: query available and total bytes on the filesystem containing $dir.
+sub cmd_space {
+    my $dir = field();
+    $dir =~ m{^/} or bail("path is not absolute: $dir", 4);
+    my $D = open_top($dir);
+    chdir($D) or bail("Can't enter $dir: $!", 3);
+    local $ENV{LC_ALL} = "C";
+    local $ENV{POSIXLY_CORRECT} = 1;
+    open(my $df, "-|", "df", "-Pk", ".") or bail("Can't query free space: $!", 1);
+    my @lines = <$df>;
+    my $ok = close($df);
+    closedir($D);
+    ($ok && @lines >= 2) or bail("Can't query free space", 1);
+    my $body = join(" ", @lines[1 .. $#lines]);
+    $body =~ /\s(\d+)\s+\d+\s+(\d+)\s+(?:\d+%|-\s*)\s/
+        or bail("Can't parse free space output", 1);
+    my ($total_kb, $avail_kb) = ($1, $2);
+    my $avail = ($Config{ivsize} >= 8) ? sprintf("%u", $avail_kb * 1024) : sprintf("%.0f", $avail_kb * 1024);
+    my $total = ($Config{ivsize} >= 8) ? sprintf("%u", $total_kb * 1024) : sprintf("%.0f", $total_kb * 1024);
+    print "$avail\0$total\0";
 }
 
 # ---- rename one item inside a folder without replacing anything.
@@ -591,5 +998,6 @@ sub cmd_delete {
 my $cmd = field();
 if ($cmd eq "send") { cmd_send() } elsif ($cmd eq "recv") { cmd_recv() }
 elsif ($cmd eq "rename") { cmd_rename() } elsif ($cmd eq "delete") { cmd_delete() }
+elsif ($cmd eq "space") { cmd_space() }
 else { bail("unknown command", 2) }
 exit 0;

@@ -533,6 +533,8 @@ async fn raw_recv_replace(
         .unwrap()
     {
         match reply {
+            AgentReply::Progress(_) | AgentReply::FileOk(_) => {}
+            AgentReply::FileNack(p, _) => errors.push(p),
             AgentReply::Conflict(p) => conflicts.push(p),
             AgentReply::Error(p) => errors.push(p),
             AgentReply::Cancelled => panic!("unexpected cancel reply in raw_recv"),
@@ -1092,5 +1094,215 @@ async fn audit_bug62_csharp_clamps_pre_1970_and_far_future_mtimes() {
         std::fs::read(f.dst.join("dated/future.txt")).unwrap(),
         b"new"
     );
+    f.assert_zero_sftp();
+}
+
+fn sha256_hex_win(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(data))
+}
+
+#[tokio::test]
+async fn csharp_v2_resumable_stage_offset_resume_sha256_and_explicit_cancel() {
+    let f = Fixture::new("v2-win-resumable").await;
+    let tag = "0000000000000201";
+    let stage = f.dst.join(stage_dir_name(tag));
+    let txid = "tx-win-native-0001";
+    let opts = AgentRecvOptions {
+        v2: true,
+        resumable_txid: Some(txid.to_string()),
+        stream_acks: true,
+    };
+
+    let done_bytes = b"already-staged-file";
+    let mut big_bytes = vec![0u8; 64 * 1024];
+    for (i, b) in big_bytes.iter_mut().enumerate() {
+        *b = ((i * 17 + 3) & 0xff) as u8;
+    }
+    let split = 32 * 1024;
+
+    // 1. Stream one complete verified file + half of big file, then disconnect without `X`.
+    let mut s1 = WinAgentSink::open_v2(
+        &f.t,
+        &f.dir(),
+        tag,
+        false,
+        opts.clone(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    put(&mut s1, "done.txt", done_bytes, 0o644, 1_700_000_001).await;
+    s1.file_verify_sha256(&sha256_hex_win(done_bytes))
+        .await
+        .unwrap();
+    s1.file_begin(
+        "big.bin",
+        &FileMeta {
+            size: big_bytes.len() as u64,
+            mode: 0o644,
+            mtime: 1_700_000_002,
+        },
+    )
+    .await
+    .unwrap();
+    s1.file_chunk(&big_bytes[..split]).await.unwrap();
+    s1.disconnect_preserve_stage().await.unwrap();
+
+    assert!(stage.is_dir(), "resumable stage must survive EOF");
+    assert_eq!(std::fs::read(stage.join("done.txt")).unwrap(), done_bytes);
+    assert_eq!(
+        std::fs::read(stage.join("big.bin")).unwrap(),
+        &big_bytes[..split]
+    );
+    assert!(!f.dst.join("done.txt").exists());
+
+    // 2. Wrong txid fails closed without touching stage.
+    let bad_opts = AgentRecvOptions {
+        v2: true,
+        resumable_txid: Some("tx-win-wrong-9999".to_string()),
+        stream_acks: false,
+    };
+    let bad_res = async {
+        let mut s = WinAgentSink::open_v2(
+            &f.t,
+            &f.dir(),
+            tag,
+            false,
+            bad_opts,
+            CancellationToken::new(),
+        )
+        .await?;
+        s.place(&[], false).await.map(|_| ())
+    }
+    .await;
+    assert!(bad_res.is_err());
+    assert!(stage.join("done.txt").exists());
+
+    // 3. Resume with wrong prefix SHA-256 fails closed with rc 12.
+    let mut s_bad_prefix = WinAgentSink::open_v2(
+        &f.t,
+        &f.dir(),
+        tag,
+        false,
+        opts.clone(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let prefix_err = async {
+        s_bad_prefix
+            .file_resume_begin(
+                "big.bin",
+                &FileMeta {
+                    size: big_bytes.len() as u64,
+                    mode: 0o644,
+                    mtime: 1_700_000_002,
+                },
+                split as u64,
+                &sha256_hex_win(b"wrong-prefix"),
+            )
+            .await?;
+        s_bad_prefix.file_chunk(&big_bytes[split..]).await?;
+        s_bad_prefix.file_end(0o644, 1_700_000_002).await?;
+        s_bad_prefix
+            .file_verify_sha256(&sha256_hex_win(&big_bytes))
+            .await
+    }
+    .await
+    .expect_err("wrong prefix hash must fail");
+    assert!(agent::is_resume_mismatch(&prefix_err), "{prefix_err:?}");
+
+    // 4. Resume with matching prefix SHA-256, verify full SHA-256, and place!
+    let mut s2 = WinAgentSink::open_v2(
+        &f.t,
+        &f.dir(),
+        tag,
+        false,
+        opts.clone(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    s2.file_resume_begin(
+        "big.bin",
+        &FileMeta {
+            size: big_bytes.len() as u64,
+            mode: 0o644,
+            mtime: 1_700_000_002,
+        },
+        split as u64,
+        &sha256_hex_win(&big_bytes[..split]),
+    )
+    .await
+    .unwrap();
+    s2.file_chunk(&big_bytes[split..]).await.unwrap();
+    s2.file_end(0o644, 1_700_000_002).await.unwrap();
+    s2.file_verify_sha256(&sha256_hex_win(&big_bytes))
+        .await
+        .unwrap();
+    placed(&mut s2).await;
+
+    assert_eq!(std::fs::read(f.dst.join("done.txt")).unwrap(), done_bytes);
+    assert_eq!(std::fs::read(f.dst.join("big.bin")).unwrap(), big_bytes);
+    assert!(!f.dst.join(".tailfiles-txid").exists());
+    assert!(!stage.exists());
+
+    // 5. Corrupt H checksum rejects before placement with rc 11.
+    let tag_bad = "0000000000000202";
+    let mut s_corrupt = WinAgentSink::open_v2(
+        &f.t,
+        &f.dir(),
+        tag_bad,
+        false,
+        AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some("tx-win-corrupt-01".to_string()),
+            stream_acks: true,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    put(&mut s_corrupt, "bad.txt", b"corrupt", 0o644, 1_700_000_000).await;
+    let corrupt_err = s_corrupt
+        .file_verify_sha256(&sha256_hex_win(b"expected"))
+        .await
+        .expect_err("corrupt SHA-256 must fail");
+    assert!(agent::is_checksum_mismatch(&corrupt_err), "{corrupt_err:?}");
+    assert!(!f.dst.join("bad.txt").exists());
+
+    // 6. Explicit `X` cancel removes resumable stage cleanly.
+    let tag_cancel = "0000000000000203";
+    let stage_cancel = f.dst.join(stage_dir_name(tag_cancel));
+    let mut s_cancel = WinAgentSink::open_v2(
+        &f.t,
+        &f.dir(),
+        tag_cancel,
+        false,
+        AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some("tx-win-cancel-001".to_string()),
+            stream_acks: false,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    put(&mut s_cancel, "tmp.txt", b"bye", 0o644, 1_700_000_000).await;
+    s_cancel.cancel_explicit().await.unwrap();
+    assert!(!stage_cancel.exists());
+    assert!(!f.dst.join("tmp.txt").exists());
+    f.assert_zero_sftp();
+}
+
+#[tokio::test]
+async fn csharp_v2_space_verb_returns_positive_bytes() {
+    let f = Fixture::new("v2-win-space").await;
+    let info = win_agent_space_info(&f.t, &f.dir()).await.unwrap();
+    assert!(info.available_bytes > 0, "{info:?}");
+    assert!(info.total_bytes >= info.available_bytes, "{info:?}");
+    let free = win_agent_free_space(&f.t, &f.dir()).await.unwrap();
+    assert!(free > 0);
     f.assert_zero_sftp();
 }

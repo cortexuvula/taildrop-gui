@@ -46,7 +46,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::OnceCell;
@@ -104,7 +104,50 @@ pub const PROBE_WAIT: Duration = Duration::from_secs(15);
 pub const CLEANUP_WAIT: Duration = Duration::from_secs(20);
 /// Placement (post-Z) and delete budgets — the plugin's copy/delete timeouts.
 pub const PLACE_WAIT: Duration = Duration::from_secs(300);
+/// Generous overall placement cap when the agent emits periodic heartbeats
+/// (`P <bytes>\0`), guarded by SSH keepalives and the per-frame `STREAM_IO_WAIT`
+/// liveness watchdog so large directory merges >60s never falsely time out.
+pub const PLACE_MAX_WAIT: Duration = Duration::from_secs(3600);
 pub const DELETE_WAIT: Duration = Duration::from_secs(300);
+/// Negative cache TTL for transient `AgentCap::SftpOnly` probe results so a
+/// brief exec/network hiccup never permanently pins a host to SFTP-only for
+/// the entire session.
+pub const NEGATIVE_CAP_TTL: Duration = Duration::from_secs(60);
+
+/// Distinct exit code emitted by `agent.pl` / `agent.cs` when trailing `H`
+/// end-to-end SHA-256 verification fails.
+#[allow(dead_code)]
+pub const AGENT_RC_CHECKSUM_MISMATCH: u32 = 11;
+/// Distinct exit code emitted by `agent.pl` / `agent.cs` when offset-resume
+/// `R` prefix SHA-256 verification or staged file length check fails.
+#[allow(dead_code)]
+pub const AGENT_RC_RESUME_MISMATCH: u32 = 12;
+
+/// Opt-in Agent Protocol v2 options for `AgentSink::open_v2` and
+/// `WinAgentSink::open_v2`. Default (`AgentRecvOptions::default()`) produces
+/// exact v1 wire framing for full backward compatibility.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentRecvOptions {
+    /// Enable v2 stdout framing (`P` heartbeats, per-file `O` ACKs during
+    /// placement, and `N` NACK frames on verification failures).
+    pub v2: bool,
+    /// Enable resumable staging (`stage_policy=resumable`) bound to this
+    /// transaction ID stored in `.tailfiles-txid`. Unexpected EOF/disconnect
+    /// flushes open handles and preserves the stage; explicit `X` removes it.
+    pub resumable_txid: Option<String>,
+    /// Emit inline `O <rel>\0` ACKs after each file/H record during streaming
+    /// (for callers that drain per-file ACKs via `file_verify_sha256`).
+    pub stream_acks: bool,
+}
+
+/// Remote filesystem capacity returned by the v2 `space` subcommand.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentSpace {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+}
 
 /// What a remote can do for us beyond SFTP. Probed once per host/account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,14 +264,112 @@ pub fn l_record(rel: &str, target: &str) -> Result<Vec<u8>, BrowserError> {
     record(b'L', &[rel, target])
 }
 
-/// One reply record from the agent after `Z`.
-#[derive(Debug, PartialEq, Eq)]
+/// Validate a resumable staging transaction ID (`^[0-9A-Za-z._-]{8,128}$`).
+#[allow(dead_code)]
+pub fn validate_txid(txid: &str) -> Result<(), BrowserError> {
+    if txid.len() < 8
+        || txid.len() > 128
+        || txid == "."
+        || txid == ".."
+        || !txid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(BrowserError::other(
+            "invalid resumable transaction ID for remote helper",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and lowercase-normalize a 64-hex SHA-256 digest string.
+#[allow(dead_code)]
+pub fn validate_sha256_hex(hex: &str) -> Result<String, BrowserError> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(BrowserError::other(
+            "invalid SHA-256 hex digest for remote helper",
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Encode the `recv` mode field: plain `"keep"`/`"replace"` when default v1,
+/// or `"<base>:<opt1>,<opt2>"` when v2 options are enabled.
+pub fn recv_mode_field(replace: bool, opts: &AgentRecvOptions) -> Result<String, BrowserError> {
+    let base = if replace { "replace" } else { "keep" };
+    let mut parts: Vec<String> = Vec::new();
+    if opts.v2 || opts.stream_acks {
+        parts.push("v2".to_string());
+    }
+    if opts.stream_acks {
+        parts.push("ack".to_string());
+    }
+    if let Some(ref txid) = opts.resumable_txid {
+        validate_txid(txid)?;
+        parts.push(format!("resumable={txid}"));
+    }
+    if parts.is_empty() {
+        Ok(base.to_string())
+    } else {
+        Ok(format!("{base}:{}", parts.join(",")))
+    }
+}
+
+/// `M <opt>\0` — v2 runtime mode/option control record.
+#[allow(dead_code)]
+pub fn m_record(option: &str) -> Result<Vec<u8>, BrowserError> {
+    record(b'M', &[option])
+}
+
+/// `R rel\0 mode\0 mtime\0 offset\0 remaining\0 prefix_sha256\0` — v2 offset-resume
+/// file header; verifies `[0..offset)` SHA-256 matches `prefix_sha256`, seeks/truncates
+/// to `offset`, and expects exactly `remaining` raw bytes to follow.
+#[allow(dead_code)]
+pub fn r_record(
+    rel: &str,
+    mode: u32,
+    mtime: i64,
+    offset: u64,
+    remaining: u64,
+    prefix_sha256: &str,
+) -> Result<Vec<u8>, BrowserError> {
+    let prefix = validate_sha256_hex(prefix_sha256)?;
+    record(
+        b'R',
+        &[
+            rel,
+            &(mode & 0o777).to_string(),
+            &mtime.to_string(),
+            &offset.to_string(),
+            &remaining.to_string(),
+            &prefix,
+        ],
+    )
+}
+
+/// `H <64-hex-sha256>\0` — v2 end-to-end SHA-256 checksum trailer following
+/// an `F` or `R` file payload.
+#[allow(dead_code)]
+pub fn h_record(sha256_hex: &str) -> Result<Vec<u8>, BrowserError> {
+    let norm = validate_sha256_hex(sha256_hex)?;
+    record(b'H', &[&norm])
+}
+
+/// One reply record from the agent (v1: `C`/`E`/`K`/`Z`; v2 adds `P`/`O`/`N`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentReply {
     /// `C rel\0` — the name exists and replace consent was not given (or a
     /// folder/file kind mismatch under replace).
     Conflict(String),
     /// `E rel\0` — placement failed for this item (non-atomic FS, etc).
     Error(String),
+    /// `P <bytes>\0` — v2 heartbeat/progress frame; resets liveness timers.
+    Progress(u64),
+    /// `O <rel>\0` — v2 per-file ACK (verified/placed cleanly).
+    FileOk(String),
+    /// `N <rel>\0<msg>\0` — v2 per-file NACK (checksum/resume/placement failure).
+    FileNack(String, String),
     /// `K` — the agent observed cooperative cancellation during placement,
     /// stopped starting new mutations, and dropped its stage (Holistic #6).
     Cancelled,
@@ -236,12 +377,13 @@ pub enum AgentReply {
     Done,
 }
 
-/// Incremental reader for the post-`Z` reply stream, with the protocol caps
+/// Incremental reader for the agent reply stream, with the protocol caps
 /// (per-field ≤ MAX_FIELD_BYTES, total ≤ MAX_REPLY_BYTES).
 #[derive(Default)]
 pub struct ReplyReader {
     total: usize,
     pending_tag: Option<u8>,
+    pending_first: Option<String>,
     field: Vec<u8>,
 }
 
@@ -268,15 +410,36 @@ impl ReplyReader {
         match tag {
             b'Z' => Ok(Some(AgentReply::Done)),
             b'K' => Ok(Some(AgentReply::Cancelled)),
-            b'C' | b'E' => {
+            b'C' | b'E' | b'O' => {
                 self.pending_tag = Some(tag);
                 let rel = self.read_field(ch).await?;
                 self.pending_tag = None;
-                Ok(Some(if tag == b'C' {
-                    AgentReply::Conflict(rel)
-                } else {
-                    AgentReply::Error(rel)
+                Ok(Some(match tag {
+                    b'C' => AgentReply::Conflict(rel),
+                    b'E' => AgentReply::Error(rel),
+                    _ => AgentReply::FileOk(rel),
                 }))
+            }
+            b'P' => {
+                self.pending_tag = Some(tag);
+                let raw = self.read_field(ch).await?;
+                self.pending_tag = None;
+                let bytes = raw.trim().parse::<u64>().map_err(|_| {
+                    BrowserError::other("the remote helper sent an invalid progress record")
+                })?;
+                Ok(Some(AgentReply::Progress(bytes)))
+            }
+            b'N' => {
+                self.pending_tag = Some(tag);
+                let rel = match self.pending_first.take() {
+                    Some(r) => r,
+                    None => self.read_field(ch).await?,
+                };
+                self.pending_first = Some(rel);
+                let msg = self.read_field(ch).await?;
+                let rel = self.pending_first.take().unwrap_or_default();
+                self.pending_tag = None;
+                Ok(Some(AgentReply::FileNack(rel, msg)))
             }
             other => Err(BrowserError::other(format!(
                 "the remote helper replied with an unknown record ({other:#04x})"
@@ -340,6 +503,7 @@ pub struct AgentSink {
     /// Kept for diagnostics only — cleanup is the agent's (handle-bound).
     #[allow(dead_code)]
     stage_name: String,
+    opts: AgentRecvOptions,
     placed: bool,
     /// Finding #8/#10: set once `Z` has been written (placement may have
     /// begun on the remote host) so timeout/cancel/error conservatively marks
@@ -349,6 +513,9 @@ pub struct AgentSink {
     cancel: CancellationToken,
     io_wait: Duration,
     place_wait: Duration,
+    last_progress_bytes: u64,
+    acked_files: Vec<String>,
+    nacked_files: Vec<(String, String)>,
 }
 
 impl AgentSink {
@@ -373,7 +540,41 @@ impl AgentSink {
         replace: bool,
         cancel: CancellationToken,
     ) -> Result<Self, BrowserError> {
-        Self::open_with_timeouts(t, dst_dir, tag, replace, cancel, STREAM_IO_WAIT, PLACE_WAIT).await
+        Self::open_with_timeouts(
+            t,
+            dst_dir,
+            tag,
+            replace,
+            cancel,
+            STREAM_IO_WAIT,
+            PLACE_MAX_WAIT,
+        )
+        .await
+    }
+
+    /// Opt-in Agent Protocol v2 constructor supporting resumable staging,
+    /// offset-resume `R`, end-to-end SHA-256 `H`, heartbeats `P`, and per-file
+    /// `O`/`N` ACKs/NACKs.
+    #[allow(dead_code)]
+    pub async fn open_v2(
+        t: &dyn SftpTransport,
+        dst_dir: &str,
+        tag: &str,
+        replace: bool,
+        opts: AgentRecvOptions,
+        cancel: CancellationToken,
+    ) -> Result<Self, BrowserError> {
+        Self::open_v2_with_timeouts(
+            t,
+            dst_dir,
+            tag,
+            replace,
+            opts,
+            cancel,
+            STREAM_IO_WAIT,
+            PLACE_MAX_WAIT,
+        )
+        .await
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -386,9 +587,34 @@ impl AgentSink {
         io_wait: Duration,
         place_wait: Duration,
     ) -> Result<Self, BrowserError> {
+        Self::open_v2_with_timeouts(
+            t,
+            dst_dir,
+            tag,
+            replace,
+            AgentRecvOptions::default(),
+            cancel,
+            io_wait,
+            place_wait,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_v2_with_timeouts(
+        t: &dyn SftpTransport,
+        dst_dir: &str,
+        tag: &str,
+        replace: bool,
+        opts: AgentRecvOptions,
+        cancel: CancellationToken,
+        io_wait: Duration,
+        place_wait: Duration,
+    ) -> Result<Self, BrowserError> {
         if cancel.is_cancelled() {
             return Err(BrowserError::new(ErrorKind::Other, "Cancelled"));
         }
+        let mode = recv_mode_field(replace, &opts)?;
         let ch = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -407,17 +633,20 @@ impl AgentSink {
             }
         };
         let stage_name = stage_dir_name(tag);
-        let mode = if replace { "replace" } else { "keep" };
-        let prefix = agent_stdin_prefix("recv", &[dst_dir, &stage_name, mode])?;
+        let prefix = agent_stdin_prefix("recv", &[dst_dir, &stage_name, &mode])?;
         let mut sink = Self {
             ch,
             stage_name,
+            opts,
             placed: false,
             placement_started: false,
             stdin_closed: false,
             cancel,
             io_wait,
             place_wait,
+            last_progress_bytes: 0,
+            acked_files: Vec::new(),
+            nacked_files: Vec::new(),
         };
         // Finding #10 & #20, Audit Bug #39: bound prefix write with
         // deadline+cancel, and if the helper exited early (e.g. rc-9 "perl
@@ -439,6 +668,187 @@ impl AgentSink {
             return Err(e);
         }
         Ok(sink)
+    }
+
+    /// v2: send an `M` runtime option record on an open `recv` stream.
+    #[allow(dead_code)]
+    pub async fn send_mode_option(&mut self, option: &str) -> Result<(), BrowserError> {
+        let rec = m_record(option)?;
+        self.write_bounded(&rec).await
+    }
+
+    /// v2: begin resuming a staged file at byte `offset` with expected SHA-256
+    /// `prefix_sha256` over `[0..offset)`. The caller then streams the remaining
+    /// `meta.size - offset` bytes via `file_chunk`, then `file_end` (and
+    /// optionally `file_verify_sha256`).
+    #[allow(dead_code)]
+    pub async fn file_resume_begin(
+        &mut self,
+        rel: &str,
+        meta: &FileMeta,
+        offset: u64,
+        prefix_sha256: &str,
+    ) -> Result<(), BrowserError> {
+        if offset > meta.size {
+            return Err(BrowserError::other(format!(
+                "resume offset {offset} exceeds file size {} for {rel}",
+                meta.size
+            )));
+        }
+        let remaining = meta.size - offset;
+        let rec = r_record(rel, meta.mode, meta.mtime, offset, remaining, prefix_sha256)?;
+        self.write_bounded(&rec).await
+    }
+
+    /// v2: send trailing `H <sha256_hex>\0` verification record immediately
+    /// after `file_end`. When `opts.stream_acks` is enabled, also awaits the
+    /// agent's inline `O`/`N` ACK/NACK frame before returning.
+    #[allow(dead_code)]
+    pub async fn file_verify_sha256(&mut self, sha256_hex: &str) -> Result<(), BrowserError> {
+        let rec = h_record(sha256_hex)?;
+        self.write_bounded(&rec).await?;
+        if self.opts.stream_acks {
+            let mut reader = ReplyReader::new();
+            let cancel = self.cancel.clone();
+            let io_wait = self.io_wait;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(BrowserError::new(ErrorKind::Other, "Cancelled")
+                            .with_destination_changed(self.may_have_changed_destination()));
+                    }
+                    res = tokio::time::timeout(io_wait, reader.next(self.ch.as_mut())) => {
+                        match res {
+                            Ok(inner) => inner?,
+                            Err(_) => {
+                                return Err(BrowserError::new(
+                                    ErrorKind::Unreachable,
+                                    "timed out waiting for remote helper file verification ACK",
+                                ));
+                            }
+                        }
+                    }
+                };
+                match next {
+                    Some(AgentReply::Progress(b)) => {
+                        self.last_progress_bytes = b;
+                    }
+                    Some(AgentReply::FileOk(rel)) => {
+                        self.acked_files.push(rel);
+                        break;
+                    }
+                    Some(AgentReply::FileNack(rel, msg)) => {
+                        self.nacked_files.push((rel.clone(), msg.clone()));
+                        let _ = self.close_stdin().await;
+                        let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
+                        let stderr = self.ch.stderr_tail();
+                        let mut err = if rc.is_some_and(|c| c != 0) || !stderr.trim().is_empty() {
+                            classify_agent_failure(rc, &stderr)
+                        } else {
+                            BrowserError::other(format!("{rel}: {msg}"))
+                                .with_agent_rc(AGENT_RC_CHECKSUM_MISMATCH)
+                        };
+                        if err.agent_rc.is_none() {
+                            err = err.with_agent_rc(AGENT_RC_CHECKSUM_MISMATCH);
+                        }
+                        return Err(err);
+                    }
+                    None => {
+                        let _ = self.close_stdin().await;
+                        let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
+                        return Err(self.agent_failure(rc));
+                    }
+                    Some(other) => {
+                        return Err(BrowserError::other(format!(
+                            "unexpected reply while awaiting file verification ACK: {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// v2: explicitly cancel the transfer (sends `X` + closes stdin + waits
+    /// exit), ensuring even a resumable stage is cleanly deleted on user cancel.
+    #[allow(dead_code)]
+    pub async fn cancel_explicit(&mut self) -> Result<(), BrowserError> {
+        if !self.stdin_closed {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.ch.write_all(b"X")).await;
+        }
+        let eof_res = self.close_stdin().await;
+        if !self.placed {
+            match self.ch.wait_exit(CLEANUP_WAIT).await {
+                Some(7) => return Err(self.cleanup_failed_error()),
+                Some(_) => {
+                    self.placed = true;
+                }
+                None => {
+                    return Err(BrowserError::new(
+                        ErrorKind::Unreachable,
+                        format!(
+                            "remote copy helper did not exit within {}s of explicit cancel (stage '{}' may remain)",
+                            CLEANUP_WAIT.as_secs(),
+                            self.stage_name
+                        ),
+                    )
+                    .with_destination_changed(true));
+                }
+            }
+        }
+        eof_res
+    }
+
+    /// v2: close stdin WITHOUT sending `X` and wait bounded for the helper to
+    /// flush open handles and exit while preserving a resumable stage.
+    #[allow(dead_code)]
+    pub async fn disconnect_preserve_stage(&mut self) -> Result<(), BrowserError> {
+        let eof_res = self.close_stdin().await;
+        if !self.placed {
+            let _ = self.ch.wait_exit(CLEANUP_WAIT).await;
+        }
+        eof_res
+    }
+
+    #[allow(dead_code)]
+    pub fn last_progress_bytes(&self) -> u64 {
+        self.last_progress_bytes
+    }
+
+    #[allow(dead_code)]
+    pub fn acked_files(&self) -> &[String] {
+        &self.acked_files
+    }
+
+    #[allow(dead_code)]
+    pub fn nacked_files(&self) -> &[(String, String)] {
+        &self.nacked_files
+    }
+
+    fn cleanup_failed_error(&self) -> BrowserError {
+        let stderr = self.ch.stderr_tail();
+        let detail = stderr
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        let msg = if detail.is_empty() {
+            format!(
+                "remote staging cleanup failed; stage '{}' may remain",
+                self.stage_name
+            )
+        } else if detail.contains(&self.stage_name) {
+            detail.to_string()
+        } else {
+            format!(
+                "remote staging cleanup failed (stage '{}'): {detail}",
+                self.stage_name
+            )
+        };
+        BrowserError::new(ErrorKind::Other, msg)
+            .with_agent_rc(7)
+            .with_destination_changed(true)
     }
 
     async fn close_stdin(&mut self) -> Result<(), BrowserError> {
@@ -561,6 +971,18 @@ pub fn classify_agent_failure(rc: Option<u32>, stderr: &str) -> BrowserError {
 /// self-heals the capability cache (`AgentCapCache::downgrade_on_perl_too_old`).
 pub fn is_perl_too_old(e: &BrowserError) -> bool {
     e.kind == ErrorKind::Unsupported && e.agent_rc == Some(9)
+}
+
+/// Typed marker for v2 end-to-end SHA-256 verification failure (exit 11).
+#[allow(dead_code)]
+pub fn is_checksum_mismatch(e: &BrowserError) -> bool {
+    e.agent_rc == Some(AGENT_RC_CHECKSUM_MISMATCH)
+}
+
+/// Typed marker for v2 offset-resume `R` prefix verification failure (exit 12).
+#[allow(dead_code)]
+pub fn is_resume_mismatch(e: &BrowserError) -> bool {
+    e.agent_rc == Some(AGENT_RC_RESUME_MISMATCH)
 }
 
 #[async_trait]
@@ -701,6 +1123,19 @@ impl CopySink for AgentSink {
                                 settled_reply = true;
                                 break;
                             }
+                            Ok(Ok(Some(AgentReply::Progress(bytes)))) => {
+                                self.last_progress_bytes = bytes;
+                                continue;
+                            }
+                            Ok(Ok(Some(AgentReply::FileOk(rel)))) => {
+                                self.acked_files.push(rel);
+                                continue;
+                            }
+                            Ok(Ok(Some(AgentReply::FileNack(rel, msg)))) => {
+                                self.nacked_files.push((rel.clone(), msg.clone()));
+                                errors.push((rel, msg));
+                                continue;
+                            }
                             Ok(Ok(Some(AgentReply::Conflict(_)))) => continue,
                             Ok(Ok(Some(AgentReply::Error(rel)))) => errors.push((
                                 rel,
@@ -741,6 +1176,16 @@ impl CopySink for AgentSink {
                     };
                 };
                 match reply {
+                    Some(AgentReply::Progress(bytes)) => {
+                        self.last_progress_bytes = bytes;
+                    }
+                    Some(AgentReply::FileOk(rel)) => {
+                        self.acked_files.push(rel);
+                    }
+                    Some(AgentReply::FileNack(rel, msg)) => {
+                        self.nacked_files.push((rel.clone(), msg.clone()));
+                        errors.push((rel, msg));
+                    }
                     Some(AgentReply::Conflict(rel)) => conflicts.push(rel),
                     Some(AgentReply::Error(rel)) => errors.push((
                         rel,
@@ -802,36 +1247,23 @@ impl CopySink for AgentSink {
         // Cleanup = end the agent's input and wait, bounded. The agent
         // removes what it made through its OWN handles on EOF/failure
         // (drop_stage); nothing is ever removed by name from this side.
+        // In v2 resumable mode, explicit cancellation sends `X` before EOF so
+        // the stage is deleted, while a transient disconnect/error closes stdin
+        // without `X` so staged data survives for resume.
         // Audit Bug #17: rc 7 signals `drop_stage` / `remove_at` cleanup
         // failure and discloses the retained stage path on stderr.
+        if self.opts.resumable_txid.is_some()
+            && !self.placed
+            && !self.stdin_closed
+            && self.cancel.is_cancelled()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.ch.write_all(b"X")).await;
+        }
         let eof_res = self.close_stdin().await;
         if !self.placed {
             match self.ch.wait_exit(CLEANUP_WAIT).await {
                 Some(9) => return Err(self.agent_failure(Some(9))),
-                Some(7) => {
-                    let stderr = self.ch.stderr_tail();
-                    let detail = stderr
-                        .lines()
-                        .rfind(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .trim();
-                    let msg = if detail.is_empty() {
-                        format!(
-                            "remote staging cleanup failed; stage '{}' may remain",
-                            self.stage_name
-                        )
-                    } else if detail.contains(&self.stage_name) {
-                        detail.to_string()
-                    } else {
-                        format!(
-                            "remote staging cleanup failed (stage '{}'): {detail}",
-                            self.stage_name
-                        )
-                    };
-                    return Err(BrowserError::new(ErrorKind::Other, msg)
-                        .with_agent_rc(7)
-                        .with_destination_changed(true));
-                }
+                Some(7) => return Err(self.cleanup_failed_error()),
                 Some(_) => {}
                 None => {
                     let msg = format!(
@@ -965,26 +1397,66 @@ pub async fn probe_agent_cap(t: &dyn SftpTransport) -> AgentCap {
     cap
 }
 
-/// Probe results per host+account. NO TTL by design ("probe once per
-/// host/account"): a capability change is a server-admin event; the cache
-/// is invalidated on account change and on forget-host, and a runtime
-/// exec refusal falls back with a documented note (never a hard failure).
+/// Probe results per host+account. Positive (`PerlExec`) and structural
+/// (`ExecNoPerl`) capabilities stay cached until account change / forget-host
+/// / `downgrade_on_perl_too_old`, while transient `SftpOnly` results expire
+/// after `NEGATIVE_CAP_TTL` (60s) so a brief network/exec hiccup does not
+/// permanently downgrade the session.
 ///
-/// S-2 (Codie M2b review): entries are tokio `OnceCell`s, so "probe once
-/// per host/account" holds LITERALLY under concurrency — two concurrent
-/// first opens of the same host+user coalesce into exactly ONE bounded
-/// probe (`get_or_probe`'s `get_or_init` single-flight: the first caller
-/// runs it, late callers wait for and receive its result, never a second
-/// probe). A cancelled or panicked probe leaves the cell unfilled and the
-/// next caller retries — bounded, never poisoned.
+/// S-2 (Codie M2b review): entries are tokio `OnceCell`s, so concurrent first
+/// opens of the same host+user coalesce into exactly ONE bounded probe.
+struct CapEntry {
+    cell: OnceCell<AgentCap>,
+    probed_at: Mutex<Option<Instant>>,
+}
+
+impl CapEntry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cell: OnceCell::new(),
+            probed_at: Mutex::new(None),
+        })
+    }
+
+    fn resolved(cap: AgentCap) -> Arc<Self> {
+        let cell = OnceCell::new();
+        let _ = cell.set(cap);
+        Arc::new(Self {
+            cell,
+            probed_at: Mutex::new(Some(Instant::now())),
+        })
+    }
+
+    fn is_expired(&self, negative_ttl: Duration) -> bool {
+        let Some(&cap) = self.cell.get() else {
+            return false;
+        };
+        if cap != AgentCap::SftpOnly {
+            return false;
+        }
+        let at = self.probed_at.lock().unwrap_or_else(|p| p.into_inner());
+        at.is_some_and(|t| t.elapsed() >= negative_ttl)
+    }
+}
+
 pub struct AgentCapCache {
-    inner: Mutex<HashMap<String, Arc<OnceCell<AgentCap>>>>,
+    inner: Mutex<HashMap<String, Arc<CapEntry>>>,
+    negative_ttl: Duration,
 }
 
 impl AgentCapCache {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            negative_ttl: NEGATIVE_CAP_TTL,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_negative_ttl(negative_ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            negative_ttl,
         }
     }
 
@@ -992,15 +1464,18 @@ impl AgentCapCache {
         format!("{host}\u{0}{user}")
     }
 
-    /// The cached capability. `None` when unprobed OR while a probe is
-    /// still in flight — callers that must not wait (the delete-path gate)
-    /// read "no agent tier yet" and keep the SFTP path.
+    /// The cached capability. `None` when unprobed, expired (`SftpOnly` past
+    /// `NEGATIVE_CAP_TTL`), OR while a probe is still in flight — callers that
+    /// must not wait (the delete-path gate) read "no agent tier yet" and keep
+    /// the SFTP path.
     #[allow(dead_code)] // Used by tests and diagnostics
     pub fn get(&self, host: &str, user: &str) -> Option<AgentCap> {
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        map.get(&Self::key(host, user))
-            .and_then(|cell| cell.get())
-            .copied()
+        let entry = map.get(&Self::key(host, user))?;
+        if entry.is_expired(self.negative_ttl) {
+            return None;
+        }
+        entry.cell.get().copied()
     }
 
     /// Test seam: force a cache entry. Production fills the cache ONLY
@@ -1008,27 +1483,37 @@ impl AgentCapCache {
     /// `put` must never stand in for a real probe result in shipped code.
     #[cfg(test)]
     pub fn put(&self, host: &str, user: &str, cap: AgentCap) {
-        let cell = Arc::new(OnceCell::new());
-        let _ = cell.set(cap); // fresh, exclusively held: cannot fail
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        map.insert(Self::key(host, user), cell);
+        map.insert(Self::key(host, user), CapEntry::resolved(cap));
     }
 
-    /// S-2 single-flight: the cached capability, probing EXACTLY ONCE. The
-    /// per-key cell is claimed under the short-lived map lock; the probe
-    /// itself runs with NO lock held. Concurrent callers for the same
-    /// host+user park on the cell and receive the winner's result — the
-    /// answer is identical whichever caller filled it. The probe is bounded
-    /// (`PROBE_WAIT`) and never errors.
+    /// S-2 single-flight: the cached capability, probing ONCE per live entry
+    /// (and re-probing after `NEGATIVE_CAP_TTL` if a previous probe transiently
+    /// returned `SftpOnly`). The per-key cell is claimed under the short-lived
+    /// map lock; the probe itself runs with NO lock held.
     pub async fn get_or_probe(&self, host: &str, user: &str, t: &dyn SftpTransport) -> AgentCap {
-        let cell = {
+        let entry = {
             let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            Arc::clone(
-                map.entry(Self::key(host, user))
-                    .or_insert_with(|| Arc::new(OnceCell::new())),
-            )
+            let key = Self::key(host, user);
+            let expired = map
+                .get(&key)
+                .is_some_and(|e| e.is_expired(self.negative_ttl));
+            if expired {
+                let fresh = CapEntry::new();
+                map.insert(key, Arc::clone(&fresh));
+                fresh
+            } else {
+                Arc::clone(map.entry(key).or_insert_with(CapEntry::new))
+            }
         };
-        *cell.get_or_init(|| probe_agent_cap(t)).await
+        let cap = *entry.cell.get_or_init(|| probe_agent_cap(t)).await;
+        {
+            let mut at = entry.probed_at.lock().unwrap_or_else(|p| p.into_inner());
+            if at.is_none() {
+                *at = Some(Instant::now());
+            }
+        }
+        cap
     }
 
     /// S-1 self-heal (Codie M2b review): a host whose perl passes the
@@ -1053,15 +1538,13 @@ impl AgentCapCache {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let key = Self::key(host, user);
         let pinned = matches!(
-            map.get(&key).and_then(|cell| cell.get()),
+            map.get(&key).and_then(|entry| entry.cell.get()),
             Some(AgentCap::PerlExec)
         );
         if !pinned {
             return;
         }
-        let cell = Arc::new(OnceCell::new());
-        let _ = cell.set(AgentCap::ExecNoPerl); // fresh, exclusively held
-        map.insert(key, cell);
+        map.insert(key, CapEntry::resolved(AgentCap::ExecNoPerl));
         log::info!(
             "browser agent: perl on {host} is too old for the copy agent — \
              cached capability downgraded to ExecNoPerl (SFTP tiers, no re-probe)"
@@ -1408,6 +1891,144 @@ pub(crate) async fn agent_rename_with_timeout(
     match rc {
         Some(0) => Ok(()),
         other => Err(classify_rename_failure(other, &stderr, new_name)),
+    }
+}
+
+/// Parse the NUL-terminated `<avail>\0<total>\0` output of the `space` verb.
+#[allow(dead_code)]
+pub(crate) fn parse_space_reply(out: &[u8]) -> Result<AgentSpace, BrowserError> {
+    let mut parts = out.split(|&b| b == 0);
+    let avail_raw = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BrowserError::other("remote free-space reply was empty"))?;
+    let total_raw = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BrowserError::other("remote free-space reply missed total bytes"))?;
+    let available_bytes = std::str::from_utf8(avail_raw)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .ok_or_else(|| {
+            BrowserError::other("remote free-space reply had invalid available bytes")
+        })?;
+    let total_bytes = std::str::from_utf8(total_raw)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .ok_or_else(|| BrowserError::other("remote free-space reply had invalid total bytes"))?;
+    Ok(AgentSpace {
+        available_bytes,
+        total_bytes,
+    })
+}
+
+/// v2: query available and total bytes on the filesystem containing `dir`
+/// through `agent.pl`'s `space` verb.
+#[allow(dead_code)]
+pub async fn agent_space_info(
+    t: &dyn SftpTransport,
+    dir: &str,
+) -> Result<AgentSpace, BrowserError> {
+    agent_space_info_with_timeout(t, dir, PROBE_WAIT).await
+}
+
+/// v2: query available bytes on the filesystem containing `dir` through
+/// `agent.pl`'s `space` verb (pre-flight helper for Wave 2 `p2-engine`).
+#[allow(dead_code)]
+pub async fn agent_free_space(t: &dyn SftpTransport, dir: &str) -> Result<u64, BrowserError> {
+    Ok(agent_space_info(t, dir).await?.available_bytes)
+}
+
+#[allow(dead_code)]
+pub(crate) async fn agent_space_info_with_timeout(
+    t: &dyn SftpTransport,
+    dir: &str,
+    overall_wait: Duration,
+) -> Result<AgentSpace, BrowserError> {
+    if !dir.starts_with('/') {
+        return Err(BrowserError::other(format!(
+            "the remote free-space helper needs an absolute directory path (got {dir:?})"
+        )));
+    }
+    let payload = agent_stdin_prefix("space", &[dir])?;
+    let deadline = tokio::time::Instant::now() + overall_wait;
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+
+    let mut ch = match tokio::time::timeout(remaining(), t.open_exec(AGENT_CMD)).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(BrowserError::new(
+                ErrorKind::Unreachable,
+                "timed out starting the remote free-space helper",
+            ));
+        }
+    };
+    let write_res = tokio::time::timeout(remaining(), ch.write_all(&payload)).await;
+    match write_res {
+        Ok(Ok(())) => {
+            if let Ok(Err(e)) = tokio::time::timeout(remaining(), ch.close_stdin()).await {
+                if !is_broken_pipe(&e) {
+                    let rc = ch.wait_exit(CLEANUP_WAIT).await;
+                    let stderr = ch.stderr_tail();
+                    if rc.is_some_and(|c| c != 0) || !stderr.trim().is_empty() {
+                        return Err(classify_agent_failure(rc, &stderr));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(Err(orig)) => {
+            let _ = tokio::time::timeout(CLEANUP_WAIT, ch.close_stdin()).await;
+            let rc = ch.wait_exit(CLEANUP_WAIT).await;
+            let stderr = ch.stderr_tail();
+            if rc.is_some_and(|c| c != 0) || !stderr.trim().is_empty() {
+                return Err(classify_agent_failure(rc, &stderr));
+            }
+            return Err(orig);
+        }
+        Err(_) => {
+            let _ = tokio::time::timeout(CLEANUP_WAIT, ch.close_stdin()).await;
+            let _ = ch.wait_exit(CLEANUP_WAIT).await;
+            return Err(BrowserError::new(
+                ErrorKind::Unreachable,
+                "timed out writing to the remote free-space helper",
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        let rem = remaining();
+        if rem.is_zero() {
+            return Err(BrowserError::new(
+                ErrorKind::Unreachable,
+                "timed out reading remote free-space reply",
+            ));
+        }
+        match tokio::time::timeout(rem, ch.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                if out.len() + n > 256 {
+                    return Err(BrowserError::other(
+                        "remote free-space reply exceeded protocol cap",
+                    ));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(BrowserError::new(
+                    ErrorKind::Unreachable,
+                    "timed out reading remote free-space reply",
+                ));
+            }
+        }
+    }
+    let rc = ch.wait_exit(remaining().max(Duration::from_secs(1))).await;
+    let stderr = ch.stderr_tail();
+    match rc {
+        Some(0) => parse_space_reply(&out),
+        other => Err(classify_agent_failure(other, &stderr)),
     }
 }
 
@@ -2108,10 +2729,10 @@ mod tests {
         let hash = Sha256::digest(plugin_form.as_bytes());
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            hex, "2303a537c637e0ab00a3b7e77809d88f5c8cbedb014b57779f3e1e5fd70fa40c",
+            hex, "ce4daf1f8cdf91701d6a98c015b2f8a90ae34da9a8f2d5f05600c9579e26555d",
             "the vendored body must match the pinned patched AGENT_PL"
         );
-        assert_eq!(plugin_form.len(), 20821);
+        assert_eq!(plugin_form.len(), 36839);
         assert_eq!(
             body.lines().next().unwrap(),
             "use strict; use warnings;",
@@ -2534,6 +3155,298 @@ mod tests {
             err7.message.contains("0123456789abcdef"),
             "rc-7 cleanup must disclose retained stage: {err7:?}"
         );
+    }
+
+    // ---- Agent Protocol v2 unit tests ------------------------------------
+
+    #[tokio::test]
+    async fn v2_framing_and_reply_reader_parses_p_o_n_and_resumes_mid_record() {
+        let default_opts = AgentRecvOptions::default();
+        assert_eq!(recv_mode_field(false, &default_opts).unwrap(), "keep");
+        assert_eq!(recv_mode_field(true, &default_opts).unwrap(), "replace");
+
+        let v2_opts = AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some("tx-resumable-0001".into()),
+            stream_acks: true,
+        };
+        assert_eq!(
+            recv_mode_field(true, &v2_opts).unwrap(),
+            "replace:v2,ack,resumable=tx-resumable-0001"
+        );
+        assert!(validate_txid("short").is_err());
+        assert!(validate_txid("bad/txid-1234").is_err());
+        assert!(validate_sha256_hex("not-hex").is_err());
+
+        let zero_sha = "0".repeat(64);
+        assert_eq!(
+            m_record("v2,resumable").unwrap(),
+            b"Mv2,resumable\0".to_vec()
+        );
+        assert_eq!(
+            r_record("sub/a.bin", 0o1644, 42, 1024, 512, &zero_sha).unwrap(),
+            [
+                b"Rsub/a.bin\x00420\x0042\x001024\x00512\0".as_slice(),
+                zero_sha.as_bytes(),
+                b"\0".as_slice(),
+            ]
+            .concat()
+        );
+        assert_eq!(
+            h_record(&zero_sha.to_uppercase()).unwrap(),
+            [b"H".as_slice(), zero_sha.as_bytes(), b"\0".as_slice()].concat()
+        );
+
+        let mut ch = CannedChannel {
+            data: b"P4096\0Oa.txt\0Nb.txt\0sha256 mismatch\0Cc.txt\0Ed.txt\0Z"
+                .iter()
+                .copied()
+                .collect(),
+        };
+        let mut r = ReplyReader::new();
+        assert_eq!(
+            r.next(&mut ch).await.unwrap(),
+            Some(AgentReply::Progress(4096))
+        );
+        assert_eq!(
+            r.next(&mut ch).await.unwrap(),
+            Some(AgentReply::FileOk("a.txt".into()))
+        );
+        assert_eq!(
+            r.next(&mut ch).await.unwrap(),
+            Some(AgentReply::FileNack(
+                "b.txt".into(),
+                "sha256 mismatch".into()
+            ))
+        );
+        assert_eq!(
+            r.next(&mut ch).await.unwrap(),
+            Some(AgentReply::Conflict("c.txt".into()))
+        );
+        assert_eq!(
+            r.next(&mut ch).await.unwrap(),
+            Some(AgentReply::Error("d.txt".into()))
+        );
+        assert_eq!(r.next(&mut ch).await.unwrap(), Some(AgentReply::Done));
+
+        // Invalid progress integer must be refused.
+        let mut bad_p = CannedChannel {
+            data: b"Pnotanumber\0".iter().copied().collect(),
+        };
+        assert!(ReplyReader::new().next(&mut bad_p).await.is_err());
+
+        // Space parser checks.
+        let sp = parse_space_reply(b"123456\0987654\0").unwrap();
+        assert_eq!(
+            sp,
+            AgentSpace {
+                available_bytes: 123_456,
+                total_bytes: 987_654,
+            }
+        );
+        assert!(parse_space_reply(b"").is_err());
+        assert!(parse_space_reply(b"123\0").is_err());
+        assert!(parse_space_reply(b"abc\x00123\0").is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_cap_cache_negative_ttl_expires_sftponly_only() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FlakyProbeChannel {
+            stdout: Vec<u8>,
+            pos: usize,
+            rc: Option<u32>,
+        }
+        #[async_trait]
+        impl ExecChannel for FlakyProbeChannel {
+            async fn write_all(&mut self, _: &[u8]) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+                let n = buf.len().min(self.stdout.len() - self.pos);
+                buf[..n].copy_from_slice(&self.stdout[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+            async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+                self.rc
+            }
+            fn stderr_tail(&self) -> String {
+                String::new()
+            }
+        }
+
+        let healthy = Arc::new(AtomicBool::new(false));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let h_flag = Arc::clone(&healthy);
+        let p_cnt = Arc::clone(&probes);
+        let t = MockExecTransport {
+            exts: Default::default(),
+            make: move || {
+                p_cnt.fetch_add(1, Ordering::SeqCst);
+                if h_flag.load(Ordering::SeqCst) {
+                    Box::new(FlakyProbeChannel {
+                        stdout: format!("{PROBE_OK_TOKEN}\n").into_bytes(),
+                        pos: 0,
+                        rc: Some(0),
+                    }) as Box<dyn ExecChannel>
+                } else {
+                    Box::new(FlakyProbeChannel {
+                        stdout: Vec::new(),
+                        pos: 0,
+                        rc: None,
+                    }) as Box<dyn ExecChannel>
+                }
+            },
+        };
+
+        let cache = AgentCapCache::with_negative_ttl(Duration::from_millis(35));
+        assert_eq!(
+            cache.get_or_probe("h1", "alice", &t).await,
+            AgentCap::SftpOnly
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        // Cached immediately within TTL.
+        assert_eq!(cache.get("h1", "alice"), Some(AgentCap::SftpOnly));
+        assert_eq!(
+            cache.get_or_probe("h1", "alice", &t).await,
+            AgentCap::SftpOnly
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Positive and ExecNoPerl entries must NOT expire after negative_ttl.
+        cache.put("h2", "alice", AgentCap::PerlExec);
+        cache.put("h3", "alice", AgentCap::ExecNoPerl);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            cache.get("h1", "alice"),
+            None,
+            "SftpOnly must expire after negative TTL"
+        );
+        assert_eq!(cache.get("h2", "alice"), Some(AgentCap::PerlExec));
+        assert_eq!(cache.get("h3", "alice"), Some(AgentCap::ExecNoPerl));
+
+        // Now the remote recovers: get_or_probe re-probes and promotes to PerlExec.
+        healthy.store(true, Ordering::SeqCst);
+        assert_eq!(
+            cache.get_or_probe("h1", "alice", &t).await,
+            AgentCap::PerlExec
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.get("h1", "alice"), Some(AgentCap::PerlExec));
+    }
+
+    #[tokio::test]
+    async fn v2_placement_heartbeats_reset_io_wait_while_silent_hang_still_fails() {
+        struct HeartbeatChannel {
+            steps: std::collections::VecDeque<(Duration, Vec<u8>)>,
+            cur: Vec<u8>,
+            pos: usize,
+        }
+        #[async_trait]
+        impl ExecChannel for HeartbeatChannel {
+            async fn write_all(&mut self, _: &[u8]) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+                while self.pos >= self.cur.len() {
+                    let Some((delay, chunk)) = self.steps.pop_front() else {
+                        return Ok(0);
+                    };
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    self.cur = chunk;
+                    self.pos = 0;
+                }
+                let n = buf.len().min(self.cur.len() - self.pos);
+                buf[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+            async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+                Ok(())
+            }
+            async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+                Some(0)
+            }
+            fn stderr_tail(&self) -> String {
+                String::new()
+            }
+        }
+
+        // 1. Total placement time = 5 * 40ms = 200ms > io_wait (90ms), < place_wait (600ms).
+        // Each P/O frame resets io_wait so placement succeeds cleanly!
+        let hb_ch = Box::new(HeartbeatChannel {
+            steps: vec![
+                (Duration::from_millis(40), b"P1024\0".to_vec()),
+                (Duration::from_millis(40), b"Ofile1.bin\0".to_vec()),
+                (Duration::from_millis(40), b"P2048\0".to_vec()),
+                (Duration::from_millis(40), b"Ofile2.bin\0".to_vec()),
+                (Duration::from_millis(40), b"Z".to_vec()),
+            ]
+            .into(),
+            cur: Vec::new(),
+            pos: 0,
+        });
+        let mut sink = AgentSink {
+            ch: hb_ch,
+            stage_name: stage_dir_name("0123456789abcdef"),
+            opts: AgentRecvOptions {
+                v2: true,
+                resumable_txid: None,
+                stream_acks: false,
+            },
+            placed: false,
+            placement_started: false,
+            stdin_closed: false,
+            cancel: CancellationToken::new(),
+            io_wait: Duration::from_millis(90),
+            place_wait: Duration::from_millis(600),
+            last_progress_bytes: 0,
+            acked_files: Vec::new(),
+            nacked_files: Vec::new(),
+        };
+        let (conflicts, errors) = sink
+            .place(&["file1.bin".into(), "file2.bin".into()], false)
+            .await
+            .expect("periodic heartbeats must keep placement alive past io_wait");
+        assert!(conflicts.is_empty());
+        assert!(errors.is_empty());
+        assert_eq!(sink.last_progress_bytes(), 2048);
+        assert_eq!(sink.acked_files(), &["file1.bin", "file2.bin"]);
+
+        // 2. Truly silent/hung placement STILL fails at io_wait (90ms).
+        let hang_ch = Box::new(HeartbeatChannel {
+            steps: vec![(Duration::from_millis(250), b"Z".to_vec())].into(),
+            cur: Vec::new(),
+            pos: 0,
+        });
+        let mut hung_sink = AgentSink {
+            ch: hang_ch,
+            stage_name: stage_dir_name("0123456789abcdef"),
+            opts: AgentRecvOptions::default(),
+            placed: false,
+            placement_started: false,
+            stdin_closed: false,
+            cancel: CancellationToken::new(),
+            io_wait: Duration::from_millis(80),
+            place_wait: Duration::from_millis(600),
+            last_progress_bytes: 0,
+            acked_files: Vec::new(),
+            nacked_files: Vec::new(),
+        };
+        let err = hung_sink
+            .place(&["stuck.bin".into()], false)
+            .await
+            .expect_err("silent placement past io_wait must still time out");
+        assert_eq!(err.kind, ErrorKind::Unreachable);
+        assert_eq!(err.destination_changed, Some(true));
     }
 }
 
@@ -3715,12 +4628,16 @@ mod loopback_tests {
             let mut sink = AgentSink {
                 ch,
                 stage_name: stage_dir_name("0123456789abcdef"),
+                opts: AgentRecvOptions::default(),
                 stdin_closed: false,
                 placement_started: false,
                 placed: false,
                 io_wait: Duration::from_secs(5),
                 place_wait: Duration::from_secs(5),
                 cancel: cancel.clone(),
+                last_progress_bytes: 0,
+                acked_files: Vec::new(),
+                nacked_files: Vec::new(),
             };
             let err = sink
                 .place_selective(&["item0".into(), "item1".into()], false, None, &cancel)
@@ -4331,5 +5248,420 @@ my $cmd = field();"#,
         assert!(trimmed.contains("EOPNOTSUPP=1"), "{trimmed}");
         assert!(trimmed.contains("ENOTSUP=1"), "{trimmed}");
         assert!(trimmed.contains("EEXIST=0"), "{trimmed}");
+    }
+
+    // ---- Agent Protocol v2 loopback integration tests (real Perl) ---------
+
+    fn sha256_hex(data: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(data))
+    }
+
+    #[tokio::test]
+    async fn v2_loopback_resumable_stage_reuses_resumes_at_offset_and_cleans_on_explicit_x() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dst = temp_root("v2-resumable");
+        let tag = new_stage_tag();
+        let stage_path = dst.join(stage_dir_name(&tag));
+        let txid = "tx-v2-resumable-0001";
+        let t = LoopTransport::new();
+
+        let done_data = b"already finished file content\n";
+        let mut big_data = vec![0u8; 64 * 1024];
+        for (i, b) in big_data.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        let split = 32 * 1024;
+
+        // 1. Initial resumable run: finish `done.txt` with verified H, stream
+        //    only the first 32 KiB of `sub/big.bin`, then simulate transient
+        //    disconnect (EOF without `X`).
+        let opts = AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some(txid.to_string()),
+            stream_acks: true,
+        };
+        let mut sink1 = AgentSink::open_v2(
+            &t,
+            dst.to_str().unwrap(),
+            &tag,
+            false,
+            opts.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("open_v2 resumable");
+        sink1
+            .file_begin(
+                "done.txt",
+                &FileMeta {
+                    size: done_data.len() as u64,
+                    mode: 0o644,
+                    mtime: 1_700_000_001,
+                },
+            )
+            .await
+            .unwrap();
+        sink1.file_chunk(done_data).await.unwrap();
+        sink1.file_end(0o644, 1_700_000_001).await.unwrap();
+        sink1
+            .file_verify_sha256(&sha256_hex(done_data))
+            .await
+            .unwrap();
+        assert_eq!(sink1.acked_files(), &["done.txt"]);
+
+        sink1.dir_begin("sub", 0o755, 1_700_000_002).await.unwrap();
+        sink1
+            .file_begin(
+                "sub/big.bin",
+                &FileMeta {
+                    size: big_data.len() as u64,
+                    mode: 0o644,
+                    mtime: 1_700_000_003,
+                },
+            )
+            .await
+            .unwrap();
+        sink1.file_chunk(&big_data[..split]).await.unwrap();
+        // Transient disconnect (NO `X` cancel byte): stage must survive!
+        sink1.disconnect_preserve_stage().await.unwrap();
+
+        assert!(
+            stage_path.is_dir(),
+            "resumable stage must survive unexpected EOF"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stage_path.join(".tailfiles-txid"))
+                .unwrap()
+                .trim(),
+            txid
+        );
+        assert_eq!(
+            std::fs::read(stage_path.join("done.txt")).unwrap(),
+            done_data
+        );
+        assert_eq!(
+            std::fs::read(stage_path.join("sub/big.bin")).unwrap(),
+            &big_data[..split]
+        );
+        assert!(!dst.join("done.txt").exists(), "not placed yet");
+
+        // 2. Security: reopening with wrong txid must fail closed WITHOUT deleting stage!
+        let bad_opts = AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some("tx-wrong-99999999".to_string()),
+            stream_acks: false,
+        };
+        let wrong_res = async {
+            let mut s = AgentSink::open_v2(
+                &t,
+                dst.to_str().unwrap(),
+                &tag,
+                false,
+                bad_opts,
+                CancellationToken::new(),
+            )
+            .await?;
+            s.place(&[], false).await.map(|_| ())
+        }
+        .await;
+        assert!(wrong_res.is_err(), "wrong txid must refuse reopen");
+        assert!(
+            stage_path.join("done.txt").exists(),
+            "refused reopen must NEVER delete existing stage"
+        );
+
+        // 3. Security: widened stage permissions (0755) must refuse reopen!
+        std::fs::set_permissions(&stage_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let perm_res = async {
+            let mut s = AgentSink::open_v2(
+                &t,
+                dst.to_str().unwrap(),
+                &tag,
+                false,
+                opts.clone(),
+                CancellationToken::new(),
+            )
+            .await?;
+            s.place(&[], false).await.map(|_| ())
+        }
+        .await;
+        assert!(perm_res.is_err(), "0755 stage must refuse reopen");
+        std::fs::set_permissions(&stage_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 4. Resume with matching txid: verify [0..32KiB) prefix SHA-256 via `R`,
+        //    append remaining 32 KiB, verify full 64 KiB via `H`, and place!
+        let mut sink2 = AgentSink::open_v2(
+            &t,
+            dst.to_str().unwrap(),
+            &tag,
+            false,
+            opts.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reopen resumable stage");
+        sink2.dir_begin("sub", 0o755, 1_700_000_002).await.unwrap();
+        sink2
+            .file_resume_begin(
+                "sub/big.bin",
+                &FileMeta {
+                    size: big_data.len() as u64,
+                    mode: 0o644,
+                    mtime: 1_700_000_003,
+                },
+                split as u64,
+                &sha256_hex(&big_data[..split]),
+            )
+            .await
+            .unwrap();
+        sink2.file_chunk(&big_data[split..]).await.unwrap();
+        sink2.file_end(0o644, 1_700_000_003).await.unwrap();
+        sink2
+            .file_verify_sha256(&sha256_hex(&big_data))
+            .await
+            .unwrap();
+        sink2.dir_end().await.unwrap();
+        let (conflicts, errors) = sink2
+            .place(&["done.txt".into(), "sub".into()], false)
+            .await
+            .unwrap();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        assert!(errors.is_empty(), "{errors:?}");
+        sink2.remove().await.unwrap();
+
+        assert_eq!(std::fs::read(dst.join("done.txt")).unwrap(), done_data);
+        assert_eq!(std::fs::read(dst.join("sub/big.bin")).unwrap(), big_data);
+        assert!(
+            !dst.join(".tailfiles-txid").exists(),
+            ".tailfiles-txid marker must never leak into destination"
+        );
+        assert!(
+            stage_leftovers(&dst).is_empty(),
+            "stage must be removed after placement"
+        );
+
+        // 5. Explicit `X` cancel on a resumable stage MUST delete the stage cleanly.
+        let tag2 = new_stage_tag();
+        let stage2 = dst.join(stage_dir_name(&tag2));
+        let mut sink3 = AgentSink::open_v2(
+            &t,
+            dst.to_str().unwrap(),
+            &tag2,
+            false,
+            AgentRecvOptions {
+                v2: true,
+                resumable_txid: Some("tx-v2-cancel-0002".into()),
+                stream_acks: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        sink3
+            .file_begin(
+                "ephemeral.txt",
+                &FileMeta {
+                    size: 5,
+                    mode: 0o644,
+                    mtime: 1_700_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        sink3.file_chunk(b"hello").await.unwrap();
+        sink3.file_end(0o644, 1_700_000_000).await.unwrap();
+        sink3.cancel_explicit().await.unwrap();
+        assert!(
+            !stage2.exists(),
+            "explicit X cancel must delete resumable stage"
+        );
+        assert!(!dst.join("ephemeral.txt").exists());
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn v2_loopback_resume_prefix_mismatch_fails_closed_with_rc12() {
+        let dst = temp_root("v2-prefix-mismatch");
+        let tag = new_stage_tag();
+        let stage_path = dst.join(stage_dir_name(&tag));
+        let txid = "tx-v2-prefix-0001";
+        let t = LoopTransport::new();
+        let opts = AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some(txid.to_string()),
+            stream_acks: true,
+        };
+
+        // Stage 16 bytes, then disconnect preserving stage.
+        let mut s1 = AgentSink::open_v2(
+            &t,
+            dst.to_str().unwrap(),
+            &tag,
+            false,
+            opts.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        s1.file_begin(
+            "part.bin",
+            &FileMeta {
+                size: 32,
+                mode: 0o644,
+                mtime: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        s1.file_chunk(b"0123456789abcdef").await.unwrap();
+        s1.disconnect_preserve_stage().await.unwrap();
+        assert_eq!(
+            std::fs::read(stage_path.join("part.bin")).unwrap(),
+            b"0123456789abcdef"
+        );
+
+        // Resume at offset 16 with WRONG prefix SHA-256 -> fails with rc 12!
+        let wrong_prefix = sha256_hex(b"WRONG_PREFIX_16!");
+        let mut s2 = AgentSink::open_v2(
+            &t,
+            dst.to_str().unwrap(),
+            &tag,
+            false,
+            opts,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let res = async {
+            s2.file_resume_begin(
+                "part.bin",
+                &FileMeta {
+                    size: 32,
+                    mode: 0o644,
+                    mtime: 1_700_000_000,
+                },
+                16,
+                &wrong_prefix,
+            )
+            .await?;
+            s2.file_chunk(b"ghijklmnopqrstuv").await?;
+            s2.file_end(0o644, 1_700_000_000).await?;
+            s2.file_verify_sha256(&sha256_hex(b"0123456789abcdefghijklmnopqrstuv"))
+                .await
+        }
+        .await;
+        let err = res.expect_err("prefix SHA-256 mismatch must fail closed");
+        assert!(
+            is_resume_mismatch(&err),
+            "expected typed rc 12 resume mismatch, got: {err:?}"
+        );
+        // Existing staged prefix must not have been overwritten or placed.
+        assert_eq!(
+            std::fs::read(stage_path.join("part.bin")).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(!dst.join("part.bin").exists());
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn v2_loopback_sha256_corruption_rejected_with_rc11_before_placement() {
+        let dst = temp_root("v2-sha-corrupt");
+        let tag = new_stage_tag();
+        let stage_path = dst.join(stage_dir_name(&tag));
+        let t = LoopTransport::new();
+        let opts = AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some("tx-v2-corrupt-001".to_string()),
+            stream_acks: true,
+        };
+
+        let mut sink = AgentSink::open_v2(
+            &t,
+            dst.to_str().unwrap(),
+            &tag,
+            false,
+            opts,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        sink.file_begin(
+            "good.txt",
+            &FileMeta {
+                size: 4,
+                mode: 0o644,
+                mtime: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        sink.file_chunk(b"good").await.unwrap();
+        sink.file_end(0o644, 1_700_000_000).await.unwrap();
+        sink.file_verify_sha256(&sha256_hex(b"good")).await.unwrap();
+
+        sink.file_begin(
+            "corrupt.txt",
+            &FileMeta {
+                size: 7,
+                mode: 0o644,
+                mtime: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        sink.file_chunk(b"corrupt").await.unwrap();
+        sink.file_end(0o644, 1_700_000_000).await.unwrap();
+        let err = sink
+            .file_verify_sha256(&sha256_hex(b"different-bytes"))
+            .await
+            .expect_err("corrupt SHA-256 must be rejected before placement");
+        assert!(
+            is_checksum_mismatch(&err),
+            "expected typed rc 11 checksum mismatch, got: {err:?}"
+        );
+        assert!(
+            sink.nacked_files()
+                .iter()
+                .any(|(r, m)| r == "corrupt.txt" && m.contains("sha256")),
+            "expected N NACK frame for corrupt.txt: {:?}",
+            sink.nacked_files()
+        );
+        assert!(
+            !stage_path.join("corrupt.txt").exists(),
+            "corrupt staged file must be unlinked immediately"
+        );
+        assert!(
+            stage_path.join("good.txt").exists(),
+            "earlier verified file survives in resumable stage"
+        );
+        assert!(!dst.join("corrupt.txt").exists());
+        assert!(!dst.join("good.txt").exists());
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn v2_loopback_agent_free_space_queries_filesystem_bytes() {
+        let dir = temp_root("v2-space");
+        let t = LoopTransport::new();
+        let info = agent_space_info(&t, dir.to_str().unwrap())
+            .await
+            .expect("agent_space_info on temp dir");
+        assert!(info.available_bytes > 0, "{info:?}");
+        assert!(info.total_bytes >= info.available_bytes, "{info:?}");
+        let free = agent_free_space(&t, dir.to_str().unwrap())
+            .await
+            .expect("agent_free_space on temp dir");
+        assert!(free > 0);
+        // Relative path refused client-side; nonexistent dir refused remote-side.
+        assert!(agent_free_space(&t, "relative/path").await.is_err());
+        assert!(
+            agent_free_space(&t, &format!("{}/nonexistent-dir", dir.display()))
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

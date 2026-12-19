@@ -338,8 +338,8 @@ const UPSTREAM_SOURCE_HASH: &str = "cfa1c1af6b161718";
 const UPSTREAM_AGENT_SHA256: &str =
     "cfa1c1af6b1617180b3297d5e0f69b8c6dc322ce85807aba1ab47099fdaa5133";
 /// Pin of the ACTIVE successor bytes (owner-approved busy-file replacement
-/// divergence; see agents/THIRD_PARTY.md for the reviewed delta).
-const AGENT_CS_SHA256: &str = "587e0d4d074356435d56b5bff22e2b2eb3ed3688b96e531c281e0722a0d13a2f";
+/// divergence + Agent Protocol v2; see agents/THIRD_PARTY.md for the reviewed delta).
+const AGENT_CS_SHA256: &str = "ae0900083ce3e3fa0295240a5163ad52d5b62f46fe2b169ef5761adff95c3acf";
 
 #[test]
 fn vendored_csharp_upstream_reference_is_immutable() {
@@ -1738,6 +1738,334 @@ async fn audit_bug62_win_agent_sink_clamps_pre_1970_and_far_future_mtimes() {
     assert!(wire.windows(expected_d.len()).any(|s| s == expected_d));
     assert!(wire.windows(expected_f1.len()).any(|s| s == expected_f1));
     assert!(wire.windows(expected_f2.len()).any(|s| s == expected_f2));
+}
+
+#[tokio::test]
+async fn v2_win_agent_sink_resumable_r_h_inline_acks_and_explicit_cancel_wire() {
+    let prefix_sha = "a".repeat(64);
+    let full_sha = "b".repeat(64);
+
+    // 1. Resumable v2 mode with inline ACKs (`O`), offset resume (`R`), and SHA-256 (`H`).
+    let reply = b"Oresumed.bin\0P4096\0Oresumed.bin\0Z".to_vec();
+    struct InlineAckChannel {
+        wire: Arc<Mutex<Wire>>,
+        out: Vec<u8>,
+        pos: usize,
+        rc: Option<u32>,
+    }
+    #[async_trait]
+    impl ExecChannel for InlineAckChannel {
+        async fn write_all(&mut self, d: &[u8]) -> Result<(), BrowserError> {
+            self.wire.lock().unwrap().input.extend_from_slice(d);
+            Ok(())
+        }
+        async fn read(&mut self, b: &mut [u8]) -> Result<usize, BrowserError> {
+            let n = b.len().min(self.out.len() - self.pos);
+            b[..n].copy_from_slice(&self.out[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+        async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+            self.wire.lock().unwrap().closed = true;
+            Ok(())
+        }
+        async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+            self.rc
+        }
+        fn stderr_tail(&self) -> String {
+            String::new()
+        }
+    }
+
+    let wire = Arc::new(Mutex::new(Wire::default()));
+    let ch = Box::new(InlineAckChannel {
+        wire: wire.clone(),
+        out: reply,
+        pos: 0,
+        rc: Some(0),
+    });
+    let opts = AgentRecvOptions {
+        v2: true,
+        resumable_txid: Some("tx-win-v2-0001".to_string()),
+        stream_acks: true,
+    };
+    let mut sink = WinAgentSink::start_v2_with_timeouts(
+        ch,
+        proven(),
+        "C:/data",
+        "0123456789abcdef",
+        true,
+        opts,
+        CancellationToken::new(),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    sink.file_resume_begin(
+        "resumed.bin",
+        &FileMeta {
+            size: 10,
+            mode: 0o644,
+            mtime: 123,
+        },
+        6,
+        &prefix_sha,
+    )
+    .await
+    .unwrap();
+    // In resumable mode, destination is NOT yet mutated before `Z`.
+    assert!(!sink.may_have_changed_destination());
+    sink.file_chunk(b"tail").await.unwrap();
+    sink.file_end(0o644, 123).await.unwrap();
+    sink.file_verify_sha256(&full_sha).await.unwrap();
+    assert_eq!(sink.acked_files(), &["resumed.bin"]);
+    let (conflicts, errors) = sink.place(&["resumed.bin".into()], true).await.unwrap();
+    assert!(conflicts.is_empty());
+    assert!(errors.is_empty());
+    assert_eq!(sink.last_progress_bytes(), 4096);
+    sink.remove().await.unwrap();
+
+    let sent = wire.lock().unwrap().input.clone();
+    let expected_prefix = fields(
+        "recv",
+        &[
+            "C:/data",
+            ".tailfiles-incoming-0123456789abcdef",
+            "replace:v2,ack,resumable=tx-win-v2-0001",
+        ],
+    )
+    .unwrap();
+    assert!(sent.starts_with(&expected_prefix));
+    let expected_r = agent::r_record("resumed.bin", 0o644, 123, 6, 4, &prefix_sha).unwrap();
+    let expected_h = agent::h_record(&full_sha).unwrap();
+    assert!(sent.windows(expected_r.len()).any(|w| w == expected_r));
+    assert!(sent.windows(expected_h.len()).any(|w| w == expected_h));
+
+    // 2. Inline NACK on `H` checksum mismatch surfaces typed rc 11.
+    let wire_bad = Arc::new(Mutex::new(Wire::default()));
+    let ch_bad = Box::new(InlineAckChannel {
+        wire: wire_bad,
+        out: b"Nbad.bin\0sha256 mismatch\0".to_vec(),
+        pos: 0,
+        rc: Some(agent::AGENT_RC_CHECKSUM_MISMATCH),
+    });
+    let mut bad_sink = WinAgentSink::start_v2_with_timeouts(
+        ch_bad,
+        proven(),
+        "C:/data",
+        "0123456789abcdef",
+        false,
+        AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some("tx-win-v2-0002".into()),
+            stream_acks: true,
+        },
+        CancellationToken::new(),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    bad_sink
+        .file_begin(
+            "bad.bin",
+            &FileMeta {
+                size: 3,
+                mode: 0o644,
+                mtime: 1,
+            },
+        )
+        .await
+        .unwrap();
+    bad_sink.file_chunk(b"xyz").await.unwrap();
+    bad_sink.file_end(0o644, 1).await.unwrap();
+    let err = bad_sink
+        .file_verify_sha256(&full_sha)
+        .await
+        .expect_err("NACK must reject corrupt checksum");
+    assert!(agent::is_checksum_mismatch(&err), "{err:?}");
+    assert_eq!(
+        bad_sink.nacked_files(),
+        &[("bad.bin".to_string(), "sha256 mismatch".to_string())]
+    );
+
+    // 3. `disconnect_preserve_stage` closes stdin WITHOUT `X`; `cancel_explicit` sends `X`.
+    let (ch_disc, w_disc) = MockChannel::boxed(b"", Some(2));
+    let mut s_disc = WinAgentSink::start_v2_with_timeouts(
+        ch_disc,
+        proven(),
+        "C:/data",
+        "0123456789abcdef",
+        false,
+        AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some("tx-win-v2-0003".into()),
+            stream_acks: false,
+        },
+        CancellationToken::new(),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    s_disc.disconnect_preserve_stage().await.unwrap();
+    assert!(w_disc.lock().unwrap().closed);
+    assert!(!w_disc.lock().unwrap().input.ends_with(b"X"));
+
+    let (ch_can, w_can) = MockChannel::boxed(b"", Some(3));
+    let mut s_can = WinAgentSink::start_v2_with_timeouts(
+        ch_can,
+        proven(),
+        "C:/data",
+        "0123456789abcdef",
+        false,
+        AgentRecvOptions {
+            v2: true,
+            resumable_txid: Some("tx-win-v2-0004".into()),
+            stream_acks: false,
+        },
+        CancellationToken::new(),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    s_can.cancel_explicit().await.unwrap();
+    assert!(w_can.lock().unwrap().closed);
+    assert!(w_can.lock().unwrap().input.ends_with(b"X"));
+}
+
+#[tokio::test]
+async fn v2_win_agent_placement_heartbeats_reset_io_wait_timeout() {
+    struct DelayedReplyChannel {
+        steps: std::collections::VecDeque<(Duration, Vec<u8>)>,
+        cur: Vec<u8>,
+        pos: usize,
+    }
+    #[async_trait]
+    impl ExecChannel for DelayedReplyChannel {
+        async fn write_all(&mut self, _: &[u8]) -> Result<(), BrowserError> {
+            Ok(())
+        }
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BrowserError> {
+            while self.pos >= self.cur.len() {
+                let Some((delay, chunk)) = self.steps.pop_front() else {
+                    return Ok(0);
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                self.cur = chunk;
+                self.pos = 0;
+            }
+            let n = buf.len().min(self.cur.len() - self.pos);
+            buf[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+        async fn close_stdin(&mut self) -> Result<(), BrowserError> {
+            Ok(())
+        }
+        async fn wait_exit(&mut self, _: Duration) -> Option<u32> {
+            Some(0)
+        }
+        fn stderr_tail(&self) -> String {
+            String::new()
+        }
+    }
+
+    let ch = Box::new(DelayedReplyChannel {
+        steps: vec![
+            (Duration::from_millis(40), b"P512\0".to_vec()),
+            (Duration::from_millis(40), b"Oa.txt\0".to_vec()),
+            (Duration::from_millis(40), b"P1024\0".to_vec()),
+            (Duration::from_millis(40), b"Z".to_vec()),
+        ]
+        .into(),
+        cur: Vec::new(),
+        pos: 0,
+    });
+    let mut sink = WinAgentSink::start_v2_with_timeouts(
+        ch,
+        proven(),
+        "C:/data",
+        "0123456789abcdef",
+        false,
+        AgentRecvOptions {
+            v2: true,
+            resumable_txid: None,
+            stream_acks: false,
+        },
+        CancellationToken::new(),
+        Duration::from_millis(90),
+        Duration::from_millis(600),
+    )
+    .await
+    .unwrap();
+    let (c, e) = sink.place(&["a.txt".into()], false).await.unwrap();
+    assert!(c.is_empty());
+    assert!(e.is_empty());
+    assert_eq!(sink.last_progress_bytes(), 1024);
+    assert_eq!(sink.acked_files(), &["a.txt"]);
+}
+
+#[tokio::test]
+async fn v2_win_agent_free_space_and_crisp_probe_bounds() {
+    assert!(CONNECT_WAIT <= Duration::from_secs(5));
+    assert!(PROBE_WAIT <= Duration::from_secs(5));
+
+    let t = TestTransport {
+        proof: b"53687091200\x00107374182400\0".to_vec(),
+        ..TestTransport::agent()
+    };
+    let info = win_agent_space_info(&t, "C:/Users/alice").await.unwrap();
+    assert_eq!(info.available_bytes, 53_687_091_200);
+    assert_eq!(info.total_bytes, 107_374_182_400);
+    assert_eq!(
+        win_agent_free_space(&t, "C:/Users/alice").await.unwrap(),
+        53_687_091_200
+    );
+    let sent = t.wires.lock().unwrap()[0].lock().unwrap().input.clone();
+    assert_eq!(sent, fields("space", &["C:/Users/alice"]).unwrap());
+
+    // Relative / invalid Windows paths refused before exec.
+    assert!(win_agent_free_space(&t, "/tmp/not-win").await.is_err());
+
+    // Quick attach probe validates exe path and known-answer reply `1`.
+    let t_probe = TestTransport {
+        proof: b"1".to_vec(),
+        ..TestTransport::default()
+    };
+    let exe = format!(r"C:\Users\alice\AppData\Local\TailFiles\agent-{SOURCE_HASH}.exe");
+    let attached = quick_attach_probe(&t_probe, &exe).await.unwrap();
+    assert!(attached.proven());
+    assert!(quick_attach_probe(&t_probe, r"C:\Bad\agent-wrong.exe")
+        .await
+        .is_err());
+}
+
+#[test]
+fn v2_csharp_source_is_strict_csharp5_and_contains_v2_handlers() {
+    assert!(!AGENT_CS.contains('\r'));
+    assert!(!AGENT_CS.contains("?."));
+    assert!(!AGENT_CS.contains("nameof("));
+    assert!(!AGENT_CS.contains("=>"));
+    assert!(!AGENT_CS.contains("out var "));
+    for marker in [
+        "CmdRecvResumable(",
+        "CmdSpace(",
+        "CheckResumableTxid(",
+        "IsOwnedByCurrentUser(",
+        "SHA256.Create()",
+        "GetDiskFreeSpaceExW(",
+        "new DriveInfo(",
+        "FlushFileBuffers(",
+        "SetFilePointerEx(",
+        "SetEndOfFile(",
+    ] {
+        assert!(AGENT_CS.contains(marker), "missing C# v2 marker: {marker}");
+    }
 }
 
 #[cfg(windows)]

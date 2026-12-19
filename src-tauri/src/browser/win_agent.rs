@@ -10,7 +10,10 @@ use base64::Engine as _;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use super::agent::{self, AgentReply, ExecChannel, ReplyReader, CLEANUP_WAIT, PLACE_WAIT};
+use super::agent::{
+    self, AgentRecvOptions, AgentReply, AgentSpace, ExecChannel, ReplyReader, CLEANUP_WAIT,
+    PLACE_MAX_WAIT, PLACE_WAIT,
+};
 use super::transfer::{stage_dir_name, CopySink, FileMeta};
 use super::transport::SftpTransport;
 use super::{BrowserError, ErrorKind, MAX_DEPTH, MAX_FIELD_BYTES, MAX_LISTING_ENTRIES};
@@ -19,7 +22,7 @@ pub const AGENT_CS: &str = include_str!("../../agents/agent.cs");
 /// Pin of the ACTIVE successor payload (reviewed vendor divergence; the
 /// upstream c95f1b7 bytes are preserved and pinned separately in
 /// agents/agent.upstream-c95f1b7.cs). See agents/THIRD_PARTY.md.
-pub const SOURCE_HASH: &str = "587e0d4d07435643";
+pub const SOURCE_HASH: &str = "ae0900083ce3e3fa";
 /// Maximum Unix timestamp (seconds) representable in signed Win32 FILETIME
 /// (`mtime * 10_000_000 + 116_444_736_000_000_000 <= i64::MAX`, also ≤ 15 digits
 /// for `agent.cs:Number()`). Audit Bug #62.
@@ -29,6 +32,11 @@ fn clamp_windows_mtime(mtime: i64) -> i64 {
     mtime.clamp(0, MAX_WINDOWS_MTIME)
 }
 const INSTALL_WAIT: Duration = Duration::from_secs(180);
+const PS_QUERY_WAIT: Duration = Duration::from_secs(15);
+/// Crisp attach / exec-open timeout for connecting to an installed Windows helper.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(5);
+/// Crisp known-answer probe timeout for verifying an installed Windows helper.
+pub const PROBE_WAIT: Duration = Duration::from_secs(5);
 const IO_WAIT: Duration = Duration::from_secs(30);
 const CACHE_TTL: Duration = Duration::from_secs(600);
 const CACHE_CAP: usize = 128;
@@ -266,7 +274,7 @@ fn compile_script(folder: &str, source_name: &str) -> String {
 async fn install_and_prove(t: &dyn SftpTransport) -> Result<WinAgent, BrowserError> {
     tokio::time::timeout(INSTALL_WAIT, async {
         let query = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$d = [Environment]::GetFolderPath('LocalApplicationData'); $d\nTest-Path -LiteralPath (Join-Path $d 'TailFiles\\agent-{SOURCE_HASH}.exe')\n");
-        let (out, rc, err) = capture(t, &win_ps(&query), b"", IO_WAIT, 4096).await?;
+        let (out, rc, err) = capture(t, &win_ps(&query), b"", PS_QUERY_WAIT, 4096).await?;
         if rc != Some(0) { return Err(classify_failure(rc, &err)); }
         let text = String::from_utf8(out).map_err(|_| BrowserError::other("invalid Windows app folder output"))?;
         let clean = text.replace('\r', "");
@@ -305,10 +313,30 @@ async fn install_and_prove(t: &dyn SftpTransport) -> Result<WinAgent, BrowserErr
         let agent = WinAgent::new(exe);
         let basename = format!("agent-{SOURCE_HASH}.exe");
         let payload = fields("exists", &[&folder, "1", &basename])?;
-        let (out, rc, err) = capture(t, &agent.command()?, &payload, IO_WAIT, 16).await?;
+        let (out, rc, err) = capture(t, &agent.command()?, &payload, PROBE_WAIT, 16).await?;
         if rc != Some(0) || out != b"1" { return Err(agent.failure(rc, &err)); }
         Ok(agent)
     }).await.map_err(|_| timeout_error())?
+}
+
+/// Crisp bounded attach probe (`PROBE_WAIT` = 5s) for an already-known Windows
+/// helper executable path (e.g. fast reconnect verification).
+#[allow(dead_code)]
+pub async fn quick_attach_probe(
+    t: &dyn SftpTransport,
+    exe: &str,
+) -> Result<WinAgent, BrowserError> {
+    validate_exe(exe)?;
+    let suffix = format!("\\agent-{SOURCE_HASH}.exe");
+    let folder = exe.strip_suffix(&suffix).ok_or_else(unavailable)?;
+    let agent = WinAgent::new(exe.to_string());
+    let basename = format!("agent-{SOURCE_HASH}.exe");
+    let payload = fields("exists", &[folder, "1", &basename])?;
+    let (out, rc, err) = capture(t, &agent.command()?, &payload, PROBE_WAIT, 16).await?;
+    if rc != Some(0) || out != b"1" {
+        return Err(agent.failure(rc, &err));
+    }
+    Ok(agent)
 }
 
 type CacheCell = Arc<OnceCell<Option<WinAgent>>>;
@@ -490,6 +518,25 @@ pub async fn delete(t: &dyn SftpTransport, paths: &[String]) -> Result<(), Brows
     args.extend(paths.iter().map(String::as_str));
     verb(t, "delete", &args, PLACE_WAIT).await.map(|_| ())
 }
+
+/// v2: query available and total bytes on the Windows volume containing `dir`
+/// through `agent.cs`'s `space` verb.
+#[allow(dead_code)]
+pub async fn win_agent_space_info(
+    t: &dyn SftpTransport,
+    dir: &str,
+) -> Result<AgentSpace, BrowserError> {
+    validate_absolute(dir)?;
+    let out = verb(t, "space", &[dir], PROBE_WAIT).await?;
+    agent::parse_space_reply(&out)
+}
+
+/// v2: query available bytes on the Windows volume containing `dir` through
+/// `agent.cs`'s `space` verb (pre-flight helper for Wave 2 `p2-engine`).
+#[allow(dead_code)]
+pub async fn win_agent_free_space(t: &dyn SftpTransport, dir: &str) -> Result<u64, BrowserError> {
+    Ok(win_agent_space_info(t, dir).await?.available_bytes)
+}
 pub async fn mkdir(t: &dyn SftpTransport, dir: &str, name: &str) -> Result<(), BrowserError> {
     check_name(name)?;
     let mtime = std::time::SystemTime::now()
@@ -520,13 +567,15 @@ pub async fn mkdir(t: &dyn SftpTransport, dir: &str, name: &str) -> Result<(), B
 pub struct WinAgentSink {
     ch: Box<dyn ExecChannel>,
     agent: WinAgent,
+    opts: AgentRecvOptions,
     placed: bool,
     /// Set once `wait_exit` has returned `Some(_)` so `remove()` does not
     /// re-wait unnecessarily without conflating early exit with `placed`.
     exited: bool,
-    /// Finding #8: `agent.cs` commits completed files/dirs incrementally
+    /// Finding #8: v1 `agent.cs` commits completed files/dirs incrementally
     /// during streaming, so once any `D` or `F` record is transmitted, the
     /// destination may have changed even if a later item fails or cancels.
+    /// In v2 resumable mode, placement only begins at `Z`.
     mutated: bool,
     /// Audit Bug #4: true while `write_all` is in flight so mid-frame
     /// cancellation closes stdin for EOF cleanup instead of injecting `'X'`
@@ -537,6 +586,11 @@ pub struct WinAgentSink {
     records: HashSet<String>,
     remaining: Option<u64>,
     cancel: CancellationToken,
+    io_wait: Duration,
+    place_wait: Duration,
+    last_progress_bytes: u64,
+    acked_files: Vec<String>,
+    nacked_files: Vec<(String, String)>,
 }
 impl WinAgentSink {
     pub async fn open(
@@ -554,6 +608,20 @@ impl WinAgentSink {
         replace: bool,
         cancel: CancellationToken,
     ) -> Result<Self, BrowserError> {
+        Self::open_v2(t, dir, tag, replace, AgentRecvOptions::default(), cancel).await
+    }
+    /// Opt-in Agent Protocol v2 constructor for `WinAgentSink` supporting
+    /// resumable staging, offset-resume `R`, end-to-end SHA-256 `H`,
+    /// heartbeats `P`, and per-file `O`/`N` ACKs/NACKs.
+    #[allow(dead_code)]
+    pub async fn open_v2(
+        t: &dyn SftpTransport,
+        dir: &str,
+        tag: &str,
+        replace: bool,
+        opts: AgentRecvOptions,
+        cancel: CancellationToken,
+    ) -> Result<Self, BrowserError> {
         let agent = require(t)?;
         validate_absolute(dir)?;
         let cmd = agent.command()?;
@@ -562,11 +630,22 @@ impl WinAgentSink {
             _ = cancel.cancelled() => {
                 return Err(BrowserError::other("Cancelled").with_destination_changed(false));
             }
-            res = tokio::time::timeout(IO_WAIT, t.open_exec(&cmd)) => {
+            res = tokio::time::timeout(CONNECT_WAIT, t.open_exec(&cmd)) => {
                 res.map_err(|_| timeout_error())??
             }
         };
-        Self::start_with_cancel(ch, agent, dir, tag, replace, cancel).await
+        Self::start_v2_with_timeouts(
+            ch,
+            agent,
+            dir,
+            tag,
+            replace,
+            opts,
+            cancel,
+            IO_WAIT,
+            PLACE_MAX_WAIT,
+        )
+        .await
     }
     #[cfg_attr(not(test), allow(dead_code))]
     async fn start(
@@ -578,6 +657,7 @@ impl WinAgentSink {
     ) -> Result<Self, BrowserError> {
         Self::start_with_cancel(ch, agent, dir, tag, replace, CancellationToken::new()).await
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn start_with_cancel(
         ch: Box<dyn ExecChannel>,
         agent: WinAgent,
@@ -585,6 +665,31 @@ impl WinAgentSink {
         tag: &str,
         replace: bool,
         cancel: CancellationToken,
+    ) -> Result<Self, BrowserError> {
+        Self::start_v2_with_timeouts(
+            ch,
+            agent,
+            dir,
+            tag,
+            replace,
+            AgentRecvOptions::default(),
+            cancel,
+            IO_WAIT,
+            PLACE_MAX_WAIT,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn start_v2_with_timeouts(
+        ch: Box<dyn ExecChannel>,
+        agent: WinAgent,
+        dir: &str,
+        tag: &str,
+        replace: bool,
+        opts: AgentRecvOptions,
+        cancel: CancellationToken,
+        io_wait: Duration,
+        place_wait: Duration,
     ) -> Result<Self, BrowserError> {
         validate_absolute(dir)?;
         if tag.len() != 16
@@ -594,9 +699,11 @@ impl WinAgentSink {
         {
             return Err(BrowserError::other("invalid Windows temp tag"));
         }
+        let mode = agent::recv_mode_field(replace, &opts)?;
         let mut sink = Self {
             ch,
             agent,
+            opts,
             placed: false,
             exited: false,
             mutated: false,
@@ -606,15 +713,13 @@ impl WinAgentSink {
             records: HashSet::new(),
             remaining: None,
             cancel,
+            io_wait,
+            place_wait,
+            last_progress_bytes: 0,
+            acked_files: Vec::new(),
+            nacked_files: Vec::new(),
         };
-        let input = fields(
-            "recv",
-            &[
-                dir,
-                &stage_dir_name(tag),
-                if replace { "replace" } else { "keep" },
-            ],
-        )?;
+        let input = fields("recv", &[dir, &stage_dir_name(tag), &mode])?;
         if let Err(mut e) = sink.write(&input).await {
             // Audit Bug #39: mirror transfer/mod.rs cleanup failure handling —
             // propagate destination_changed(true) and cleanup detail if remove()
@@ -628,6 +733,164 @@ impl WinAgentSink {
             return Err(e);
         }
         Ok(sink)
+    }
+
+    /// v2: send an `M` runtime option record on an open Windows `recv` stream.
+    #[allow(dead_code)]
+    pub async fn send_mode_option(&mut self, option: &str) -> Result<(), BrowserError> {
+        if self.remaining.is_some() {
+            return Err(BrowserError::other("unfinished Windows file payload"));
+        }
+        let rec = agent::m_record(option)?;
+        self.write(&rec).await
+    }
+
+    /// v2: begin resuming a staged Windows file at byte `offset` with expected
+    /// SHA-256 `prefix_sha256` over `[0..offset)`.
+    #[allow(dead_code)]
+    pub async fn file_resume_begin(
+        &mut self,
+        rel: &str,
+        meta: &FileMeta,
+        offset: u64,
+        prefix_sha256: &str,
+    ) -> Result<(), BrowserError> {
+        if self.cancel.is_cancelled() {
+            return Err(self.cancel_and_settle().await);
+        }
+        self.admit(rel)?;
+        if meta.size > 999_999_999_999_999 || offset > meta.size {
+            return Err(BrowserError::other(
+                "Windows resume bounds exceed protocol limits",
+            ));
+        }
+        let remaining = meta.size - offset;
+        let mtime = clamp_windows_mtime(meta.mtime);
+        let rec = agent::r_record(rel, meta.mode, mtime, offset, remaining, prefix_sha256)?;
+        if self.opts.resumable_txid.is_none() {
+            self.mutated = true;
+        }
+        self.remaining = Some(remaining);
+        self.write(&rec).await
+    }
+
+    /// v2: send trailing `H <sha256_hex>\0` checksum verification frame after
+    /// `file_end`. When `opts.stream_acks` is enabled, awaits the helper's
+    /// inline `O`/`N` ACK/NACK frame before returning.
+    #[allow(dead_code)]
+    pub async fn file_verify_sha256(&mut self, sha256_hex: &str) -> Result<(), BrowserError> {
+        if self.remaining.is_some() {
+            return Err(BrowserError::other("unfinished Windows file payload"));
+        }
+        let rec = agent::h_record(sha256_hex)?;
+        self.write(&rec).await?;
+        if self.opts.stream_acks {
+            let mut reader = ReplyReader::new();
+            let cancel = self.cancel.clone();
+            let io_wait = self.io_wait;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(self.cancel_and_settle().await);
+                    }
+                    r = tokio::time::timeout(io_wait, reader.next(self.ch.as_mut())) => {
+                        match r {
+                            Ok(inner) => inner?,
+                            Err(_) => return Err(timeout_error()),
+                        }
+                    }
+                };
+                match next {
+                    Some(AgentReply::Progress(b)) => {
+                        self.last_progress_bytes = b;
+                    }
+                    Some(AgentReply::FileOk(rel)) => {
+                        self.acked_files.push(rel);
+                        break;
+                    }
+                    Some(AgentReply::FileNack(rel, msg)) => {
+                        self.nacked_files.push((rel.clone(), msg.clone()));
+                        let _ = self.eof().await;
+                        let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
+                        if rc.is_some() {
+                            self.exited = true;
+                        }
+                        let stderr = self.ch.stderr_tail();
+                        let mut err = if rc.is_some_and(|c| c != 0) || !stderr.trim().is_empty() {
+                            self.agent.failure(rc, &stderr)
+                        } else {
+                            BrowserError::other(format!("{rel}: {msg}"))
+                                .with_agent_rc(agent::AGENT_RC_CHECKSUM_MISMATCH)
+                        };
+                        if err.agent_rc.is_none() {
+                            err = err.with_agent_rc(agent::AGENT_RC_CHECKSUM_MISMATCH);
+                        }
+                        return Err(err);
+                    }
+                    None => {
+                        let _ = self.eof().await;
+                        let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
+                        if rc.is_some() {
+                            self.exited = true;
+                        }
+                        return Err(self.agent.failure(rc, &self.ch.stderr_tail()));
+                    }
+                    Some(other) => {
+                        return Err(BrowserError::other(format!(
+                            "unexpected Windows helper reply while awaiting file ACK: {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// v2: explicitly cancel the transfer (sends `X` on a clean record boundary
+    /// + closes stdin + waits exit) so a resumable stage is cleanly deleted.
+    #[allow(dead_code)]
+    pub async fn cancel_explicit(&mut self) -> Result<(), BrowserError> {
+        if !self.stdin_closed && !self.mid_frame && self.remaining.is_none() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.ch.write_all(b"X")).await;
+        }
+        let eof = self.eof().await;
+        if !(self.placed || self.exited) {
+            let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
+            if rc.is_some() {
+                self.exited = true;
+            }
+        }
+        eof
+    }
+
+    /// v2: close stdin WITHOUT sending `X` and wait bounded for the helper to
+    /// flush open handles and exit while preserving a resumable stage.
+    #[allow(dead_code)]
+    pub async fn disconnect_preserve_stage(&mut self) -> Result<(), BrowserError> {
+        let eof = self.eof().await;
+        if !(self.placed || self.exited) {
+            let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
+            if rc.is_some() {
+                self.exited = true;
+            }
+        }
+        eof
+    }
+
+    #[allow(dead_code)]
+    pub fn last_progress_bytes(&self) -> u64 {
+        self.last_progress_bytes
+    }
+
+    #[allow(dead_code)]
+    pub fn acked_files(&self) -> &[String] {
+        &self.acked_files
+    }
+
+    #[allow(dead_code)]
+    pub fn nacked_files(&self) -> &[(String, String)] {
+        &self.nacked_files
     }
     /// Holistic Finding #6 (Option A) & Audit Bug #4: cancel cooperatively on
     /// a clean record boundary (`!mid_frame && remaining.is_none()`) by sending
@@ -675,11 +938,12 @@ impl WinAgentSink {
             return Err(self.cancel_and_settle().await);
         }
         let cancel = self.cancel.clone();
+        let io_wait = self.io_wait;
         self.mid_frame = true;
         let res = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
-            r = tokio::time::timeout(IO_WAIT, self.ch.write_all(bytes)) => {
+            r = tokio::time::timeout(io_wait, self.ch.write_all(bytes)) => {
                 Some(r)
             }
         };
@@ -764,7 +1028,9 @@ impl CopySink for WinAgentSink {
         self.admit(rel)?;
         let mtime = clamp_windows_mtime(mtime);
         let rec = agent::d_record(rel, mode & 0o777, mtime)?;
-        self.mutated = true;
+        if self.opts.resumable_txid.is_none() {
+            self.mutated = true;
+        }
         self.write(&rec).await
     }
     async fn dir_end(&mut self) -> Result<(), BrowserError> {
@@ -782,7 +1048,9 @@ impl CopySink for WinAgentSink {
         }
         let mtime = clamp_windows_mtime(meta.mtime);
         let rec = agent::f_record(rel, meta.mode, mtime, meta.size)?;
-        self.mutated = true;
+        if self.opts.resumable_txid.is_none() {
+            self.mutated = true;
+        }
         // Audit Bug #4: set `remaining` BEFORE transmitting the `F` header so
         // mid-write cancellation never injects `'X'` as a 1-byte file payload.
         self.remaining = Some(meta.size);
@@ -835,7 +1103,9 @@ impl CopySink for WinAgentSink {
             return Err(self.cancel_and_settle().await);
         }
         let sink_cancel = self.cancel.clone();
-        let deadline = tokio::time::Instant::now() + PLACE_WAIT;
+        let io_wait = self.io_wait;
+        let deadline = tokio::time::Instant::now() + self.place_wait;
+        self.mutated = true;
         self.write(b"Z").await?;
         self.eof().await?;
         let mut reader = ReplyReader::new();
@@ -848,12 +1118,12 @@ impl CopySink for WinAgentSink {
                 if now >= deadline {
                     return Err(timeout_error().with_destination_changed(true));
                 }
-                let rem = deadline - now;
+                let step_wait = std::cmp::min(io_wait, deadline - now);
                 let step = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
                     _ = sink_cancel.cancelled() => None,
-                    r = tokio::time::timeout(rem, reader.next(self.ch.as_mut())) => {
+                    r = tokio::time::timeout(step_wait, reader.next(self.ch.as_mut())) => {
                         match r {
                             Ok(inner) => Some(inner?),
                             Err(_) => return Err(timeout_error().with_destination_changed(true)),
@@ -867,6 +1137,16 @@ impl CopySink for WinAgentSink {
                     break;
                 };
                 match reply {
+                    AgentReply::Progress(bytes) => {
+                        self.last_progress_bytes = bytes;
+                    }
+                    AgentReply::FileOk(rel) => {
+                        self.acked_files.push(rel);
+                    }
+                    AgentReply::FileNack(rel, msg) => {
+                        self.nacked_files.push((rel.clone(), msg.clone()));
+                        errors.push((rel, msg));
+                    }
                     AgentReply::Conflict(p) => conflicts.push(p),
                     AgentReply::Error(p) => {
                         errors.push((p, "Windows helper placement failed".to_owned()))
@@ -894,8 +1174,18 @@ impl CopySink for WinAgentSink {
         Ok((conflicts, errors))
     }
     async fn remove(&mut self) -> Result<(), BrowserError> {
-        // EOF cleanup ONLY. Never delete a temporary path by client-known name.
+        // EOF cleanup ONLY (plus explicit `X` on resumable user cancel).
+        // Never delete a temporary path by client-known name.
         tokio::time::timeout(CLEANUP_WAIT, async {
+            if self.opts.resumable_txid.is_some()
+                && !self.placed
+                && !self.stdin_closed
+                && self.cancel.is_cancelled()
+                && !self.mid_frame
+                && self.remaining.is_none()
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(2), self.ch.write_all(b"X")).await;
+            }
             let eof = self.eof().await;
             if !(self.placed || self.exited) || eof.is_err() {
                 let rc = self.ch.wait_exit(CLEANUP_WAIT).await;
