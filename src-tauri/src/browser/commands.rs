@@ -702,6 +702,10 @@ struct JobSlot {
     explicit_cancel: bool,
     wake_retry: Arc<Notify>,
     stage_tag: Option<String>,
+    /// Monotonic run-ownership generation incremented whenever a run starts,
+    /// resumes, or retries so a superseded `run_job` task waking late can never
+    /// clobber a newer run or emit duplicate terminal events.
+    run_gen: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -949,6 +953,7 @@ impl JobRegistry {
                 explicit_cancel: state == JobState::Cancelled,
                 wake_retry: Arc::new(Notify::new()),
                 stage_tag: row.stage_tag,
+                run_gen: 0,
             };
             if needs_db_update {
                 persist_slot(Some(&db), &slot);
@@ -1003,6 +1008,7 @@ impl JobRegistry {
             explicit_cancel: false,
             wake_retry: Arc::new(Notify::new()),
             stage_tag: None,
+            run_gen: 0,
         };
         persist_slot(db.as_ref(), &slot);
         inner.jobs.insert(id, slot);
@@ -1058,6 +1064,7 @@ impl JobRegistry {
                 rev: slot.snap.rev,
             }));
         }
+        slot.run_gen = slot.run_gen.saturating_add(1);
         slot.snap.state = JobState::Running;
         slot.snap.next_retry_at_ms = None;
         if slot.snap.attempt.is_none() {
@@ -1075,18 +1082,31 @@ impl JobRegistry {
         ))
     }
 
+    pub fn current_run_gen(&self, id: u64) -> Option<u64> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.jobs.get(&id).map(|s| s.run_gen)
+    }
+
     #[cfg(test)]
     pub fn begin(&self, id: u64) -> Option<(CopyRequest, CancellationToken)> {
         self.begin_or_cancelled(id).ok().map(|(r, c, _)| (r, c))
     }
 
     /// Transition a `Retrying` job back to `Running` for its next automatic
-    /// attempt with a fresh `CancellationToken`.
-    pub fn begin_next_attempt(&self, id: u64) -> Option<(CancellationToken, u32, u32, u64)> {
+    /// attempt with a fresh `CancellationToken`, guarded by `run_gen`.
+    pub fn begin_next_attempt_for_run(
+        &self,
+        id: u64,
+        run_gen: u64,
+    ) -> Option<(CancellationToken, u32, u32, u64)> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let db = inner.db.clone();
         let slot = inner.jobs.get_mut(&id)?;
-        if slot.paused || slot.explicit_cancel || slot.snap.state.is_terminal() {
+        if slot.run_gen != run_gen
+            || slot.paused
+            || slot.explicit_cancel
+            || slot.snap.state.is_terminal()
+        {
             return None;
         }
         let next_attempt = slot.snap.attempt.unwrap_or(1).saturating_add(1);
@@ -1108,10 +1128,18 @@ impl JobRegistry {
         ))
     }
 
-    /// Mark a running job as `Retrying` with backoff schedule metadata.
-    pub fn mark_retrying(
+    #[cfg(test)]
+    pub fn begin_next_attempt(&self, id: u64) -> Option<(CancellationToken, u32, u32, u64)> {
+        let run_gen = self.current_run_gen(id)?;
+        self.begin_next_attempt_for_run(id, run_gen)
+    }
+
+    /// Mark a running job as `Retrying` with backoff schedule metadata, guarded
+    /// by `run_gen` so a superseded run never overwrites a newer run.
+    pub fn mark_retrying_for_run(
         &self,
         id: u64,
+        run_gen: u64,
         attempt: u32,
         max_attempts: u32,
         next_retry_at_ms: i64,
@@ -1120,7 +1148,7 @@ impl JobRegistry {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let db = inner.db.clone();
         let slot = inner.jobs.get_mut(&id)?;
-        if slot.paused || slot.explicit_cancel {
+        if slot.run_gen != run_gen || slot.paused || slot.explicit_cancel {
             return None;
         }
         slot.snap.state = JobState::Retrying;
@@ -1135,7 +1163,23 @@ impl JobRegistry {
         Some((slot.snap.rev, Arc::clone(&slot.wake_retry)))
     }
 
+    #[cfg(test)]
+    pub fn mark_retrying(
+        &self,
+        id: u64,
+        attempt: u32,
+        max_attempts: u32,
+        next_retry_at_ms: i64,
+        err: &BrowserError,
+    ) -> Option<(u64, Arc<Notify>)> {
+        let run_gen = self.current_run_gen(id)?;
+        self.mark_retrying_for_run(id, run_gen, attempt, max_attempts, next_retry_at_ms, err)
+    }
+
     /// Pause an active, queued, or retrying job while preserving resumable state.
+    /// `Queued` jobs flip immediately; `Running` and `Retrying` jobs are still
+    /// owned by a live `run_job` task, so cancelling their token + waking them
+    /// lets `run_job` perform the single `Paused` transition and event emission.
     pub fn pause_job(&self, id: u64, user_initiated: bool) -> Result<PauseOutcome, BrowserError> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let db = inner.db.clone();
@@ -1162,7 +1206,7 @@ impl JobRegistry {
         slot.user_paused = user_initiated;
         slot.cancel.cancel();
         slot.wake_retry.notify_one();
-        let immediate = matches!(slot.snap.state, JobState::Queued | JobState::Retrying);
+        let immediate = slot.snap.state == JobState::Queued;
         if immediate {
             slot.snap.state = JobState::Paused;
             slot.snap.next_retry_at_ms = None;
@@ -1178,7 +1222,26 @@ impl JobRegistry {
         })
     }
 
-    /// Finalize pausing a running job once its in-flight attempt unwinds.
+    /// Finalize pausing a running/retrying job once its active `run_job`
+    /// unwinds. Returns `None` if `run_gen` was superseded or already `Paused`.
+    pub fn finish_paused_for_run(&self, id: u64, run_gen: u64) -> Option<u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let db = inner.db.clone();
+        let slot = inner.jobs.get_mut(&id)?;
+        if slot.run_gen != run_gen || slot.snap.state == JobState::Paused {
+            return None;
+        }
+        slot.paused = true;
+        slot.snap.state = JobState::Paused;
+        slot.snap.next_retry_at_ms = None;
+        slot.snap.rate.clear();
+        slot.snap.file.clear();
+        slot.snap.rev = slot.snap.rev.saturating_add(1);
+        persist_slot(db.as_ref(), slot);
+        Some(slot.snap.rev)
+    }
+
+    /// Unconditional fallback pause finalizer (used when re-enqueue fails).
     pub fn finish_paused(&self, id: u64) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let db = inner.db.clone();
@@ -1193,17 +1256,25 @@ impl JobRegistry {
         Some(slot.snap.rev)
     }
 
-    pub fn is_paused(&self, id: u64) -> bool {
+    pub fn is_run_current(&self, id: u64, run_gen: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.jobs.get(&id).is_some_and(|s| s.run_gen == run_gen)
+    }
+
+    pub fn is_paused_for_run(&self, id: u64, run_gen: u64) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner
             .jobs
             .get(&id)
-            .is_some_and(|s| s.paused || s.snap.state == JobState::Paused)
+            .is_some_and(|s| s.run_gen == run_gen && (s.paused || s.snap.state == JobState::Paused))
     }
 
-    pub fn is_explicitly_cancelled(&self, id: u64) -> bool {
+    pub fn is_explicitly_cancelled_for_run(&self, id: u64, run_gen: u64) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.jobs.get(&id).is_some_and(|s| s.explicit_cancel)
+        inner
+            .jobs
+            .get(&id)
+            .is_some_and(|s| s.run_gen == run_gen && s.explicit_cancel)
     }
 
     /// Resume a `Paused` job (transitions to `Queued`) or immediately wake a
@@ -1219,6 +1290,7 @@ impl JobRegistry {
         };
         match slot.snap.state {
             JobState::Paused => {
+                slot.run_gen = slot.run_gen.saturating_add(1);
                 slot.paused = false;
                 slot.user_paused = false;
                 slot.explicit_cancel = false;
@@ -1233,6 +1305,11 @@ impl JobRegistry {
                 Ok(ResumeOutcome::Requeued { rev: slot.snap.rev })
             }
             JobState::Retrying => {
+                if slot.paused || slot.explicit_cancel {
+                    return Err(BrowserError::other(format!(
+                        "job {id} is settling pause/cancel; retry shortly"
+                    )));
+                }
                 slot.snap.next_retry_at_ms = None;
                 slot.snap.rev = slot.snap.rev.saturating_add(1);
                 slot.wake_retry.notify_one();
@@ -1292,6 +1369,7 @@ impl JobRegistry {
             )));
         }
 
+        slot.run_gen = slot.run_gen.saturating_add(1);
         slot.cancel = CancellationToken::new();
         slot.cancel_emitted = false;
         slot.paused = false;
@@ -1334,6 +1412,7 @@ impl JobRegistry {
                 persist_slot(db.as_ref(), slot);
                 woken_retrying = woken_retrying.saturating_add(1);
             } else if slot.snap.state == JobState::Paused && !slot.user_paused {
+                slot.run_gen = slot.run_gen.saturating_add(1);
                 slot.paused = false;
                 slot.explicit_cancel = false;
                 slot.cancel_emitted = false;
@@ -1360,6 +1439,7 @@ impl JobRegistry {
                 slot.snap.state,
                 JobState::Queued | JobState::Running | JobState::Retrying
             ) {
+                slot.run_gen = slot.run_gen.saturating_add(1);
                 slot.paused = true;
                 slot.user_paused = false;
                 slot.cancel.cancel();
@@ -1377,9 +1457,10 @@ impl JobRegistry {
         count
     }
 
-    /// Cancel a queued, running, retrying, or paused job. Non-running jobs flip
-    /// straight to `Cancelled` immediately (Finding #36); running jobs see the
-    /// token at the next chunk boundary.
+    /// Cancel a queued, running, retrying, or paused job. `Queued` and `Paused`
+    /// jobs (which have no live `run_job` task) flip straight to `Cancelled`
+    /// immediately (Finding #36); `Running` and `Retrying` jobs see the token
+    /// and perform the single terminal transition & event emit inside `run_job`.
     pub fn cancel_with_outcome(&self, id: u64) -> CancelOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let db = inner.db.clone();
@@ -1391,10 +1472,7 @@ impl JobRegistry {
                 slot.cancel.cancel();
                 slot.wake_retry.notify_one();
                 let mut cancelled_queued = false;
-                if matches!(
-                    slot.snap.state,
-                    JobState::Queued | JobState::Retrying | JobState::Paused
-                ) {
+                if matches!(slot.snap.state, JobState::Queued | JobState::Paused) {
                     slot.snap.state = JobState::Cancelled;
                     slot.snap.error = Some("Cancelled".to_string());
                     slot.snap.next_retry_at_ms = None;
@@ -1469,48 +1547,76 @@ impl JobRegistry {
         0
     }
 
-    pub fn finish_done(&self, id: u64, skipped: u32) -> u64 {
+    pub fn finish_done_for_run(&self, id: u64, run_gen: u64, skipped: u32) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let db = inner.db.clone();
-        if let Some(slot) = inner.jobs.get_mut(&id) {
-            slot.snap.state = JobState::Done;
-            slot.snap.pct = 100;
-            slot.snap.skipped = skipped;
-            slot.snap.destination_changed = true;
-            slot.snap.next_retry_at_ms = None;
-            slot.snap.error = None;
-            slot.snap.kind = None;
-            slot.snap.file.clear();
-            if let Some(total) = slot.snap.total_bytes {
-                slot.snap.bytes_transferred = Some(total);
-            }
-            slot.snap.rev = slot.snap.rev.saturating_add(1);
-            persist_slot(db.as_ref(), slot);
-            return slot.snap.rev;
+        let slot = inner.jobs.get_mut(&id)?;
+        if slot.run_gen != run_gen {
+            return None;
         }
-        0
+        slot.snap.state = JobState::Done;
+        slot.snap.pct = 100;
+        slot.snap.skipped = skipped;
+        slot.snap.destination_changed = true;
+        slot.snap.next_retry_at_ms = None;
+        slot.snap.error = None;
+        slot.snap.kind = None;
+        slot.snap.file.clear();
+        if let Some(total) = slot.snap.total_bytes {
+            slot.snap.bytes_transferred = Some(total);
+        }
+        slot.snap.rev = slot.snap.rev.saturating_add(1);
+        persist_slot(db.as_ref(), slot);
+        Some(slot.snap.rev)
     }
 
-    pub fn finish_failed(&self, id: u64, err: &BrowserError, cancelled: bool) -> u64 {
+    #[cfg(test)]
+    pub fn finish_done(&self, id: u64, skipped: u32) -> u64 {
+        let Some(run_gen) = self.current_run_gen(id) else {
+            return 0;
+        };
+        self.finish_done_for_run(id, run_gen, skipped).unwrap_or(0)
+    }
+
+    pub fn finish_failed_for_run(
+        &self,
+        id: u64,
+        run_gen: u64,
+        err: &BrowserError,
+        cancelled: bool,
+    ) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let db = inner.db.clone();
-        if let Some(slot) = inner.jobs.get_mut(&id) {
-            slot.snap.state = if cancelled {
-                JobState::Cancelled
-            } else {
-                JobState::Failed
-            };
-            slot.snap.error = Some(err.message.clone());
-            slot.snap.kind = Some(err.kind);
-            slot.snap.names = err.names.clone();
-            slot.snap.destination_changed = err.destination_changed.unwrap_or(false);
-            slot.snap.next_retry_at_ms = None;
-            slot.snap.file.clear();
-            slot.snap.rev = slot.snap.rev.saturating_add(1);
-            persist_slot(db.as_ref(), slot);
-            return slot.snap.rev;
+        let slot = inner.jobs.get_mut(&id)?;
+        if slot.run_gen != run_gen {
+            return None;
         }
-        0
+        slot.snap.state = if cancelled {
+            JobState::Cancelled
+        } else {
+            JobState::Failed
+        };
+        if cancelled {
+            slot.cancel_emitted = true;
+        }
+        slot.snap.error = Some(err.message.clone());
+        slot.snap.kind = Some(err.kind);
+        slot.snap.names = err.names.clone();
+        slot.snap.destination_changed = err.destination_changed.unwrap_or(false);
+        slot.snap.next_retry_at_ms = None;
+        slot.snap.file.clear();
+        slot.snap.rev = slot.snap.rev.saturating_add(1);
+        persist_slot(db.as_ref(), slot);
+        Some(slot.snap.rev)
+    }
+
+    #[cfg(test)]
+    pub fn finish_failed(&self, id: u64, err: &BrowserError, cancelled: bool) -> u64 {
+        let Some(run_gen) = self.current_run_gen(id) else {
+            return 0;
+        };
+        self.finish_failed_for_run(id, run_gen, err, cancelled)
+            .unwrap_or(0)
     }
 
     pub fn snapshots(&self) -> Vec<CopyJobSnapshot> {
@@ -1556,6 +1662,16 @@ fn valid_stage_name(name: &str) -> bool {
         && name != ".."
 }
 
+fn valid_txid_marker(txid: &str) -> bool {
+    !txid.is_empty()
+        && txid.len() <= 128
+        && txid != "."
+        && txid != ".."
+        && txid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 #[cfg(unix)]
 fn verify_local_stage_for_gc(stage_path: &Path) -> Result<bool, std::io::Error> {
     use std::ffi::CString;
@@ -1586,10 +1702,11 @@ fn verify_local_stage_for_gc(stage_path: &Path) -> Result<bool, std::io::Error> 
     }
     let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
     let owned_by_me = st.st_uid == unsafe { libc::geteuid() };
-    // Require private 0700 permissions (allowing SGID bit 02700 inherited from parent dir,
-    // never any group/other access bits).
+    // Require private 0700 permissions (0o5777 masks out only SGID 0o2000 so
+    // inherited SGID is tolerated while SUID, sticky, and all group/other bits
+    // must be zero).
     let mode_bits = st.st_mode & 0o5777;
-    let mode_ok = mode_bits == 0o0700 || mode_bits == 0o2700;
+    let mode_ok = mode_bits == 0o0700;
     if !is_dir || !owned_by_me || !mode_ok {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -1638,11 +1755,7 @@ fn verify_local_stage_for_gc(stage_path: &Path) -> Result<bool, std::io::Error> 
     let mut buf = String::new();
     marker_file.take(256).read_to_string(&mut buf)?;
     let txid = buf.trim();
-    if txid.is_empty()
-        || !txid
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !valid_txid_marker(txid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -1683,11 +1796,7 @@ fn verify_local_stage_for_gc(stage_path: &Path) -> Result<bool, std::io::Error> 
     }
     let content = std::fs::read_to_string(&marker)?;
     let txid = content.trim();
-    if txid.is_empty()
-        || !txid
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !valid_txid_marker(txid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -2109,6 +2218,9 @@ async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
         }
         Err(None) => return,
     };
+    let Some(run_gen) = state.jobs.current_run_gen(id) else {
+        return;
+    };
     let initial_snap = state.jobs.snapshot(id);
     let mut attempt = initial_snap.as_ref().and_then(|s| s.attempt).unwrap_or(1);
     let max_attempts = initial_snap
@@ -2124,33 +2236,40 @@ async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
 
     loop {
         let result = execute_copy(app, state, id, &req, &cancel).await;
+        if !state.jobs.is_run_current(id, run_gen) {
+            return;
+        }
         match result {
             Ok(skipped) => {
-                let rev = state.jobs.finish_done(id, skipped);
-                let _ = app.emit(COPY_EVENT, CopyEvent::done_ok(id, skipped).with_rev(rev));
-                // M2a: desktop notification when the job settles done.
-                notify_finish(app, state, id);
+                if let Some(rev) = state.jobs.finish_done_for_run(id, run_gen, skipped) {
+                    let _ = app.emit(COPY_EVENT, CopyEvent::done_ok(id, skipped).with_rev(rev));
+                    // M2a: desktop notification when the job settles done.
+                    notify_finish(app, state, id);
+                }
                 return;
             }
             Err(e) => {
-                if state.jobs.is_paused(id) {
-                    if let Some(rev) = state.jobs.finish_paused(id) {
+                if state.jobs.is_paused_for_run(id, run_gen) {
+                    if let Some(rev) = state.jobs.finish_paused_for_run(id, run_gen) {
                         let _ = app.emit(COPY_EVENT, CopyEvent::paused(id).with_rev(rev));
                     }
                     return;
                 }
                 let cancelled = transfer::is_cancelled(&e)
-                    || state.jobs.is_explicitly_cancelled(id)
+                    || state.jobs.is_explicitly_cancelled_for_run(id, run_gen)
                     || cancel.is_cancelled();
                 if !cancelled && is_transient_copy_error(&e) && attempt < max_attempts {
                     let jitter: f64 = rand::Rng::random::<f64>(&mut rand::rng());
                     let delay_ms = copy_retry_backoff_ms(attempt.saturating_sub(1), jitter);
                     let next_retry_at_ms = state_db::now_ms().saturating_add(delay_ms as i64);
-                    if let Some((rev, wake_notify)) =
-                        state
-                            .jobs
-                            .mark_retrying(id, attempt, max_attempts, next_retry_at_ms, &e)
-                    {
+                    if let Some((rev, wake_notify)) = state.jobs.mark_retrying_for_run(
+                        id,
+                        run_gen,
+                        attempt,
+                        max_attempts,
+                        next_retry_at_ms,
+                        &e,
+                    ) {
                         let _ = app.emit(
                             COPY_EVENT,
                             CopyEvent::retrying(id, attempt, max_attempts, next_retry_at_ms, &e)
@@ -2162,25 +2281,35 @@ async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
                             _ = wake_notify.notified() => {}
                             _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                         }
-                        if state.jobs.is_paused(id) {
-                            if let Some(pause_rev) = state.jobs.finish_paused(id) {
+                        if !state.jobs.is_run_current(id, run_gen) {
+                            return;
+                        }
+                        if state.jobs.is_paused_for_run(id, run_gen) {
+                            if let Some(pause_rev) = state.jobs.finish_paused_for_run(id, run_gen) {
                                 let _ =
                                     app.emit(COPY_EVENT, CopyEvent::paused(id).with_rev(pause_rev));
                             }
                             return;
                         }
-                        if state.jobs.is_explicitly_cancelled(id) || cancel.is_cancelled() {
+                        if state.jobs.is_explicitly_cancelled_for_run(id, run_gen)
+                            || cancel.is_cancelled()
+                        {
                             let cancel_err =
                                 BrowserError::other("Cancelled").with_destination_changed(false);
-                            let cancel_rev = state.jobs.finish_failed(id, &cancel_err, true);
-                            let _ = app.emit(
-                                COPY_EVENT,
-                                CopyEvent::done_cancelled(id).with_rev(cancel_rev),
-                            );
+                            if let Some(cancel_rev) =
+                                state
+                                    .jobs
+                                    .finish_failed_for_run(id, run_gen, &cancel_err, true)
+                            {
+                                let _ = app.emit(
+                                    COPY_EVENT,
+                                    CopyEvent::done_cancelled(id).with_rev(cancel_rev),
+                                );
+                            }
                             return;
                         }
                         if let Some((next_cancel, next_attempt, max_att, next_rev)) =
-                            state.jobs.begin_next_attempt(id)
+                            state.jobs.begin_next_attempt_for_run(id, run_gen)
                         {
                             cancel = next_cancel;
                             attempt = next_attempt;
@@ -2195,17 +2324,18 @@ async fn run_job(app: &AppHandle, state: &Arc<BrowserState>, id: u64) {
                         return;
                     }
                 }
-                let rev = state.jobs.finish_failed(id, &e, cancelled);
-                let event = if cancelled {
-                    CopyEvent::done_cancelled_with_error(id, &e).with_rev(rev)
-                } else {
-                    CopyEvent::done_err(id, &e).with_rev(rev)
-                };
-                let _ = app.emit(COPY_EVENT, event);
-                if !cancelled {
-                    // M2a: desktop notification when the job settles failed
-                    // (cancels are user-initiated — the queue row is feedback).
-                    notify_finish(app, state, id);
+                if let Some(rev) = state.jobs.finish_failed_for_run(id, run_gen, &e, cancelled) {
+                    let event = if cancelled {
+                        CopyEvent::done_cancelled_with_error(id, &e).with_rev(rev)
+                    } else {
+                        CopyEvent::done_err(id, &e).with_rev(rev)
+                    };
+                    let _ = app.emit(COPY_EVENT, event);
+                    if !cancelled {
+                        // M2a: desktop notification when the job settles failed
+                        // (cancels are user-initiated — the queue row is feedback).
+                        notify_finish(app, state, id);
+                    }
                 }
                 return;
             }
@@ -5992,7 +6122,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        std::fs::write(valid_path.join(".tailfiles-txid"), b"tx-valid-01\n").unwrap();
+        std::fs::write(
+            valid_path.join(".tailfiles-txid"),
+            format!("{STAGE_PREFIX}valid01\n"),
+        )
+        .unwrap();
         std::fs::write(valid_path.join("partial.bin"), b"bytes").unwrap();
         db.upsert_staging_lease(&state_db::StagingLeaseRow {
             lease_id: "lease-valid".into(),
@@ -6123,5 +6257,84 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression for #94 finding #1: pausing or cancelling a `Retrying` job
+    /// must NOT race with an immediate `resume_job` / `retry_job` or let a
+    /// stale `run_job` task clobber the newer run or emit duplicate events.
+    #[test]
+    fn wave2_retrying_pause_resume_and_cancel_retry_run_gen_isolation() {
+        let reg = JobRegistry::new();
+        let (id, _) = reg.create(req("local", "peer-a", &["a.bin"]));
+        let (_, tok1) = reg.begin(id).unwrap();
+        let gen1 = reg.current_run_gen(id).unwrap();
+        let net_err = BrowserError::new(ErrorKind::Unreachable, "connection reset");
+        reg.mark_retrying_for_run(id, gen1, 1, 5, state_db::now_ms() + 10_000, &net_err)
+            .unwrap();
+
+        // 1. Pause while Retrying: must NOT flip immediately (live run_job owns gen1);
+        //    cancels tok1 so run_job wakes and performs the single Paused transition.
+        let p = reg.pause_job(id, true).unwrap();
+        assert!(
+            !p.paused_immediately,
+            "Retrying job is still owned by run_job and must settle inside run_job"
+        );
+        assert!(tok1.is_cancelled());
+        assert!(reg.is_paused_for_run(id, gen1));
+
+        // run_job wakes and finalizes Paused ONCE.
+        let pause_rev = reg
+            .finish_paused_for_run(id, gen1)
+            .expect("active run_gen must finalize pause");
+        assert!(pause_rev > 0);
+        assert_eq!(reg.snapshot(id).unwrap().state, JobState::Paused);
+        // Second call with same run_gen is a no-op (no duplicate paused event).
+        assert!(reg.finish_paused_for_run(id, gen1).is_none());
+
+        // User resumes -> bumps run_gen; stale run_job waking with gen1 CANNOT clobber!
+        assert!(matches!(
+            reg.resume_job(id).unwrap(),
+            ResumeOutcome::Requeued { .. }
+        ));
+        assert!(!reg.is_run_current(id, gen1));
+        assert!(reg
+            .finish_failed_for_run(id, gen1, &BrowserError::other("Cancelled"), true)
+            .is_none());
+        assert_eq!(
+            reg.snapshot(id).unwrap().state,
+            JobState::Queued,
+            "stale run_gen must never clobber a resumed job to Cancelled"
+        );
+
+        // 2. Cancel while Retrying -> run_job owns gen2, settles Cancelled once,
+        //    then user retries -> stale gen2 cannot clobber the retried job!
+        let (_, tok2) = reg.begin(id).unwrap();
+        let gen2 = reg.current_run_gen(id).unwrap();
+        assert!(gen2 > gen1);
+        reg.mark_retrying_for_run(id, gen2, 1, 5, state_db::now_ms() + 10_000, &net_err)
+            .unwrap();
+        let c = reg.cancel_with_outcome(id);
+        assert!(c.found);
+        assert!(
+            !c.cancelled_queued,
+            "Retrying cancel must not emit immediately while run_job is live"
+        );
+        assert!(tok2.is_cancelled());
+        assert!(reg.is_explicitly_cancelled_for_run(id, gen2));
+
+        let cancel_rev = reg
+            .finish_failed_for_run(id, gen2, &BrowserError::other("Cancelled"), true)
+            .expect("active run_gen must finalize cancel");
+        assert!(cancel_rev > 0);
+        assert_eq!(reg.snapshot(id).unwrap().state, JobState::Cancelled);
+
+        // Retry bumps run_gen; stale gen2 cannot clobber.
+        let retried = reg.retry_job(id, false).unwrap();
+        assert_eq!(retried.state, JobState::Queued);
+        assert!(!reg.is_run_current(id, gen2));
+        assert!(reg
+            .finish_failed_for_run(id, gen2, &BrowserError::other("Cancelled"), true)
+            .is_none());
+        assert_eq!(reg.snapshot(id).unwrap().state, JobState::Queued);
     }
 }

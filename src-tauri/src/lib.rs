@@ -1679,6 +1679,12 @@ async fn receive_loop(app: tauri::AppHandle) {
                             accepted_keys.push((item.name.clone(), item.landing_id.clone()));
                             continue;
                         }
+                        // Finding #3 / Wave 2 review #94: re-check UpdateDrainGate
+                        // admission before starting each auto-accept download so an
+                        // active update drain stops subsequent items immediately.
+                        let Ok(_accept_permit) = update_drain_gate().try_admit() else {
+                            break;
+                        };
                         match tailscale::accept_incoming_file_with_ids(
                             &item.name,
                             &validated_dir,
@@ -4848,5 +4854,28 @@ mod tests {
         backoff.record_failure(&perm_item, "No space left on device", t0);
         backoff.reset_transient_cooldowns(t0 + Duration::from_secs(100));
         assert!(!backoff.is_eligible(&perm_item, t0 + Duration::from_secs(1000)));
+    }
+
+    #[tokio::test]
+    async fn wave2_auto_accept_respects_update_drain_gate_per_item() {
+        let gate = UpdateDrainGate::new();
+        // Simulate receive_loop holding its outer poll permit when begin_drain starts.
+        let outer_permit = gate.try_admit().unwrap();
+        let gate_bg = Arc::clone(&gate);
+        let drain_task = tokio::spawn(async move { gate_bg.begin_drain(|_| {}).await });
+        // Yield until begin_drain has flipped `draining = true`.
+        while !gate.status().draining {
+            tokio::task::yield_now().await;
+        }
+        // Per-item auto-accept admission MUST be refused immediately while draining.
+        assert!(
+            gate.try_admit().is_err(),
+            "auto_accept must not admit new downloads while UpdateDrainGate is draining"
+        );
+        drop(outer_permit);
+        assert!(
+            drain_task.await.unwrap(),
+            "drain completes once outer permit drops"
+        );
     }
 }
